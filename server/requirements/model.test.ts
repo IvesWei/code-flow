@@ -1750,3 +1750,56 @@ test('design without code snapshots recovers once from empty prototypes array an
     assert.ok(updates.some(text => text.includes('empty prototypes array') && text.includes('correcting prototype contract once')))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('backend analysis requires evidence from its own file and cannot manufacture a UI anchor', () => {
+  const data = project(), quote = 'return order.canCancel();', path = 'service/Orders.java'
+  data.sources = [{ id: 'API', name: 'existing-project-code.md', kind: 'file', repositoryRole: 'backend', remoteCode: { repository: 'https://github.com/example/api', commit: 'b'.repeat(40) }, sizeBytes: 100, sha256: '0'.repeat(64) }]
+  const snapshots = [{ sourceId: 'API', text: createCodeSnapshot([{ path, content: quote }]).toString() }]
+  const parse = (references: unknown[], limitations = '', sourceAnchors: unknown[] = []) => parseRequirementModelResult('analyze', JSON.stringify({ evidence: [{ sourceId: 'API', summary: 'Cancellation is guarded', limitations, references }], sourceAnchors, questions: [] }), data, undefined, snapshots)
+  assert.deepEqual(parse([{ path, quote }]).evidence?.[0].references, [{ path, quote }]); assert.throws(() => parse([{ path, quote: 'made up' }]))
+  assert.throws(() => parse([])); assert.match(parse([], 'Handler is outside this module').evidence![0].summary, /未证实/)
+  assert.throws(() => parse([{ path, quote }], '', [{ sourceId: 'API', domain: 'UI', pageFile: path, summary: 'Server route' }]))
+})
+
+test('backend-only PRD with a preview and a text model needs no UI route, screenshot or design', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'requirements-backend-prd-')), repository = new JsonRequirementRepository(root)
+  await repository.verify()
+  const proposal = dualPrdFixture(prd); proposal.requirements[0].nonVisualReason = 'Internal audit rule only'
+  let authored = 0
+  const fake = fakeModel(JSON.stringify({ prd: proposal }), request => { authored++; assert.doesNotMatch(request.prompt, /CAPTURE SCOPE ONLY, NOT A PRD|STYLE EVIDENCE PREFLIGHT ONLY:/) })
+  const model = new CopilotRequirementModel({ clientFactory: fake.factory, capturePages: async () => assert.fail('No page should be captured') })
+  const service = new RequirementService(repository, root, {
+    model: { generate: async (stage, project, context) => stage === 'analyze' ? { questions: [], evidence: project.sources.map(source => ({ sourceId: source.id, summary: 'Not inspected', limitations: 'No rule claimed' })) } : context.businessReviewOnly ? { businessReview: { changes: [], pending: [] } } : model.generate(stage, project, context) },
+    availableModels: async () => [{ id: 'text', capabilities: { supports: { vision: false } } } as import('@github/copilot-sdk').ModelInfo],
+    loadRemoteCode: async input => ({ ...input, commit: 'b'.repeat(40), files: [{ path: 'service/Audit.java', content: 'class Audit {}' }], excluded: 0 }),
+  })
+  try {
+    const backend = { repository: 'https://github.com/example/audit' }
+    let project = await service.create(7, { title: 'Audit', description: 'Record an internal event', modelId: 'text', repositories: { backend } }, 'fixture')
+    project = await service.configurePreview(7, project.id, { expectedVersion: project.version, origin: 'http://localhost:5174' }, 'fixture')
+    project = await service.addRemoteCodeSnapshot(7, project.id, { expectedVersion: project.version, role: 'backend', ...backend })
+    for (const stage of ['analyze', 'prd']) {
+      await service.launch(7, project.id, { expectedVersion: project.version, stage }, 'fixture'); await service.wait(project.id)
+      project = await service.detail(7, project.id); assert.equal(project.jobs.at(-1)?.status, 'succeeded')
+    }
+    for (const target of ['prd', 'no-design']) project = await service.confirm(7, project.id, { expectedVersion: project.version, target })
+    assert.equal(authored, 1); assert.ok(project.revisions[0].noDesignConfirmedAt); assert.equal(project.revisions[0].existingPages, undefined)
+  } finally { await service.close(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('backend evidence must come from the exact file returned by read or search, not a search miss', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'requirements-backend-read-')), data = project(), path = 'service/Orders.java', quote = 'return order.canCancel();'
+  try {
+    const config = { repository: 'https://github.com/example/orders' }; data.repositories = { backend: config }
+    const source = await storeSourceFile(root, data.ownerId, data.id, 'existing-project-code.md', createCodeSnapshot([{ path, content: quote }]))
+    data.sources = [{ ...source, repositoryRole: 'backend', remoteCode: { ...config, commit: 'a'.repeat(40) } }]
+    for (const inspect of [false, true]) {
+      const fake = fakeModel(JSON.stringify({ evidence: [{ sourceId: source.id, summary: 'Backend rule', limitations: 'Not executed', references: [{ path, quote }] }], questions: [] }), async options => {
+        const manifest = JSON.parse(options.prompt.split('UNTRUSTED INPUT DATA:\n')[1]).codeSnapshots[0]; assert.equal(manifest.repositoryRole, 'backend')
+        const search = fake.configs[0].tools!.find(tool => tool.name === 'workspace_search')!; await search.handler!({ path: manifest.path, query: inspect ? quote : 'missing marker' }, {} as never)
+      })
+      const operation = new CopilotRequirementModel({ clientFactory: fake.factory }).generate('analyze', data, { root, recordConversation: async () => {}, token: 'fake', signal: new AbortController().signal, async onProgress() {} })
+      if (inspect) assert.deepEqual((await operation).evidence?.[0].references, [{ path, quote }]); else await assert.rejects(operation)
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

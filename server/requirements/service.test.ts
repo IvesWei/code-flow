@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -14,6 +14,10 @@ import { readSourceFile, storeSourceFile } from './sources.js'
 import { RemoteCodeError } from './remote-code.js'
 import { RequirementConversationAudit } from './conversation.js'
 import { scopeFingerprint } from './capture-plan.js'
+import { codingMaterials, verifyCodingMaterials } from './coding-materials.js'
+import { createCodingBranch, run as runGitCommand } from '../git/git.js'
+import { CodingLaunchGate, RequirementCodingHandoff } from './coding-handoff.js'
+import { TaskStore } from '../tasks/store.js'
 
 const question = (id: string) => ({ id, priority: 'P0' as const, text: 'Choose scope', impact: 'Scope', choices: ['A', 'B'], recommendation: 'A' })
 
@@ -250,6 +254,37 @@ test('expanded remote snapshots store all files and exclusion provenance, while 
     files = Array.from({ length: 4 }, (_, index) => ({ path: `src/lines-${index}.ts`, content: '\n'.repeat(500000) }))
     await assert.rejects(context.service.addRemoteCodeSnapshot(7, project.id, { ...body, expectedVersion: project.version }), { statusCode: 400, message: '格式化代码快照超过 10 MiB，请填写更小的模块目录' })
     assert.deepEqual(await context.service.detail(7, project.id), project)
+  } finally { await context.close() }
+})
+
+test('frontend and backend snapshots retain independent configurations, commits and source bodies', async () => {
+  const repositories = { frontend: { repository: 'https://github.com/example/web', branch: 'main' }, backend: { repository: 'https://github.com/example/api', directory: 'service' } }
+  const context = await fixture({ generate: async () => { throw new Error('Unexpected model call') } }, { loadRemoteCode: async input => ({ ...input, excluded: 0, commit: (input.directory ? 'b' : 'a').repeat(40), files: [{ path: input.directory ? 'service/Order.java' : 'src/Order.tsx', content: input.directory ? 'boolean canCancel(Order order);' : 'renderOrder();' }] }) })
+  try {
+    let project = await context.service.create(7, { title: 'Orders', description: 'Cancel orders', modelId: 'auto', repositories }, 'fake')
+    assert.deepEqual(project.sources, [])
+    for (const role of ['frontend', 'backend'] as const) project = await context.service.addRemoteCodeSnapshot(7, project.id, { expectedVersion: project.version, role, ...repositories[role] })
+    const saved = await context.service.detail(7, project.id)
+    assert.deepEqual(saved.repositories, repositories); assert.equal(saved.remoteCodeConfig, undefined)
+    assert.deepEqual(saved.sources.map(source => [source.repositoryRole, source.remoteCode?.commit]), [['frontend', 'a'.repeat(40)], ['backend', 'b'.repeat(40)]])
+    assert.match((await readSourceFile(context.root, 7, project.id, saved.sources[1])).buffer.toString(), /canCancel/)
+  } finally { await context.close() }
+})
+
+test('replacing a backend repository retains history but only current snapshots enter analysis', async () => {
+  const seen: string[][] = [], repository = 'https://github.com/example/api'
+  const context = await fixture({ generate: async (_stage, project) => {
+    seen.push(project.sources.map(source => source.id))
+    return { questions: [], evidence: project.sources.map(source => ({ sourceId: source.id, summary: 'Unknown', limitations: 'No matching rule' })) }
+  } }, { loadRemoteCode: async input => ({ ...input, excluded: 0, commit: 'b'.repeat(40), files: [{ path: 'Order.java', content: 'class Order {}' }] }) })
+  try {
+    let project = await context.service.create(7, { title: 'Orders', description: 'Update order rules', modelId: 'auto', repositories: { backend: { repository } } }, 'fake')
+    for (let index = 0; index < 2; index++) project = await context.service.addRemoteCodeSnapshot(7, project.id, { expectedVersion: project.version, role: 'backend', repository })
+    const analyze = async () => { await context.service.launch(7, project.id, { expectedVersion: project.version, stage: 'analyze' }, 'fake'); await context.service.wait(project.id); project = await context.service.detail(7, project.id); assert.equal(project.jobs.at(-1)?.status, 'succeeded') }
+    await analyze(); assert.deepEqual(seen[0], [project.sources[1].id]); assert.equal(project.evidence.length, 1)
+    project = await context.service.configureRepository(7, project.id, { expectedVersion: project.version, role: 'backend', repository: 'https://github.com/example/new-api' })
+    assert.equal(project.status, 'draft'); assert.equal(project.evidence.length, 0)
+    await analyze(); assert.deepEqual(seen[1], []); assert.equal(project.sources.length, 2)
   } finally { await context.close() }
 })
 
@@ -824,6 +859,45 @@ test('job errors and timeline retain safe phase diagnostics, never arbitrary mod
   }
 })
 
+test('coding materials keep every target state, acceptance and developer field, never source fallback pictures', () => {
+  const revision: RequirementRevision = { id: randomUUID(), createdAt: new Date().toISOString(), prd: dualPrdFixture(prd), screens: Array.from({ length: 9 }, (_, index) => ({ id: `screen${index}`, title: 'Page', state: `State ${index}`, html: 'PRIVATE_HTML', requirementIds: ['REQ-1'], acceptanceIds: ['AC-1'] })) }
+  revision.screenshots = revision.screens.map(screen => ({ screenId: screen.id, storageKey: 'PRIVATE_KEY', sha256: 'b'.repeat(64) }))
+  const data = { revisions: [revision], decisions: [], title: 'Editor', description: 'Change the workflow' } as unknown as RequirementProject
+  const result = codingMaterials(data, revision)
+  assert.equal(result.targets.length, 9); assert.match(result.markdown, /design-8.png/)
+  assert.match(result.markdown, /specification/); assert.match(result.markdown, /待确认/)
+  assert.doesNotMatch(result.markdown, /PRIVATE_HTML|PRIVATE_KEY/)
+  revision.screenshots.pop()
+  assert.throws(() => codingMaterials(data, revision))
+})
+
+test('design-only completion never starts coding and repository defaults do not invalidate approved inputs', async () => {
+  for (const nonVisual of [true, false]) {
+    const proposal = structuredClone(prd)
+    if (nonVisual) proposal.requirements.forEach(item => { item.nonVisualReason = 'Only updates an internal audit record, with no user interface.' })
+    const context = await fixture({ generate: async stage => stage === 'analyze' ? { evidence: [], questions: [] } : { prd: proposal } })
+    try {
+      let project = await context.service.create(7, { title: 'Audit', description: 'Record a change', modelId: 'auto' }, 'fake')
+      for (const stage of ['analyze', 'prd'] as const) {
+        await context.service.launch(7, project.id, { expectedVersion: project.version, stage }, 'fake'); await context.service.wait(project.id)
+        project = await context.service.detail(7, project.id)
+      }
+      project = await context.service.confirm(7, project.id, { expectedVersion: project.version, target: 'prd' })
+      if (!nonVisual) { await assert.rejects(context.service.confirm(7, project.id, { expectedVersion: project.version, target: 'no-design' }), { statusCode: 409 }); continue }
+      project = await context.service.confirm(7, project.id, { expectedVersion: project.version, target: 'no-design' })
+      assert.equal(project.status, 'completed')
+      assert.ok(project.revisions[0].noDesignConfirmedAt)
+      assert.equal(project.revisions[0].designConfirmedAt, undefined)
+      const saved = await context.service.configureRepository(7, project.id, { expectedVersion: project.version, repository: 'https://github.com/example/orders', branch: 'main', directory: 'src' })
+      assert.deepEqual(saved.revisions, project.revisions)
+      assert.deepEqual(saved.jobs, project.jobs)
+      assert.deepEqual(saved.stageState, project.stageState)
+      assert.equal(saved.sources.length, 0)
+      assert.equal(saved.remoteCodeConfig?.branch, 'main')
+    } finally { await context.close() }
+  }
+})
+
 test('CAS, owner, partial answers and mandatory reanalysis before PRD', async () => {
   let analyses = 0
   const context = await fixture({ generate: async stage => stage === 'analyze' ? { evidence: [], questions: analyses++ ? [] : [question('Q-1'), question('Q-2')] } : { prd } })
@@ -988,7 +1062,10 @@ test('manual design save enforces current confirmed PRD, analysis, questions, ow
         value.revisions.push(latest)
         value.events.push({ id: randomUUID(), at: value.updatedAt, text: `prd:${latest.id}` })
       }],
-      ['no successful analysis', value => { value.jobs = [] }],
+      ['no successful analysis', value => {
+        value.jobs = []
+        for (const event of value.events) delete event.jobId
+      }],
       ['changed inputs', value => { value.events.push({ id: randomUUID(), at: value.updatedAt, text: 'inputs:changed' }) }],
       ['reanalyzed but stale PRD', value => {
         value.events.push({ id: randomUUID(), at: value.updatedAt, text: 'inputs:changed' }, { id: randomUUID(), at: value.updatedAt, text: `analysis:${value.jobs[0].id}` })
@@ -1187,5 +1264,103 @@ test('full design generation auto-validates shared prototypes with one visual re
     assert.ok(confirmed.designConfirmedAt)
     const exported = await exportRequirementRevision(project, confirmed, 'md', context.root)
     assert.match(exported.buffer.toString(), /Complete delivery \(static visual validation only; interactions not verified\)/)
+    const tasks = new TaskStore(join(context.root, 'tasks.json')), dispatched: string[][] = []
+    const handoff = new RequirementCodingHandoff(context.root, tasks, new CodingLaunchGate(), (_task, document, images) => { dispatched.push([document, ...images]) }, async () => 'a'.repeat(40))
+    const result = await handoff.start(context.service, 7, project.id, { expectedVersion: project.version, revisionId: confirmed.id, repository: 'https://github.com/example/editor' }, 'fixture')
+    assert.equal(result.kind, 'task'); if (result.kind !== 'task') assert.fail()
+    const task = await tasks.readTask(result.task.id); assert.ok(task?.requirementOrigin)
+    assert.deepEqual(task.requirementOrigin.targets, confirmed.screenshots?.map(({ screenId, sha256 }) => ({ screenId, sha256 })))
+    assert.deepEqual(dispatched, [['prd.md', 'design-0.png', 'design-1.png'].map(name => join(context.root, 'uploads', task.id, name))])
+    await verifyCodingMaterials(task.requirementOrigin, dispatched[0])
   } finally { await context.close() }
+})
+
+test('coding handoff checks owner, approvals, busy gate and drift; lost responses and restart never dispatch twice', async () => {
+  const old = 'a'.repeat(40), head = 'b'.repeat(40), repo = 'https://github.com/example/orders'
+  const proposal = structuredClone(prd); proposal.requirements[0].nonVisualReason = 'Internal records only'
+  const context = await fixture({ generate: async (stage, project) => stage === 'analyze' ? { evidence: project.sources.map(source => ({ sourceId: source.id, summary: 'Source', limitations: 'Static' })), questions: [] } : { prd: proposal } }, { loadRemoteCode: async input => ({ ...input, commit: old, files: [{ path: 'src/index.ts', content: 'export const entry = true' }], excluded: 0 }) })
+  try {
+    let project = await context.service.create(7, { title: 'Orders', description: 'Audit records', modelId: 'auto' }, 'fixture')
+    project = await context.service.addRemoteCodeSnapshot(7, project.id, { expectedVersion: project.version, repository: repo, branch: 'main' })
+    for (const stage of ['analyze', 'prd']) {
+      await context.service.launch(7, project.id, { expectedVersion: project.version, stage }, 'fixture'); await context.service.wait(project.id)
+      project = await context.service.detail(7, project.id)
+    }
+    const revisionId = project.revisions[0].id, id = project.id, file = join(context.root, 'tasks.json'), gate = new CodingLaunchGate()
+    let dispatches = 0
+    const store = new TaskStore(file)
+    const connect = (storage: TaskStore) => new RequirementCodingHandoff(context.root, storage, gate, () => { dispatches++ }, async () => head)
+    const handoff = connect(store)
+    const submit = (extra = {}) => handoff.start(context.service, 7, id, { revisionId, expectedVersion: project.version, ...extra }, 'fixture')
+    await assert.rejects(submit(), { statusCode: 409 })
+    project = await context.service.confirm(7, id, { expectedVersion: project.version, target: 'prd' })
+    await assert.rejects(submit(), { statusCode: 409 })
+    project = await context.service.confirm(7, id, { expectedVersion: project.version, target: 'no-design' })
+    await assert.rejects(handoff.lookup(context.service, 9, id, revisionId), { statusCode: 404 })
+    const release = gate.acquire(); await assert.rejects(submit(), { statusCode: 409 }); release()
+    const drift = { kind: 'choose-base', head, designCommits: [old] }
+    assert.deepEqual(await submit(), drift)
+    assert.deepEqual(await submit({ reviewedHead: old, baseCommit: old }), drift)
+    assert.deepEqual(await submit({ reviewedHead: head, baseCommit: 'c'.repeat(40) }), drift)
+    assert.equal(dispatches, 0); assert.equal(store.list().length, 0)
+    const selected = { reviewedHead: head, baseCommit: old, branch: 'release' }
+    const [first, duplicate] = await Promise.all([submit(selected), submit(selected)])
+    assert.deepEqual(first, duplicate); assert.equal(first.kind, 'task'); if (first.kind !== 'task') assert.fail()
+    const task = await store.readTask(first.task.id); assert.ok(task?.requirementOrigin)
+    assert.equal(task.branch, 'release'); assert.equal(task.automationUrl, undefined); assert.equal(task.requirementOrigin.baseCommit, old)
+    const attachment = join(context.root, 'uploads', task.id, 'prd.md')
+    await verifyCodingMaterials(task.requirementOrigin, [attachment]); await writeFile(attachment, 'changed'); await assert.rejects(verifyCodingMaterials(task.requirementOrigin, [attachment]))
+    project = await context.service.detail(7, id)
+    assert.equal(project.remoteCodeConfig?.branch, 'main'); assert.deepEqual(project.codingHandoffs, [{ revisionId, taskId: task.id }])
+    project = await context.service.revise(7, id, { expectedVersion: project.version, instruction: 'Add a distinct feature' })
+    assert.equal(project.revisions.at(-1)?.noDesignConfirmedAt, undefined)
+    const retry = await connect(new TaskStore(file)).start(context.service, 7, id, { revisionId, expectedVersion: 1 }, 'fixture')
+    assert.equal(retry.kind, 'task'); if (retry.kind !== 'task') assert.fail()
+    assert.equal(retry.created, false); assert.equal(retry.task.id, task.id); assert.equal(dispatches, 1)
+  } finally { await context.close() }
+})
+
+test('scoped handoff freezes independent baselines, write scope and repository evidence across reload', async () => {
+  const repositories = { frontend: { repository: 'https://github.com/example/web', directory: 'src' }, backend: { repository: 'https://github.com/example/orders', directory: 'service' } }
+  const commits = { frontend: 'a'.repeat(40), backend: 'b'.repeat(40) }, head = 'c'.repeat(40), quote = 'return order.canCancel();', path = 'service/Orders.java'
+  const proposal = structuredClone(prd); proposal.requirements[0].nonVisualReason = 'Only the API cancellation rule changes.'
+  const context = await fixture({ generate: async (stage, project) => stage === 'analyze' ? { evidence: project.sources.map(source => ({ sourceId: source.id, summary: 'Order cancellation', limitations: 'Not executed', references: source.repositoryRole === 'backend' ? [{ path, quote }] : undefined })), questions: [] } : { prd: proposal } }, { loadRemoteCode: async input => ({ ...input, commit: input.directory === 'service' ? commits.backend : commits.frontend, excluded: 0, files: [input.directory === 'service' ? { path, content: quote } : { path: 'src/orders.ts', content: 'cancelOrder();' }] }) })
+  try {
+    let project = await context.service.create(7, { title: 'Orders', description: 'Implement cancellation', modelId: 'auto', repositories }, 'fixture')
+    for (const role of ['frontend', 'backend'] as const) project = await context.service.addRemoteCodeSnapshot(7, project.id, { expectedVersion: project.version, role, ...repositories[role] })
+    for (const stage of ['analyze', 'prd']) {
+      await context.service.launch(7, project.id, { expectedVersion: project.version, stage }, 'fixture'); await context.service.wait(project.id)
+      project = await context.service.detail(7, project.id); assert.equal(project.jobs.at(-1)?.status, 'succeeded')
+    }
+    for (const target of ['prd', 'no-design']) project = await context.service.confirm(7, project.id, { expectedVersion: project.version, target })
+    const file = join(context.root, 'tasks.json'), store = new TaskStore(file), documents: string[] = []
+    const handoff = new RequirementCodingHandoff(context.root, store, new CodingLaunchGate(), (_task, document) => { documents.push(document) }, async input => input.directory === 'service' ? head : commits.frontend)
+    const selections = [{ ...repositories.frontend, role: 'frontend', writable: false }, { ...repositories.backend, role: 'backend', writable: true }]
+    const body = { revisionId: project.revisions[0].id, expectedVersion: project.version }
+    await assert.rejects(handoff.start(context.service, 7, project.id, { ...body, repositories: selections.slice(1) }, 'fixture'), { statusCode: 400 })
+    assert.deepEqual(await handoff.start(context.service, 7, project.id, { ...body, repositories: selections }, 'fixture'), { kind: 'choose-base', role: 'backend', head, designCommits: [commits.backend] })
+    assert.equal(documents.length, 0)
+    const result = await handoff.start(context.service, 7, project.id, { ...body, repositories: [selections[0], { ...selections[1], reviewedHead: head, baseCommit: head }] }, 'fixture')
+    if (result.kind !== 'task') assert.fail('Expected one coding task')
+    const stored = await new TaskStore(file).readTask(result.task.id); assert.ok(stored?.requirementOrigin)
+    assert.equal(documents.length, 1); await verifyCodingMaterials(stored.requirementOrigin, documents)
+    assert.deepEqual(stored.repositoryTargets, selections.map((selection, index) => ({ ...selection, baseCommit: index ? head : commits.frontend, designCommits: [index ? commits.backend : commits.frontend] })))
+    const material = JSON.parse((await readFile(documents[0], 'utf8')).split('\n\n').at(-1)!)
+    assert.deepEqual(material.repositoryTargets, stored.repositoryTargets)
+    assert.deepEqual(material.repositoryEvidence.map((item: { role: string; commit: string }) => [item.role, item.commit]), Object.entries(commits))
+    assert.deepEqual(material.repositoryEvidence[1].evidence, { sourceId: project.sources[1].id, summary: 'Order cancellation', limitations: 'Not executed', references: [{ path, quote }] })
+  } finally { await context.close() }
+})
+
+test('coding handoff branch uses the selected commit even after the source branch advances', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'handoff-git-'))
+  const git = (...args: string[]) => runGitCommand('git', args, root, 15000)
+  try {
+    await git('init', '-b', 'main'); await git('config', 'user.name', 'Fixture'); await git('config', 'user.email', 'fixture@example.invalid')
+    await git('-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'old'); const old = await git('rev-parse', 'HEAD')
+    await git('-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'new'); await git('remote', 'add', 'origin', root)
+    await createCodingBranch(root, 'copilot/test', old); assert.equal(await git('rev-parse', 'HEAD'), old)
+    await assert.rejects(createCodingBranch(root, 'copilot/unavailable', 'b'.repeat(40)))
+    assert.equal(await git('branch', '--show-current'), 'copilot/test')
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

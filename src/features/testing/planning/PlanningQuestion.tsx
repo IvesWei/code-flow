@@ -13,7 +13,7 @@ export function PlanningQuestion({ project, busy, onAnswer }: { project: Plannin
       <fieldset disabled={busy}>
         {question.choices.length > 0 && <div className="planning-question-choices" role="radiogroup" aria-label="确认选项">{question.choices.map((choice, index) => <label className="testing-check" key={index}><input type="radio" name={`question-${question.id}`} value={choice} checked={answer === choice} onChange={() => setAnswer(choice)} /><span>{choice}</span></label>)}</div>}
         {question.allowFreeform && <label>回复 Copilot<textarea rows={3} value={answer} maxLength={3000} onChange={event => setAnswer(event.target.value)} /></label>}
-        <button className="planning-answer-submit" type="submit" disabled={busy || !answer.trim()}>{busy ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}提交答复并重新规划</button>
+        <button className="planning-answer-submit" type="submit" disabled={busy || !answer.trim()}>{busy ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}{question.reviewLoop ? '提交答复并继续审查' : '提交答复并重新规划'}</button>
       </fieldset>
     </form>
   </section>

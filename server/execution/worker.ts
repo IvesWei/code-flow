@@ -6,7 +6,8 @@ import type { CodingTask, SelfTestArtifact, SelfTestCase, AcceptanceAssessment }
 import { casePolicy, createExecutionPlan, executionSummary } from '../../shared/test-policy.js'
 import { customReady } from '../../shared/case-review.js'
 import { changedFiles, taskChangeFiles } from '../git/changes.js'
-import { run } from '../git/git.js'
+import { createCodingBranch, run } from '../git/git.js'
+import { verifyCodingMaterials } from '../requirements/coding-materials.js'
 import { prohibitedGitOperation } from '../git/git-guard.js'
 import { executeTestCase, supportedTestScript, shouldRunBrowserCase } from '../verification/self-test.js'
 import { generateTestBatches } from '../verification/test-plan-generation.js'
@@ -30,6 +31,8 @@ import { appendSerializedDecisionSuffix } from './prompts.js'
 import { CodingAgent } from './coding-agent.js'
 import { AgentBoundaryError } from '../agents/runtime.js'
 import { agentFileAccess } from '../agents/workspace.js'
+import { codingPrdTool, prepareRepositoryWorkspaces, repositoryFileTools, reviewRepository } from '../git/repository-workspace.js'
+import { repositoryGroups } from '../../shared/code-repositories.js'
 
 interface UserAnswer {
   answer: string
@@ -80,8 +83,15 @@ export class CodingWorker {
     this.running.add(task.id)
     try {
       await agent.record('started')
+      if (task.requirementOrigin) await verifyCodingMaterials(task.requirementOrigin, [prdPath, ...designPaths])
       const workspace = join(this.root, 'workspaces', task.id)
-      if (selfTestOnly) {
+      const targets = task.repositoryTargets
+      if (targets) {
+        if (selfTestOnly) throw new Error('分仓编码不启动自测')
+        this.store.status(task.id, 'CLONING', '正在核对各仓库的基线与授权范围'); await this.store.flush()
+        await prepareRepositoryWorkspaces(task, workspace)
+        this.store.update(task.id, { workspace }); this.store.status(task.id, 'CODING', '分仓工作区已准备，开始编码')
+      } else if (selfTestOnly) {
         this.store.status(task.id, 'SELF_TEST', '在现有分支和工作目录上补跑编码自测')
         this.store.update(task.id, { selfTestError: undefined, changes: taskChangeFiles(this.store.get(task.id)!) })
       } else if (!guidance) {
@@ -93,7 +103,7 @@ export class CodingWorker {
         cloneArgs.push('--', task.repository, workspace)
         await run('git', cloneArgs, this.root, 120_000)
         const createdBranch = `copilot/task-${task.id.slice(0, 8)}`
-        await run('git', ['switch', '-c', createdBranch], workspace, 15_000)
+        await createCodingBranch(workspace, createdBranch, task.requirementOrigin?.baseCommit)
         this.store.update(task.id, { workspace, createdBranch })
         this.store.entry(task.id, 'info', `已创建本地分支 ${createdBranch}`)
         this.store.status(task.id, 'CODING', '仓库已拉取，Copilot 正在编码')
@@ -144,10 +154,17 @@ export class CodingWorker {
           } finally { progressWaiter?.resume() }
         },
       }
+      if (targets) {
+        const tools = [...repositoryFileTools(targets, workspace), ...(/\.(?:md|txt)$/i.test(prdPath) ? [codingPrdTool(await readFile(prdPath, 'utf8'))] : [])], names = [...tools.map(tool => tool.name), 'ask_user']
+        baseSessionConfig.tools = tools; baseSessionConfig.availableTools = names
+        baseSessionConfig.hooks = { onPreToolUse: request => names.includes(request.toolName) ? undefined : { permissionDecision: 'deny', permissionDecisionReason: '分仓任务仅允许受限文件工具' } }
+        baseSessionConfig.onPermissionRequest = async () => ({ kind: 'reject', feedback: '仓库访问仅通过分端工具；不执行命令、迁移或 Git 写操作' })
+      }
       const sessionConfig = agent.configure(baseSessionConfig)
       if (!selfTestOnly) {
-        client = new CopilotClient({ workingDirectory: workspace, baseDirectory: sessionDirectory, gitHubToken: token, useLoggedInUser: false, env: executionEnvironment() })
-        const opened = await openTaskSession(client, this.store, task.id, sessionDirectory, sessionConfig, !!guidance, allowNewSession)
+        client = new CopilotClient({ ...(targets ? { mode: 'empty' as const } : {}), workingDirectory: workspace, baseDirectory: sessionDirectory, gitHubToken: token, useLoggedInUser: false, env: executionEnvironment() })
+        const continuing = !!guidance && !(targets && !task.workspace && !task.copilotSession)
+        const opened = await openTaskSession(client, this.store, task.id, sessionDirectory, sessionConfig, continuing, allowNewSession)
         session = opened.session
         if (opened.restored) recoveryContext = undefined
         this.store.entry(task.id, 'info', opened.restored ? '已恢复原 SDK 会话与对话历史；中断命令不会自动重放' : '已创建并保存 SDK 会话')
@@ -261,11 +278,20 @@ export class CodingWorker {
           ...(recoveryContext ? [recoveryContext] : []),
           ...(guidance ? [`用户补充说明：${guidance}`, `上次失败：${previousError || '执行未完成'}`, `上次验收结果：${(previousChecks || []).filter((check) => !check.passed).map((check) => `${check.name}: ${check.output}`).join('\n').slice(0, 6000)}`, `上次自测问题：${(previousTests || []).filter((item) => item.status !== 'passed').map((item) => `${item.id} ${item.title}: ${item.output || item.status}`).join('\n').slice(0, 6000)}`, '请先解决上次失败的原因，保留已有代码修改，再继续完成任务。'] : []),
           '先阅读仓库约定和附件。遇到确实需要用户做业务决策的问题时使用 ask_user 工具，不要猜测。',
-          '完成代码后运行仓库现有的相关验证，不要提交、推送代码或部署。最后简述修改和未解决的问题。',
+          ...(targets ? [`仓库分工（role、模块、已核实提交、writable）：${JSON.stringify(targets)}。使用 read_prd（若提供）分段读取完整文本规格，PDF 和目标图作为本次附件。用 repo_list/read 分端核对调用与接口，repo_write/delete 只能修改获准的源码；路径相对各模块。没有终端，不运行服务、迁移或测试。说明每端修改及未验证项。`] : ['完成代码后运行仓库现有的相关验证，不要提交、推送代码或部署。最后简述修改和未解决的问题。']),
         ].join('\n'),
         attachments,
       }, 20 * 60_000)
       if (!response) throw new Error('Copilot 未返回完成消息')
+      if (targets) {
+        const publications: NonNullable<CodingTask['publications']> = {}, changes: string[] = []
+        for (const group of repositoryGroups(targets)) {
+          const publication = await reviewRepository(task, workspace, group)
+          publications[group[0].role] = publication; changes.push(...publication.files.map(file => `${group[0].role}/${file}`))
+        }
+        if (!changes.length) throw new Error('编码结束但授权范围内没有代码变更')
+        this.store.update(task.id, { publications, changes, checks: [] }); this.store.status(task.id, 'PUBLISH_PENDING', '编码完成，等待按仓库确认变更；未运行仓库命令'); return
+      }
       this.store.entry(task.id, 'info', 'Copilot 编码结束，正在汇总变更和可用的项目脚本')
       const changes = await changedFiles(workspace)
       this.store.update(task.id, { changes })

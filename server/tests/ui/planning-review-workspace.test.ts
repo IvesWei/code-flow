@@ -73,12 +73,13 @@ test('selected review workspace persists scopes, isolates controls and validates
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import { PlanningCases } from '/src/features/testing/planning/PlanningCases.tsx';
+    import { PlanningProgress } from '/src/features/testing/planning/PlanningProgress.tsx';
     import '/src/styles/index.css'; import '/src/styles/App.css'; import '/src/styles/testing.css';
     function Fixture() {
       const [project, setProject] = React.useState();
       React.useEffect(() => { fetch('/api/review-fixture').then(response => response.json()).then(setProject); const update = event => setProject(event.detail); window.addEventListener('fixture-project', update); return () => window.removeEventListener('fixture-project', update); }, []);
       async function post(action, body) { const response = await fetch('/api/review-fixture/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); const value = await response.json(); if (!response.ok) throw new Error(value.error); if (action !== 'proceed') setProject(value); }
-      return project && React.createElement('main', { className: 'testing-shell testing-workspace', style: { maxWidth: 1100, margin: 'auto', padding: 16 } }, React.createElement(PlanningCases, { project, busy: false, onReview: operation => post('review', operation), onEdit: (caseId, caseDefinition, version) => post('edit', { caseId, caseDefinition, version }), onOptimize: operation => post('optimize', operation), onProceed: scope => post('proceed', scope) }));
+      return project && React.createElement('main', { className: 'testing-shell testing-workspace', style: { maxWidth: 1100, margin: 'auto', padding: 16 } }, React.createElement(PlanningProgress, { project }), React.createElement(PlanningCases, { project, busy: false, onReview: operation => post('review', operation), onEdit: (caseId, caseDefinition, version) => post('edit', { caseId, caseDefinition, version }), onOptimize: operation => post('optimize', operation), onProceed: scope => post('proceed', scope) }));
     }
     createRoot(document.getElementById('root')).render(React.createElement(Fixture));
   </script></body></html>`
@@ -93,6 +94,27 @@ test('selected review workspace persists scopes, isolates controls and validates
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     let current = structuredClone(project)
+    current.status = 'interrupted'
+    const manualReason = '已达到单条用例 2 次修复上限。'
+    current.draft!.repairFlow = { round: 1, phase: 'repair', requests: 6, pending: ['TC-8', 'TC-9'], history: [],
+      changes: [{ round: 1, caseId: 'TC-1', before: 'before', after: 'after', issueKey: 'finding', priorAssertions: ['结果可观察'] }],
+      manual: [{ round: 1, caseId: 'TC-6', reason: manualReason }],
+      discarded: [{ round: 1, caseId: 'TC-6', reason: 'Rejected policy change', diagnostics: [{ field: 'classification.priority', message: '保留原优先级，不能通过候选修订改变用例执行策略或减少原设计中的验收断言。' }] }],
+    }
+    const revision = { definitionFingerprint: 'definition', contextFingerprint: 'context', sourceContextFingerprint: 'source', checkedAt: '2026-12-01T09:00:00Z' }
+    const reversal = { previousCheckedAt: '2026-11-27T09:00:00Z', reportedAt: revision.checkedAt, finding: '未核实页面刷新后数据是否仍然存在' }
+    const longQuote = '当前已保存的原始说明与状态要求均需要保持一致，不能假设未经验证的前置流程。'.repeat(4)
+    current.draft!.caseReviewRecords = [
+      { ...revision, caseId: 'TC-2', status: 'qualified' },
+      { ...revision, caseId: 'TC-3', status: 'rejected', reversal: { ...reversal, evidence: { requirementId: 'REQ-1', requirementQuote: longQuote, field: 'steps', caseQuote: '提交并查询结果', consequence: '可能将未持久化的数据误判为通过' } } },
+      { ...revision, caseId: 'TC-4', status: 'unknown', reversal },
+      { ...revision, caseId: 'TC-5', status: 'qualified', transition: 'repaired' },
+      { ...revision, caseId: 'TC-7', status: 'rejected', transition: 'still_rejected' },
+    ]
+    current.draft!.reviewBatches = [
+      { caseIds: ['TC-2'], reused: true, result: { qualified: true, issues: [], caseIssues: [] } },
+      { caseIds: ['TC-3', 'TC-4', 'TC-5', 'TC-7'], result: { qualified: false, issues: [reversal.finding], caseIssues: [{ caseId: 'TC-3', message: reversal.finding }] } },
+    ]
     let rejectProceed = false
     const posts: { action: string; body: Record<string, unknown> }[] = []
     await page.route('**/api/review-fixture**', async route => {
@@ -109,6 +131,7 @@ test('selected review workspace persists scopes, isolates controls and validates
       if (action === 'edit') { current.draft!.cases = current.draft!.cases.map(item => item.id === body.caseId ? body.caseDefinition : item); current.draft!.definitionFingerprint = `edited-${current.version}` }
       if (action === 'optimize' || action === 'edit') {
         current.draft!.customReview = undefined
+        current.draft!.reviewBatches = []
         current.events.push({ at: '', kind: 'info', text: `planning:generation:operation-${current.version}` }, { at: '', kind: 'info', text: action === 'edit' ? 'Manually edited TC-1; all prior design reviews invalidated.' : 'Planning optimize: TC-1; a new design review is required.' })
       }
       return reply(current)
@@ -116,6 +139,7 @@ test('selected review workspace persists scopes, isolates controls and validates
     await page.goto(`http://127.0.0.1:${address.port}/__planning-review`, { waitUntil: 'networkidle' })
     const library = page.getByRole('region', { name: '用例设计列表', exact: true })
     const review = page.getByRole('region', { name: '审查工作区', exact: true })
+    const progress = page.getByRole('region', { name: '用例生成进度', exact: true })
     const update = async () => { await page.evaluate(value => window.dispatchEvent(new CustomEvent('fixture-project', { detail: value })), current) }
     await expect(review).toBeVisible()
     await library.getByRole('checkbox', { name: '选择全部筛选结果（25 条）', exact: true }).check()
@@ -133,6 +157,25 @@ test('selected review workspace persists scopes, isolates controls and validates
     await library.getByRole('searchbox', { name: '搜索用例', exact: true }).fill('')
     for (const width of [1440, 1367, 390, 320]) {
       await page.setViewportSize({ width, height: 1000 })
+      await expect(progress.locator('.planning-repair-summary')).toContainText('已修订待复审 1 条 · 待修 2 条（TC-8 起） · 待人工核对 1 条')
+      const manual = progress.getByText('待人工核对用例', { exact: true })
+      const diagnostic = progress.getByText('候选校验记录 · 1 次', { exact: true })
+      const conclusions = progress.getByText('复审结论 · 沿用 1 条 · 已修订通过 1 条 · 仍不通过 1 条 · 新发现 1 条 · 待核实 1 条', { exact: true })
+      await conclusions.press('Enter')
+      await expect(conclusions).toBeFocused()
+      await expect(progress.getByText(`需求 REQ-1：${longQuote}`, { exact: true })).toBeVisible()
+      await expect(progress.getByText('TC-4 · 改判待人工核实', { exact: true })).toBeVisible()
+      await expect(progress.getByText('沿用上次通过结论', { exact: true })).toBeVisible()
+      const evidenceBounds = await progress.locator('.planning-review-delta').boundingBox()
+      assert.ok(evidenceBounds && evidenceBounds.x >= 0 && evidenceBounds.x + evidenceBounds.width <= width)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+      await page.screenshot({ path: join(temporary, `review-evidence-${width}.png`), fullPage: true })
+      await conclusions.click()
+      await manual.press('Enter')
+      await expect(manual).toBeFocused()
+      await expect(progress.getByText(`TC-6：${manualReason}`, { exact: true })).toBeVisible()
+      await diagnostic.click()
+      await expect(progress.getByText(/TC-6 · 第 1 轮：classification.priority：保留原优先级/)).toBeVisible()
       for (const label of ['用例类型', '每页审查用例']) {
         const trigger = page.getByRole('combobox', { name: label, exact: true })
         await trigger.click()
@@ -151,9 +194,19 @@ test('selected review workspace persists scopes, isolates controls and validates
         await page.getByRole('heading', { name: '审查工作区', exact: true }).click()
         await expect(menu).toHaveCount(0)
       }
-      const bounds = await page.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, valid: [...document.querySelectorAll('.planning-case-filters > *, .planning-review-workspace, .planning-review-case')].every(element => { const box = element.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth }) , overlap: [...document.querySelectorAll('.planning-review-case')].some(element => { const [details, button] = [...element.children].map(child => child.getBoundingClientRect()); return details.right > button.left }) }))
+      const bounds = await page.evaluate(() => ({ overflow: document.documentElement.scrollWidth > innerWidth, valid: [...document.querySelectorAll('.planning-case-filters > *, .planning-review-workspace, .planning-review-case, .planning-live > details, .planning-live li')].every(element => { const box = element.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth && element.scrollWidth <= element.clientWidth }) , overlap: [...document.querySelectorAll('.planning-review-case')].some(element => { const [details, button] = [...element.children].map(child => child.getBoundingClientRect()); return details.right > button.left }) }))
       assert.deepEqual(bounds, { overflow: false, valid: true, overlap: false }, JSON.stringify({ width, ...bounds }))
+      await manual.press('Enter')
+      await diagnostic.click()
     }
+    current.draft!.repairFlow.phase = 'blocked'
+    current.draft!.repairFlow.pending = []
+    current.draft!.repairFlow.stopReason = '仍有 1 条用例待人工核对，请逐条处理后重新审查。'
+    current.draft!.assessment = { status: 'rejected', checkedAt: '', issues: [], coveredIds: ['REQ-1'], missingIds: [], caseReviews: [{ caseId: 'TC-1', status: 'qualified' }, { caseId: 'TC-6', status: 'unknown' }] }
+    current.status = 'failed'
+    await update()
+    await expect(progress).toContainText('已修订待复审 0 条 · 待修 0 条 · 待人工核对 1 条')
+    await expect(progress).toContainText(current.draft!.repairFlow.stopReason)
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.reload({ waitUntil: 'networkidle' })
     await expect(review).toContainText('已选 25 条')

@@ -1,6 +1,9 @@
 import type { PlaywrightExecutionBinding, TestExecutionResult } from './test-execution.js'
 
 export type TaskStatus = 'QUEUED' | 'CLONING' | 'CODING' | 'NEEDS_INPUT' | 'VERIFYING' | 'PUBLISH_PENDING' | 'SELF_TEST' | 'TEST_EXECUTION' | 'REVIEW' | 'ACCEPTED' | 'SUCCESS' | 'FAILED'
+export const taskStatusLabels: Record<TaskStatus, string> = {
+  QUEUED: '等待开始', CLONING: '拉取仓库', CODING: '正在编码', NEEDS_INPUT: '等待确认', VERIFYING: '正在检查', PUBLISH_PENDING: '等待确认推送', SELF_TEST: '正在规划用例', TEST_EXECUTION: '正在执行用例', REVIEW: '待验收', ACCEPTED: '已接受风险', SUCCESS: '已完成', FAILED: '执行失败',
+}
 
 export interface SelfTestCase {
   id: string
@@ -123,6 +126,9 @@ export interface SelfTestArtifact {
 
 export interface CodingTask {
   id: string
+  repositoryTargets?: import('./code-repositories.js').CodingRepositoryTarget[]
+  publications?: Partial<Record<import('./code-repositories.js').RepositoryRole, NonNullable<CodingTask['publication']> & { unchanged?: boolean }>>
+  workflow?: 'coding-delivery-v1'
   ownerId?: number
   modelId?: string
   activeModelId?: string
@@ -147,6 +153,7 @@ export interface CodingTask {
   automationUrl?: string
   automationRuns?: AutomationRun[]
   testingLinks?: { planningProjectId?: string; caseSetId?: string; executionRunId?: string }
+  requirementOrigin?: { projectId: string; projectTitle: string; revisionId: string; revisionNumber: number; baseCommit: string; designCommits: string[]; directory?: string; bundleId: string; prdHash: string; targets: { screenId: string; sha256: string }[] }
   prdName: string
   designNames: string[]
   status: TaskStatus

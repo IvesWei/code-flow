@@ -101,7 +101,8 @@ test('detail preserves DSL and unknown browser scripts and screenshot links', ()
 test('dashboard reads optional summary evidence while preserving legacy row status and navigation controls', () => {
   const structuredRun = { caseId: 'TC-1', title: 'Save', status: 'passed' as const, executionResult: result('incomplete') }
   const task: TaskSummary = { id: 'task', repository: 'repo', status: 'SUCCESS', createdAt: now, updatedAt: now, hasWorkspace: true, caseCount: 2, automationCount: 2, runnable: false, runs: [structuredRun, { caseId: 'TC-2', title: 'Old browser', status: 'passed' }] }
-  const html = renderToStaticMarkup(createElement(AutomationDashboard, { tasks: [task], onStart: () => {}, onOpenRun: () => {}, startingId: null, busy: false, authenticated: true }))
+  const html = renderToStaticMarkup(createElement(AutomationDashboard, { tasks: [task], onOpenRun: () => {} }))
+  assert.doesNotMatch(html, /执行用例<\/button>/)
   assert.equal((html.match(/class="automation-run-row"/g) || []).length, 2)
   assert.match(html, /执行引擎：Playwright Test/)
   assert.match(html, /必验断言 1\/2/)

@@ -9,7 +9,8 @@ export function canonicalScopeIds(value: unknown): string[] {
 export function validatePackageScope(value: Pick<CasePackage, 'scope' | 'baseline' | 'cases'>): void {
   const scope = value.scope
   if (scope === undefined) return
-  if (!scope || scope.mode !== 'custom' || Object.keys(scope).some(key => !['mode', 'caseIds', 'reason', 'originalDefinitionFingerprint'].includes(key))
+  if (!scope || scope.mode !== 'custom' || Object.keys(scope).some(key => !['mode', 'caseIds', 'reason', 'originalDefinitionFingerprint', 'originalCaseCount'].includes(key))
+    || scope.originalCaseCount !== undefined && (!Number.isSafeInteger(scope.originalCaseCount) || scope.originalCaseCount < value.cases.length || scope.originalCaseCount > 1000)
     || typeof scope.reason !== 'string' || !scope.reason.trim() || scope.reason !== scope.reason.trim() || scope.reason.length > 2000
     || !/^[a-f0-9]{64}$/.test(scope.originalDefinitionFingerprint)) throw new PlanningError('INVALID_INPUT')
   const ids = canonicalScopeIds(scope.caseIds)
@@ -41,7 +42,7 @@ export function scopedPlanning(draft: PlanningDraft, caseIds: unknown, reason: u
   const referenced = new Set(selected.flatMap(item => item.requirementIds || []))
   const baseline = draft.baseline.filter(item => referenced.has(item.id)).map(item => ({ ...structuredClone(item), required: false }))
   const qualified = qualifiedPlanning({ baseline, cases: selected, assessment: review.assessment })
-  const scope: NonNullable<CasePackage['scope']> = { mode: 'custom', caseIds: ids, reason: reason.trim(), originalDefinitionFingerprint }
+  const scope: NonNullable<CasePackage['scope']> = { mode: 'custom', caseIds: ids, reason: reason.trim(), originalDefinitionFingerprint, originalCaseCount: draft.cases.length }
   validatePackageScope({ ...qualified, scope })
   const definitionFingerprint = planningDigest({ baseline: qualified.baseline, cases: qualified.cases })
   const sourceFingerprint = draft.sourceFingerprint

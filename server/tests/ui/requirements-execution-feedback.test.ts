@@ -32,6 +32,8 @@ test('long operations provide contextual feedback before completion and preserve
       let project = structuredClone(fixture)
       let pending: { path: string; finish: (fail: boolean) => void } | undefined
       const writes: string[] = [], unexpected: string[] = [], errors: string[] = []
+      const traceReads: string[] = [], replyReads: string[] = []
+      let failHistory = true
       const prdRetries: Record<string, unknown>[] = []
       const page = await browser.newPage({ viewport: { width, height: 1000 } })
       page.on('pageerror', error => errors.push(error.message))
@@ -44,6 +46,18 @@ test('long operations provide contextual feedback before completion and preserve
           if (path === '/api/tasks') return reply({ items: [], busy: false })
           if (path === root) return reply([project])
           if (path === `${root}/${project.id}`) return reply(project)
+          if (path === `${root}/${project.id}/jobs/prd/trace/prd-5` && new URL(request.url()).searchParams.get('offset') === '4000') { replyReads.push(path); return reply({ text: '末尾校验' }) }
+          const traceJob = project.jobs.find(job => path === `${root}/${project.id}/jobs/${job.id}/trace`)
+          if (traceJob) {
+            const after = new URL(request.url()).searchParams.get('after')
+            traceReads.push(traceJob.id)
+            if (traceJob.id === 'prior-prd' && failHistory) return reply({ error: '隔离读取失败' }, 503)
+            const step = (kind: string, title: string, index: number, detail?: string) => ({ id: `${traceJob.id}-${index}`, kind, title, detail, at, requestIndex: 1, conversationId: traceJob.id })
+            if (after === 'last') return reply({ entries: [], hasMore: false })
+            if (traceJob.id !== 'prd') return reply({ entries: [step('assistant.message', 'AI 回复', 1, '仅属于上一轮的模型回复')], hasMore: false, cursor: 'last' })
+            if (after === 'next') return reply({ entries: [step('assistant.turn_end', '模型轮次结束', 6)], hasMore: false, cursor: 'last' })
+            return reply({ entries: [step('request', '向模型发送请求', 1), step('assistant.turn_start', '模型轮次开始', 2), { ...step('tool.execution_start', '调用工具：workspace_read', 3), toolCallId: 'tool-1' }, { ...step('tool.execution_complete', '工具执行成功', 4), toolCallId: 'tool-1' }, { ...step('assistant.message', 'AI 回复', 5, '本次取证回复'.repeat(800).slice(0, 4000)), truncated: true }], hasMore: true, cursor: 'next' })
+          }
         }
         const operation = path.slice(`${root}/${project.id}`.length)
         if ((request.method() === 'POST' && ['/code-snapshot', '/remote-code-snapshot', '/jobs'].includes(operation)) || (request.method() === 'PATCH' && operation === '/preview')) {
@@ -172,16 +186,40 @@ test('long operations provide contextual feedback before completion and preserve
       project.version++
       await expect(evidence.getByRole('progressbar')).toHaveCount(0, { timeout: 10000 })
 
-      project.jobs.push({ id: 'prd', stage: 'prd', status: 'running', startedAt: at })
+      project.jobs.push({ id: 'prior-prd', stage: 'prd', status: 'failed', startedAt: at, endedAt: at, error: '上一次 PRD 失败' }, { id: 'prd', stage: 'prd', status: 'running', startedAt: at })
       project.status = 'running'
-      project.events.push({ id: 'capture', at, text: '正在获取客户列表页面快照，等待页面渲染完成' })
+      project.events.push({ id: 'legacy', at, text: '无法归属的旧进度' }, { id: 'old-capture', at, jobId: 'prior-prd', text: '上一次取证进度' }, { id: 'agent', at, jobId: 'prd', text: 'agent:{"kind":"started","role":"RequirementAgent","runId":"fixture-run"}' }, { id: 'capture', at, jobId: 'prd', text: '正在获取客户列表页面快照，等待页面渲染完成' })
       project.version++
       await page.reload({ waitUntil: 'networkidle' })
       await expect(preview.getByRole('status').filter({ hasText: '正在获取客户列表页面快照' })).toBeVisible()
       await assertFit(preview.getByRole('status').filter({ hasText: '正在获取客户列表页面快照' }))
+      assert.deepEqual(traceReads, [], 'No audit traffic before the records tab is visible')
       await tab('任务记录').click()
       const activity = page.getByRole('tabpanel', { name: /^任务记录/ })
       await expect(activity.getByRole('status')).toContainText('正在获取客户列表页面快照')
+      const history = activity.getByRole('region', { name: '阶段任务', exact: true }), records = activity.getByRole('region', { name: '阶段执行记录', exact: true })
+      const selected = history.getByRole('button', { name: /生成 PRD.*第 2 次/ }), prior = history.getByRole('button', { name: /生成 PRD.*第 1 次/ })
+      await expect(selected).toHaveAttribute('aria-pressed', 'true')
+      await expect(records).not.toContainText('上一次取证进度'); await expect(records).not.toContainText('无法归属的旧进度')
+      const agent = records.locator('.requirements-trace-note'); await expect(agent.locator('pre')).toBeHidden()
+      await agent.locator('summary').click(); await expect(agent.locator('pre')).toContainText('fixture-run'); await agent.locator('summary').click()
+      const group = records.locator('details.requirements-trace-request'), summary = group.locator(':scope > summary')
+      await expect(summary).toContainText('1 个模型轮次 · 1 次工具调用'); await expect(group).not.toHaveAttribute('open', '')
+      await summary.focus(); await page.keyboard.press('Enter')
+      await expect(group.getByText('第 1 轮 · 模型轮次开始')).toBeVisible(); await expect(group.getByText('工具执行成功 · workspace_read')).toBeVisible()
+      const response = group.locator('.requirements-trace-reply'); await expect(response.locator('pre')).toBeHidden()
+      await response.locator('summary').click(); await expect(response.locator('pre')).not.toContainText('末尾校验'); assert.equal(replyReads.length, 0)
+      await response.getByRole('button', { name: '继续读取回复' }).press('Enter'); await expect(response.locator('pre')).toContainText('末尾校验'); assert.equal(replyReads.length, 1); await assertFit(records)
+      await page.screenshot({ path: join(temporary, `job-trace-expanded-${width}.png`), fullPage: true })
+      await records.getByRole('button', { name: '加载后续记录' }).click(); await expect(group.getByText('第 1 轮 · 模型轮次结束')).toBeVisible()
+      await records.getByRole('button', { name: '全部', exact: true }).click(); await expect(records.locator('.requirements-trace-reply pre')).toBeVisible(); await expect(agent.locator('pre')).toBeVisible()
+      await records.getByRole('button', { name: '重点', exact: true }).click(); await expect(summary).toBeVisible(); await expect(group.locator('pre')).toBeHidden()
+      await prior.focus(); await page.keyboard.press('Enter'); await expect(prior).toHaveAttribute('aria-pressed', 'true')
+      await expect(records).toContainText('上一次取证进度'); await expect(records).not.toContainText('正在获取客户列表页面快照'); await expect(records).not.toContainText('末尾校验')
+      await expect(records.getByRole('alert')).toContainText('隔离读取失败'); failHistory = false; await records.getByRole('button', { name: '重试', exact: true }).click()
+      await records.getByRole('button', { name: '全部', exact: true }).click(); await expect(records.locator('pre')).toHaveText('仅属于上一轮的模型回复')
+      await activity.locator('.requirements-unassigned-events > summary').click(); await expect(activity.getByText('无法归属的旧进度', { exact: true })).toBeVisible()
+      await selected.click(); await expect(records.getByRole('button', { name: '重点', exact: true })).toHaveAttribute('aria-pressed', 'true')
       await tab('系统产物').click()
       await expect(artifacts.getByRole('status')).toContainText('正在获取客户列表页面快照')
       await page.screenshot({ path: join(temporary, `capture-pending-${width}.png`), fullPage: true })

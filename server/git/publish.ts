@@ -4,11 +4,13 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { CodingTask } from '../../shared/task.js'
 import { changedFiles } from './changes.js'
 import { run, validateRepository } from './git.js'
+import { repositoryGroups, roleBranch } from '../../shared/code-repositories.js'
 
 const git = (workspace: string, ...args: string[]) => run('git', args, workspace, 30_000)
 
 async function assertTarget(task: CodingTask, workspace: string): Promise<void> {
-  if (!task.createdBranch || task.createdBranch !== `copilot/task-${task.id.slice(0, 8)}` || !/^copilot\/task-[0-9a-f]{8}$/.test(task.createdBranch) ||
+  const branches = task.repositoryTargets ? repositoryGroups(task.repositoryTargets).filter(group => group.some(item => item.writable) && group[0].repository === task.repository).map(group => roleBranch(task.id, group[0].role)) : [`copilot/task-${task.id.slice(0, 8)}`]
+  if (!task.createdBranch || !branches.includes(task.createdBranch) || !/^copilot\/task-[0-9a-f]{8}(?:-frontend|-backend)?$/.test(task.createdBranch) ||
     (await git(workspace, 'branch', '--show-current')).trim() !== task.createdBranch) throw new Error('任务分支已改变，拒绝推送')
   const origin = (await git(workspace, 'remote', 'get-url', 'origin')).trim()
   const pushUrls = (await git(workspace, 'remote', 'get-url', '--push', '--all', 'origin')).split(/\r?\n/)
@@ -24,6 +26,7 @@ export async function publicationSnapshot(task: CodingTask, workspace: string): 
   const baseCommit = await git(workspace, 'rev-parse', 'HEAD')
   const digest = createHash('sha256')
   const blobs: Record<string, string | null> = {}
+  if (task.repositoryTargets) digest.update(JSON.stringify([task.id, task.repository, task.createdBranch]))
   digest.update(baseCommit)
   digest.update(await git(workspace, 'status', '--porcelain=v1', '-z', '-uall'))
   for (const file of files) {
@@ -61,6 +64,15 @@ export async function publishBranch(task: CodingTask, workspace: string, confirm
     const committed = (await git(workspace, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', 'HEAD')).split('\0').filter(Boolean)
     if (parent !== baseCommit || message !== `chore: save coding task ${task.id.slice(0, 8)}` ||
         (await changedFiles(workspace)).length || !sameFiles(committed, task.publication.files)) throw new Error('基线提交已改变，拒绝推送')
+    if (task.repositoryTargets) {
+      const blobs = task.publication.blobs ?? {}
+      if (!sameFiles(Object.keys(blobs), committed)) throw new Error('本地提交与已确认内容不一致，拒绝推送')
+      for (const file of committed) {
+        const entry = await git(workspace, 'ls-tree', '-z', head, '--', `:(literal)${file}`)
+        const blob = entry ? /^100(?:644|755) blob ([0-9a-f]+)\t/.exec(entry)?.[1] : null
+        if (blob !== blobs[file]) throw new Error('本地提交与已确认内容不一致，拒绝推送')
+      }
+    }
     commit = head
     await saveCommit(commit)
   }

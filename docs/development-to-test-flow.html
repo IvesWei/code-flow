@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>代码开发至自动测试流程</title>
+  <title>历史编码自测流程</title>
   <style>
     :root { color-scheme: light; --ink: #18232d; --line: #ccd5dc; --paper: #fff; }
     * { box-sizing: border-box; }
@@ -37,8 +37,8 @@
 </head>
 <body>
   <header>
-    <h1>代码开发完成 → 用例自动执行完成</h1>
-    <p class="summary">当前实现：工程检查 → 人工发布确认 → 用例生成 → 串行执行 → 证据保存与结果判定</p>
+    <h1>历史编码自测流程</h1>
+    <p class="summary">此图用于解读归档记录。当前新旧编码任务均在交付后结束；用例规划和执行请从独立工作区发起。<a href="architecture.html#flows">查看当前流程</a></p>
   </header>
   <div class="toolbar" aria-label="流程图工具栏">
     <button class="icon" id="minus" title="缩小" aria-label="缩小">−</button>
@@ -60,9 +60,9 @@
     <section class="notes" aria-label="流程边界">
       <div><h2>发布与测试的先后关系</h2><p>推送只包含确认时的变更。后续生成的测试文件留在本地，不会自动补推，也不自动创建 PR、合并主分支或部署。</p></div>
       <div><h2>自动执行的前置条件</h2><p>测试文件优先执行；没有测试文件且提供本机 HTTP 预览地址才走浏览器。被测应用需提前启动，平台不会自动启动应用。</p></div>
-      <div><h2>重试与中断</h2><p>用例规划与执行共用最多三轮循环，浏览器脚本格式最多修正一次。服务重启中断自测时转为 REVIEW，保留记录供继续自测。</p></div>
+      <div><h2>重试与中断</h2><p>旧流程的用例规划与执行共用最多三轮循环，浏览器脚本格式最多修正一次。服务重启中断旧自测时转为 REVIEW，记录在历史自测中只读查看。</p></div>
     </section>
-    <footer>实现依据：server/execution/worker.ts · server/index.ts · server/verification/self-test.ts · server/verification/browser-automation.ts · server/git/publish.ts · server/tasks/store.ts。该图描述代码实现，不代表某个任务已经运行通过。</footer>
+    <footer>历史实现依据：server/execution/worker.ts · server/verification/self-test.ts · server/verification/browser-automation.ts · server/git/publish.ts · server/tasks/store.ts。该图不代表当前可发起旧自测，也不代表某个任务已经通过。</footer>
   </main>
   <script>
     const svg = document.getElementById('diagram');

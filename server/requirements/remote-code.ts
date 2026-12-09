@@ -139,6 +139,18 @@ function isolatedEnvironment(home: string): NodeJS.ProcessEnv {
   }
 }
 
+export async function resolveCodingHead(input: RemoteCodeInput): Promise<string> {
+  const config = validateRemoteCodeInput(input)
+  const home = await mkdtemp(join(tmpdir(), 'codeflow-head-'))
+  try {
+    const ref = config.branch ? `refs/heads/${config.branch}` : 'HEAD'
+    const output = await runRemoteGit([...gitConfiguration(home), 'ls-remote', '--exit-code', '--', config.repository, ref], { cwd: home, env: isolatedEnvironment(home), signal: AbortSignal.timeout(25000), timeoutMs: 20000, maxBuffer: 8192 })
+    const [commit, exactRef] = output.toString('utf8').trim().split('\t')
+    if (!objectId.test(commit) || exactRef !== ref) throw new RemoteCodeError('无法核实源分支的代码提交')
+    return commit
+  } finally { await rm(home, { recursive: true, force: true }) }
+}
+
 function gitConfiguration(empty: string): string[] {
   return ['--no-pager', '--literal-pathspecs', ...[
     'protocol.allow=never', 'protocol.http.allow=always', 'protocol.https.allow=always', 'protocol.file.allow=never', 'protocol.ext.allow=never',

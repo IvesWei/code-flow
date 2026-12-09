@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import type { SelfTestCase } from '../../shared/task.js'
 import { buildAssertionManifest, type PlaywrightExecutionBinding, type TestExecutionResult } from '../../shared/test-execution.js'
 import { executionEnvironment } from '../execution/execution-environment.js'
+import type { QaEnvironment } from '../testing/qa-environment.js'
 
 export function buildCaseExecutionFingerprint(testCase: SelfTestCase): string {
   return createHash('sha256').update(buildAssertionManifest(testCase).definitionKey).digest('hex')
@@ -21,6 +22,7 @@ export interface PlaywrightTestOptions {
   timeoutMs?: number
   signal?: AbortSignal
   env?: Record<string, string>
+  qaEnvironment?: QaEnvironment
   toolchainFingerprint?: string
 }
 
@@ -94,6 +96,10 @@ export async function runPlaywrightTest(options: PlaywrightTestOptions): Promise
   if (options.signal?.aborted) return cancelled()
   const environment = executionEnvironment()
   delete environment.CODEFLOW_BASE_URL
+  if (options.qaEnvironment) {
+    if (options.env?.CODEFLOW_BASE_URL !== undefined) return blocked('QA environment cannot be overridden')
+    environment.CODEFLOW_BASE_URL = options.qaEnvironment.baseUrl
+  }
   if (options.env !== undefined) {
     try {
       if (!record(options.env) || Object.keys(options.env).some(key => key !== 'CODEFLOW_BASE_URL')) throw new Error('Invalid environment')

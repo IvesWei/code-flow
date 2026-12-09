@@ -104,7 +104,17 @@ function metadata(kind: TestingRecordKind, value: Body, ownerId: number): Entry 
     }
   } else {
     const execution = body as TestingRecordMap['execution']
-    identifier(execution.input.caseSetId); text(execution.input.repository); text(execution.packageFingerprint)
+    identifier(execution.input.caseSetId); text(execution.packageFingerprint)
+    if (execution.input.targetMode === 'browser') {
+      identifier(execution.input.browserEnvironmentId)
+      object(execution.browserEnvironment)
+      requireValue(execution.executionMode === 'environment' && execution.browserEnvironment.id === execution.input.browserEnvironmentId
+        && /^[a-f0-9]{64}$/.test(execution.browserEnvironment.revision) && !Object.hasOwn(execution.input, 'repository'))
+      text(execution.browserEnvironment.name); text(execution.browserEnvironment.origin)
+    } else {
+      requireValue(execution.input.targetMode === undefined || execution.input.targetMode === 'repository')
+      text(execution.input.repository)
+    }
     object(execution.input.scope)
     requireValue(['default', 'custom'].includes(execution.input.scope.mode) && Array.isArray(execution.input.scope.caseIds) && typeof execution.input.scope.reason === 'string' && Array.isArray(execution.cases))
     for (const id of execution.input.scope.caseIds) identifier(id)

@@ -144,8 +144,18 @@ export class TestImplementationAgent {
           throw new Error('Implementation cancelled.')
         }
         session = opened
+        let turn = 0, nextTool = 0
+        const tools = new Map<string, number>()
         const on = ((handler: (event: SessionEvent) => void) => {
-          const unsubscribe = opened.on(handler)
+          const unsubscribe = opened.on(event => {
+            let trace = ''
+            if (event.type === 'assistant.turn_start') trace = `AI 轮次 ${++turn} 开始`
+            if (event.type === 'assistant.turn_end' && turn) trace = `AI 轮次 ${turn} 结束`
+            if (event.type === 'tool.execution_start' && event.data.toolName === 'view') { tools.set(event.data.toolCallId, ++nextTool); trace = `只读工具 view #${nextTool} 开始` }
+            if (event.type === 'tool.execution_complete' && tools.has(event.data.toolCallId)) { trace = `只读工具 view #${tools.get(event.data.toolCallId)} ${event.data.success ? '成功' : '失败'}`; tools.delete(event.data.toolCallId) }
+            if (trace) { progress = progress.then(() => onProgress(trace)); void progress.catch(rejectAbort) }
+            handler(event)
+          })
           const stop = () => handler({ type: 'session.error', data: { message: 'Implementation interrupted.' } } as SessionEvent)
           stopped.signal.addEventListener('abort', stop, { once: true })
           if (stopped.signal.aborted) stop()
@@ -153,7 +163,7 @@ export class TestImplementationAgent {
         }) as CopilotSession['on']
         const answer = await new SessionProgressWaiter(agent.session({ send: opened.send.bind(opened), on })).send({ prompt: [
           'Generate standalone Playwright Test TypeScript scripts for ALL selected cases. Return exactly JSON {"files":[{"path":".codeflow-tests/unique.spec.ts","content":"complete exact source"}],"mappings":[{"caseId":"TC-1","testFile":".codeflow-tests/unique.spec.ts","testTitle":"exact full test title","project":""}]}.',
-          'Only fresh .spec.ts files under .codeflow-tests/. No existing file overwrites, business/config/package changes, installs, execution or automatic repair. Read code only for context, never as expected behavior. No credentials, secrets or environment access. Use CODEFLOW_BASE_URL only for the explicitly supplied local preview. Do not invent credentials or missing requirements.',
+          'Only fresh .spec.ts files under .codeflow-tests/. No existing file overwrites, business/config/package changes, installs, execution or automatic repair. Read code only for context, never as expected behavior. No credentials, secrets or environment access. Use CODEFLOW_BASE_URL when browser tests require the selected deployment; never hard-code a deployment URL or invent credentials or missing requirements.',
           'For EVERY manifest assertion use await test.step("[assertion:ID]", async () => { ... }) with that exact ID and real native Playwright expect assertions inside the step. No tautologies, fake passes, skipped required checks or custom assertion substitutes. Each selected case needs exactly one mapping. Do not approve anything.',
           `Readable repository file index: ${JSON.stringify(files)}`,
           JSON.stringify(input.cases.map(testCase => ({ testCase, manifest: buildAssertionManifest(testCase) }))),

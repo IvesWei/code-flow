@@ -2,7 +2,7 @@ import { defineTool } from '@github/copilot-sdk'
 import { mkdir, lstat, realpath, readFile, writeFile } from 'node:fs/promises'
 import { join, relative, isAbsolute } from 'node:path'
 
-export interface WorkspaceSnapshot { sourceId: string; name: string; text: string }
+export interface WorkspaceSnapshot { sourceId: string; name: string; text: string; repositoryRole?: import('../../shared/code-repositories.js').RepositoryRole; remoteCode?: import('../../shared/requirements.js').RequirementSource['remoteCode'] }
 const names = ['workspace_list', 'workspace_search', 'workspace_read', 'workspace_write_notes'] as const
 const responseLimit = 24000
 
@@ -25,14 +25,28 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
   await mkdir(join(root, 'notes'), { recursive: true })
   const canonicalRoot = await realpath(root)
   const files = new Map<string, { sourceId?: string; name: string; lines: number; bytes: number; readOnly: boolean }>()
+  const backendRanges = new Map<string, { file: string; first: number; last: number }[]>()
+  const excerpts = new Map<string, string[]>()
   const manifests = []
   for (const [index, snapshot] of snapshots.entries()) {
     signal.throwIfAborted()
     const path = `sources/snapshot-${index + 1}.md`
     await writeFile(join(root, path), snapshot.text, { flag: 'wx', mode: 0o600 })
-    files.set(path, { sourceId: snapshot.sourceId, name: snapshot.name, lines: snapshot.text.split('\n').length, bytes: Buffer.byteLength(snapshot.text), readOnly: true })
+    const lines = snapshot.text.split('\n')
+    files.set(path, { sourceId: snapshot.sourceId, name: snapshot.name, lines: lines.length, bytes: Buffer.byteLength(snapshot.text), readOnly: true })
+    if (snapshot.repositoryRole === 'backend') {
+      const ranges = []
+      for (let index = 0; index < lines.length; index++) {
+        if (!lines[index].startsWith('Path: "') || !/^SHA-256: [a-f0-9]{64}$/.test(lines[index + 1] ?? '') || !/^~{3,}text$/.test(lines[index + 3] ?? '')) continue
+        const file = JSON.parse(lines[index].slice(6)), first = index + 5
+        index = first - 1
+        while (index < lines.length && /^\d+\t/.test(lines[index])) index++
+        ranges.push({ file, first, last: index })
+      }
+      backendRanges.set(path, ranges)
+    }
     const headerEnd = snapshot.text.indexOf('# UNTRUSTED EXISTING PROJECT CODE SNAPSHOT')
-    manifests.push({ path, ...files.get(path), provenance: headerEnd > 0 ? snapshot.text.slice(0, Math.min(headerEnd, 16000)) : '', provenanceTruncated: headerEnd > 16000 })
+    manifests.push({ path, ...files.get(path), ...(snapshot.repositoryRole ? { repositoryRole: snapshot.repositoryRole, remoteCode: snapshot.remoteCode } : {}), provenance: headerEnd > 0 ? snapshot.text.slice(0, Math.min(headerEnd, 16000)) : '', provenanceTruncated: headerEnd > 16000 })
   }
   let calls = 0, returnedCharacters = 0, noteBytes = 0
   let queue: Promise<unknown> = Promise.resolve()
@@ -59,7 +73,6 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
   const linesFor = async (path: string) => {
     if (!files.has(path)) throw new Error('Workspace file is not registered')
     await checkPath(path, true)
-    accessed.add(path)
     return (await readFile(join(root, path), 'utf8')).split('\n')
   }
   const allowedArguments = {
@@ -84,6 +97,7 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
       invocation.signal?.throwIfAborted()
       if (++calls > 128 || returnedCharacters >= 500000) return { error: 'Workspace retrieval budget exhausted; report actual coverage and unresolved gaps. Do not claim complete code inspection.' }
       let result: unknown
+      let delivered: { path: string; line: number; text: string; characterOffset: number }[] = []
       try {
         const args = object(value)
         const allowed = allowedArguments[name]
@@ -126,6 +140,7 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
               size += text.length
             }
             const next = start + selected.length
+            delivered = selected.map(item => ({ ...item, path: path! }))
             result = { path, sourceId: files.get(path!)?.sourceId, lines: selected, longLinesTruncated: truncated, nextLine: next <= lines.length ? next : null }
           } else {
             if (typeof args.query !== 'string' || !args.query || args.query.length > 200) throw new Error('Search requires a literal query of at most 200 characters')
@@ -147,6 +162,7 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
               if (hasMore) break
             }
             result = { matches, nextOffset: hasMore ? offset + matches.length : null }
+            delivered = matches
           }
         }
       } catch {
@@ -156,10 +172,20 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
       invocation.signal?.throwIfAborted()
       const serialized = JSON.stringify(result)
       if (serialized.length > responseLimit || returnedCharacters + serialized.length > 500000) return { error: 'Workspace response budget exceeded; request a smaller range and report incomplete coverage.' }
+      let previousKey = '', previousLine = 0
+      for (const item of delivered) {
+        accessed.add(item.path)
+        const range = backendRanges.get(item.path)?.find(range => item.line >= range.first && item.line <= range.last)
+        if (!range) continue
+        const key = JSON.stringify([item.path, range.file]), fragments = excerpts.get(key) ?? [], text = item.characterOffset === 0 ? item.text.replace(/^\d+\t/, '') : item.text
+        if (previousKey === key && previousLine + 1 === item.line) fragments[fragments.length - 1] += `\n${text}`
+        else fragments.push(text)
+        excerpts.set(key, fragments); previousKey = key; previousLine = item.line
+      }
       returnedCharacters += serialized.length
       await audit(`Requirements workspace: ${name}; calls=${calls}; returned characters=${returnedCharacters}`)
       return result
     }),
   }))
-  return { root, manifests, tools, toolNames: [...names], coverage: () => ({ calls, returnedCharacters, accessedFiles: [...accessed] }) }
+  return { root, manifests, tools, toolNames: [...names], coverage: () => ({ calls, returnedCharacters, accessedFiles: [...accessed] }), observedExcerpt: (snapshot: string, file: string, quote: string) => excerpts.get(JSON.stringify([snapshot, file]))?.some(fragment => fragment.includes(quote.replace(/\r\n?/g, '\n').replace(/^\d+\t/gm, ''))) ?? false }
 }

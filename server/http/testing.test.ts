@@ -213,9 +213,11 @@ test('planning continue and scoped review bind revision, ownership and explicit 
   const cases = [{ id: 'TC-1', title: 'Save', source: 'PRD', steps: 'Save then reload', expected: 'Saved name', assertions: ['Name persists'], preconditions: 'Account', testData: 'Name', cleanup: 'Restore', requirementIds: ['REQ-001'], scenario: 'normal' as const }]
   const operations: unknown[] = []
   let beganReview!: () => void
+  let beganAudit!: () => void
   const reviewStarted = new Promise<void>(resolve => { beganReview = resolve })
+  const auditStarted = new Promise<void>(resolve => { beganAudit = resolve })
   const context = await fixture({}, false, { generate: async (_input, planning) => {
-    if (planning.operation) { operations.push(planning.operation); beganReview() }
+    if (planning.operation) { operations.push(planning.operation); if (planning.operation.fullAudit) beganAudit(); else beganReview() }
     else { await planning.onDraft({ baseline, cases }); throw new PlanningError('MODEL_FAILED') }
     return { baseline, cases, assessment: { status: 'qualified', checkedAt: new Date().toISOString(), coveredIds: ['REQ-001'], missingIds: [], issues: [], caseReviews: [{ caseId: 'TC-1', status: 'qualified' }] } }
   } })
@@ -231,6 +233,8 @@ test('planning continue and scoped review bind revision, ownership and explicit 
     assert.equal((await context.request(endpoint, { version: project.version, caseIds: ['TC-1', 'TC-1'], reason: 'Scope' })).status, 400)
     assert.equal((await context.request(endpoint, { version: project.version, caseIds: ['TC-1'], reason: '' })).status, 400)
     assert.equal((await context.request(endpoint, { version: project.version, caseIds: ['TC-999'], reason: 'Scope' })).status, 400)
+    assert.equal((await context.request(endpoint, { version: project.version, fullAudit: false })).status, 400)
+    assert.equal((await context.request(endpoint, { version: project.version, fullAudit: true, caseIds: ['TC-1'], reason: 'Scope' })).status, 400)
     const expectedVersion = project.version
     const started = await context.request(endpoint, { version: expectedVersion, caseIds: ['TC-1'], reason: 'Scope' })
     assert.equal(started.status, 202)
@@ -238,6 +242,11 @@ test('planning continue and scoped review bind revision, ownership and explicit 
     for (let tries = 0; tries < 200; tries++) { project = (await context.request(`/projects/${project.id}`)).body; if (project.status !== 'running') break }
     assert.deepEqual(operations, [{ mode: 'review', version: expectedVersion, caseIds: ['TC-1'], reason: 'Scope' }])
     assert.equal((await context.request(`/projects/${project.id}/publish`, {})).status, 409)
+    const auditVersion = project.version
+    assert.equal((await context.request(endpoint, { version: auditVersion, fullAudit: true })).status, 202)
+    await auditStarted
+    for (let tries = 0; tries < 200; tries++) { project = (await context.request(`/projects/${project.id}`)).body; if (project.status !== 'running') break }
+    assert.deepEqual(operations.at(-1), { mode: 'review', version: auditVersion, fullAudit: true })
     assert.equal((await context.request(`/projects/${project.id}/continue`, { version: project.version })).status, 202)
     for (let tries = 0; tries < 200; tries++) { project = (await context.request(`/projects/${project.id}`)).body; if (project.status !== 'running') break }
   } finally { await context.close() }
@@ -546,6 +555,150 @@ test('implementation and install endpoints authenticate, require explicit instal
     release(); await completed
     assert.equal((await context.request(`/executions/${run.id}`)).body.status, 'draft')
   } finally { release(); await context.close() }
+})
+
+test('browser environment routes enforce ownership, version and explicit start without accepting login fields', async () => {
+  const opens: number[] = [], starts: number[] = []
+  const sourceRequests: string[] = []
+  const at = new Date().toISOString()
+  const staticCheck = { at, code: 'static_resources_blocked' as const, staticIssues: [{ kind: 'unlisted' as const, origin: 'https://cdn.example.invalid' }] }
+  const markerCheck = { at, code: 'login_unverified' as const, marker: 'ambiguous' as const }
+  const run: ExecutionRun = { id: randomUUID(), ownerId: 7, version: 3, createdAt: at, updatedAt: at, input: { title: 'Test site', caseSetId: randomUUID(),
+    targetMode: 'browser', browserEnvironmentId: 'orders-qa', scope: { mode: 'custom', caseIds: ['TC-1'], reason: 'One smoke test' } }, status: 'draft',
+    phase: 'browser_login', executionMode: 'environment', browserEnvironment: { id: 'orders-qa', name: 'Order QA', origin: 'https://qa.example.invalid', revision: 'a'.repeat(64) },
+    packageFingerprint: 'hash', cases: [{ caseId: 'TC-1', selected: true, blocking: true, status: 'pending' }], events: [] }
+  const context = await fixture({ execution: {
+    create: async () => { throw new Error('unused') }, prepare: async () => { throw new Error('must not run') }, start: async () => { throw new Error('must not run') },
+    cancel: async () => { throw new Error('unused') }, report: async () => { throw new Error('unused') },
+    binding: async () => { throw new Error('must not run') }, approve: async () => { throw new Error('must not run') },
+    listBrowserEnvironments: async owner => owner === run.ownerId ? [{ id: run.browserEnvironment!.id, name: run.browserEnvironment!.name, origin: run.browserEnvironment!.origin }] : [],
+    browserSessionOpen: () => opens.length > 0,
+    browserSession: async (owner, id, operation, version) => {
+      assert.equal(owner, run.ownerId); assert.equal(id, run.id)
+      if (version !== run.version) throw new ExecutionError('CONFLICT')
+      if (operation === 'check') return { ...run, status: 'blocked', browserCheck: markerCheck }
+      assert.equal(operation, 'open')
+      opens.push(version)
+      return { ...run, status: 'blocked', browserCheck: staticCheck }
+    },
+    startBrowser: async (owner, id, version) => {
+      assert.equal(owner, run.ownerId); assert.equal(id, run.id); assert.equal(version, run.version)
+      starts.push(version)
+      return { ...run, status: 'running' }
+    },
+    generateBrowserSourcePlans: async (owner, id, body) => {
+      assert.equal(owner, run.ownerId); assert.equal(id, run.id)
+      assert.deepEqual(body, { version: 3, source: { repository: 'https://github.com/example/project', branch: 'main' } })
+      sourceRequests.push('generate')
+      return { ...run, version: 4, browserSource: { repository: 'https://github.com/example/project', branch: 'main', commit: 'a'.repeat(40), generatedAt: at } }
+    },
+    approveBrowserSourcePlans: async (owner, id, body) => {
+      assert.equal(owner, run.ownerId); assert.equal(id, run.id)
+      assert.deepEqual(body, { version: 4, caseIds: ['TC-1'], confirm: true })
+      sourceRequests.push('approve')
+      throw new ExecutionError('BROWSER_NOT_READY')
+    },
+  } })
+  const path = `/executions/${run.id}`
+  try {
+    await context.repository.create('execution', { ...run, version: 1 }, 7)
+    await context.repository.replace('execution', { ...run, version: 2 }, 1, 7)
+    await context.repository.replace('execution', run, 2, 7)
+    assert.deepEqual((await context.request('/browser-environments')).body, [{ id: 'orders-qa', name: 'Order QA', origin: 'https://qa.example.invalid' }])
+    assert.deepEqual((await context.request('/browser-environments', undefined, { 'x-owner': '8' })).body, [])
+    assert.equal((await context.request(`${path}/browser/open`, { version: 3 }, { 'x-owner': '8' })).status, 404)
+    assert.equal((await context.request(`${path}/browser/open`, { version: 3 }, { 'x-owner': '0' })).status, 401)
+    assert.equal((await context.request(`${path}/browser/open`, { version: 3 }, { origin: 'https://outside.invalid' })).status, 403)
+    assert.equal((await context.request(`${path}/browser/open`, { version: 3, password: 'synthetic-invalid-field' })).status, 400)
+    assert.equal((await context.request(`${path}/browser/open`, { version: 2 })).status, 409)
+    assert.deepEqual(opens, [])
+    assert.equal((await context.request(`${path}/prepare`, {})).status, 409)
+    assert.equal((await context.request(`${path}/start`, {})).status, 409)
+    assert.equal((await context.request(`${path}/bindings/TC-1`)).status, 409)
+    const sourceBody = { version: 3, source: { repository: 'https://github.com/example/project', branch: 'main' } }
+    assert.equal((await context.request(`${path}/browser/source-plans`, sourceBody, { 'x-owner': '8' })).status, 404)
+    assert.equal((await context.request(`${path}/browser/source-approval`, { version: 4, caseIds: ['TC-1'], confirm: true }, { origin: 'https://outside.invalid' })).status, 403)
+    assert.deepEqual(sourceRequests, [])
+    const generated = await context.request(`${path}/browser/source-plans`, sourceBody)
+    assert.equal(generated.status, 200)
+    assert.equal(generated.body.browserSource.commit, 'a'.repeat(40))
+    assert.equal(generated.body.browserSessionOpen, false)
+    assert.equal((await context.request(`${path}/browser/source-approval`, { version: 4, caseIds: ['TC-1'], confirm: true })).status, 409)
+    assert.deepEqual(sourceRequests, ['generate', 'approve'])
+    const opened = await context.request(`${path}/browser/open`, { version: 3 })
+    assert.equal(opened.status, 200); assert.equal(opened.body.browserSessionOpen, true)
+    assert.deepEqual(opened.body.browserCheck, staticCheck)
+    const checked = await context.request(`${path}/browser/check`, { version: 3 })
+    assert.equal(checked.status, 200)
+    assert.deepEqual(checked.body.browserCheck, markerCheck)
+    assert.equal((await context.request(path)).body.browserSessionOpen, true)
+    assert.equal((await context.repository.get('execution', run.id, 7))!.input.repository, undefined)
+    assert.equal((await context.request(`${path}/browser/start`, { version: 3 })).status, 400)
+    assert.deepEqual(starts, [])
+    assert.equal((await context.request(`${path}/browser/start`, { version: 3, confirm: true })).status, 202)
+    assert.deepEqual(starts, [3])
+  } finally { await context.close() }
+})
+
+test('browser environment management routes persist per owner, validate inputs and protect system entries', async () => {
+  const context = await fixture()
+  const send = async (method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, headers?: Record<string, string>) => {
+    const response = await fetch(`${context.base}${path}`, {
+      method,
+      headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+  const valid = {
+    name: '金融研发测试环境',
+    loginUrl: 'https://finance-qa.example.invalid/login',
+    checkUrl: 'https://finance-qa.example.invalid/stats',
+    ready: { kind: 'heading', name: '数据统计概览' },
+  }
+  try {
+    assert.deepEqual((await send('GET', '/browser-environments')).body, [])
+    const badProtocol = await send('POST', '/browser-environments', { ...valid, loginUrl: 'http://finance-qa.example.invalid/login', checkUrl: 'http://finance-qa.example.invalid/stats' })
+    assert.equal(badProtocol.status, 400)
+    assert.equal(badProtocol.body.issue, 'url_protocol')
+    const badCreds = await send('POST', '/browser-environments', { ...valid, password: 'do-not-store' })
+    assert.equal(badCreds.status, 400)
+    assert.equal(badCreds.body.issue, 'invalid_body')
+    const badStatic = await send('POST', '/browser-environments', { ...valid, staticOrigins: ['https://cdn.example.invalid/private'] })
+    assert.equal(badStatic.status, 400)
+    assert.equal(badStatic.body.issue, 'static_origins')
+    assert.match(badStatic.body.error, /HTTPS 来源/)
+    assert.doesNotMatch(badStatic.body.error, /private/)
+    for (const invalid of ['true', 'false', 1, null]) {
+      const badPolicy = await send('POST', '/browser-environments', { ...valid, allowCrossOrigin: invalid })
+      assert.equal(badPolicy.status, 400)
+      assert.equal(badPolicy.body.issue, 'allow_cross_origin')
+    }
+    assert.equal((await send('POST', '/browser-environments', valid, { origin: 'https://outside.invalid' })).status, 403)
+    assert.equal((await send('POST', '/browser-environments', valid, { 'x-owner': '0' })).status, 401)
+
+    const created = await send('POST', '/browser-environments', { ...valid, staticOrigins: ['https://CDN.example.invalid:443/'], allowCrossOrigin: true })
+    assert.equal(created.status, 201)
+    assert.equal(created.body.managed, true)
+    assert.equal(created.body.origin, 'https://finance-qa.example.invalid')
+    assert.equal(created.body.allowCrossOrigin, true)
+    assert.deepEqual(created.body.staticOrigins, ['https://cdn.example.invalid'])
+    assert.deepEqual((await send('GET', '/browser-environments')).body, [created.body])
+    assert.deepEqual((await send('GET', '/browser-environments', undefined, { 'x-owner': '8' })).body, [])
+
+    assert.equal((await send('PUT', `/browser-environments/${created.body.id}`, valid, { 'x-owner': '8' })).status, 404)
+    const updated = await send('PUT', `/browser-environments/${created.body.id}`, { ...valid, name: '金融研发测试环境 V2', staticOrigins: [], allowCrossOrigin: false })
+    assert.equal(updated.status, 200)
+    assert.equal(updated.body.name, '金融研发测试环境 V2')
+    assert.equal(updated.body.staticOrigins, undefined)
+    assert.equal(updated.body.allowCrossOrigin, undefined)
+    assert.deepEqual((await send('GET', '/browser-environments')).body, [updated.body])
+
+    assert.equal((await send('DELETE', `/browser-environments/${created.body.id}`, undefined, { 'x-owner': '8' })).status, 404)
+    const deleted = await send('DELETE', `/browser-environments/${created.body.id}`)
+    assert.equal(deleted.status, 200)
+    assert.deepEqual((await send('GET', '/browser-environments')).body, [])
+  } finally { await context.close() }
 })
 
 test('optional upcoming execution actions fail closed when a supplied service lacks them', async () => {

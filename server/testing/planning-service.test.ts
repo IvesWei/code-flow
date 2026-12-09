@@ -798,6 +798,7 @@ test('production multi-batch review failure retains generated cases and complete
   const saved = await repository.get('project', project.id, 1)
   assert.equal(saved?.draft?.cases.length, 17)
   assert.equal(saved?.draft?.assessment?.caseReviews?.filter(review => review.status === 'qualified').length, 8)
+  assert.equal(saved?.draft?.caseReviewRecords?.filter(review => review.status === 'qualified').length, 8)
   assert.ok(repository.history.some(item => item.draft?.cases.length === 8))
   assert.ok(repository.history.some(item => item.draft?.cases.length === 16))
   assert.ok(!JSON.stringify(saved).includes('never-save-this'))
@@ -813,6 +814,168 @@ test('production multi-batch review failure retains generated cases and complete
   assert.equal(fake.configs.length - before, 2)
   assert.equal(resumed.draft?.reviewBatches?.length, 3)
   assert.equal((await service.publish(1, project.id)).cases.length, 17)
+})
+
+test('continuing 35 saved definitions repairs only three named cases and resumes mid-repair without replay', async context => {
+  const definitions = Array.from({ length: 35 }, (_, index) => ({ ...cases[0], id: `TC-${String(index + 1).padStart(2, '0')}` }))
+  const ids = definitions.map(item => item.id), targets = ids.slice(5, 8)
+  const pass = JSON.stringify({ qualified: true, issues: [], caseIssues: [] })
+  const { service, repository, root, project } = await fixture(context, { generate: async () => ({ baseline, cases: definitions, assessment: applyQualityReview(assessAcceptance(baseline, planningCases(definitions)), pass, ids) }) })
+  await service.generate(1, project.id, 'fake')
+  const old = await service.detail(1, project.id)
+  const rejected = { qualified: false, issues: ['Check persistence'], caseIssues: targets.map(caseId => ({ caseId, message: `Verify persisted value for ${caseId}` })) }
+  old.draft!.reviewBatches = [{ caseIds: ids.slice(0, 8), result: rejected }]
+  old.draft!.assessment = applyQualityReview(assessAcceptance(baseline, planningCases(definitions)), JSON.stringify(rejected), ids.slice(0, 8))
+  await repository.replace('project', { ...old, version: old.version + 1, status: 'interrupted' }, old.version, 1)
+  const firstReview: string[] = [], secondReview: string[] = [], repairs: string[] = []
+  let disconnect = true
+  sdk(context, (_config, { prompt }) => {
+    if (prompt.includes('independent design quality reviewer')) {
+      const batch: CaseDefinition[] = JSON.parse(prompt.split('Review batch: ')[1]); (repairs.length ? secondReview : firstReview).push(...batch.map(item => item.id))
+      return pass
+    }
+    assert.match(prompt, /Repair this single rejected case/)
+    const item: CaseDefinition = JSON.parse(prompt.split('Saved case: ')[1].split('\n')[0]); repairs.push(item.id)
+    assert.ok(prompt.includes(`Verify persisted value for ${item.id}`))
+    if (item.id === targets[1] && disconnect) { disconnect = false; throw new Error('simulated disconnect') }
+    return JSON.stringify({ ...item, assertions: [`Compare persisted value for ${item.id} after reload`] })
+  })
+  const adapter = new CasePlanningService(repository, root, new CopilotPlanningModel())
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'continue', version: old.version + 1 }), code('MODEL_FAILED'))
+  const interrupted = await adapter.detail(1, project.id)
+  assert.deepEqual(interrupted.draft!.repairFlow!.pending, targets.slice(1))
+  assert.equal(interrupted.draft!.assessment, undefined)
+  assert.deepEqual(interrupted.draft!.reviewBatches, [])
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+  await adapter.generate(1, project.id, 'fake', { mode: 'continue', version: interrupted.version })
+  const done = await adapter.detail(1, project.id)
+  assert.deepEqual(firstReview.sort(), ids.filter(id => !targets.includes(id)).sort())
+  assert.deepEqual(secondReview, ids)
+  assert.deepEqual(repairs, [targets[0], targets[1], targets[1], targets[2]])
+  assert.deepEqual(done.draft!.cases.filter(item => !targets.includes(item.id)), old.draft!.cases.filter(item => !targets.includes(item.id)))
+  assert.equal(done.draft!.repairFlow!.history[0].batches[0].result.qualified, false)
+  assert.deepEqual(done.draft!.repairFlow!.changes.map(item => item.caseId), targets)
+  assert.equal(done.draft!.repairFlow!.phase, 'complete'); assert.equal(done.status, 'completed'); assert.deepEqual(done.caseSetIds, [])
+  assert.equal((await adapter.publish(1, project.id)).cases.length, 35)
+})
+
+test('a manual repair hold survives interruption and full review until the held case is edited and re-reviewed', async context => {
+  const definitions = Array.from({ length: 9 }, (_, index) => ({ ...cases[0], id: `TC-${index + 1}` }))
+  const ids = definitions.map(item => item.id)
+  const [held, early, unrelated] = ids
+  const late = ids.at(-1)!
+  const targets = [held, early, late]
+  const pass = JSON.stringify({ qualified: true, issues: [], caseIssues: [] })
+  const { service, repository, root, project } = await fixture(context, { generate: async () => ({ baseline, cases: definitions, assessment: applyQualityReview(assessAcceptance(baseline, planningCases(definitions)), pass, ids) }) })
+  await service.generate(1, project.id, 'fake')
+  const original = await service.detail(1, project.id)
+  const reviews: string[][] = [], repairs: string[] = []
+  let interrupt = true
+  sdk(context, (_config, { prompt }) => {
+    if (prompt.includes('independent design quality reviewer')) {
+      const batch: CaseDefinition[] = JSON.parse(prompt.split('Review batch: ')[1])
+      const batchIds = batch.map(item => item.id)
+      reviews.push(batchIds)
+      if (repairs.length) return pass
+      const caseIssues = batchIds.filter(id => targets.includes(id)).map(caseId => ({ caseId, message: 'Specify the persisted value after reload' }))
+      return JSON.stringify({ qualified: false, issues: ['Persistence'], caseIssues, caseVerdicts: batchIds.map(caseId => ({ caseId, status: targets.includes(caseId) ? 'rejected' : 'qualified' })) })
+    }
+    assert.match(prompt, /Repair this single rejected case/)
+    const item: CaseDefinition = JSON.parse(prompt.split('Saved case: ')[1].split('\n')[0])
+    repairs.push(item.id)
+    if (item.id === held) {
+      if (repairs.length === 2) assert.match(prompt, /Platform candidate validation failures.*"field":"id"/)
+      return JSON.stringify({ ...item, id: 'TC-99' })
+    }
+    if (item.id === late && interrupt) { interrupt = false; throw new Error('simulated disconnect') }
+    return JSON.stringify({ ...item, assertions: [`Read saved name for ${item.id} after reload`] })
+  })
+  const adapter = new CasePlanningService(repository, root, new CopilotPlanningModel())
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'continue', version: original.version }), code('MODEL_FAILED'))
+  const interrupted = await adapter.detail(1, project.id)
+  assert.deepEqual(interrupted.draft!.repairFlow!.manual?.map(item => item.caseId), [held])
+  assert.deepEqual(interrupted.draft!.repairFlow!.pending, [late])
+  assert.deepEqual(interrupted.draft!.repairFlow!.changes.map(item => item.caseId), [early])
+  assert.deepEqual(interrupted.draft!.cases[0], original.draft!.cases[0])
+  assert.equal(interrupted.draft!.assessment, undefined)
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'continue', version: interrupted.version }), code('UNQUALIFIED'))
+  const blocked = await adapter.detail(1, project.id)
+  assert.deepEqual(repairs, [held, held, early, late, late])
+  assert.deepEqual(reviews.slice(2).flat(), ids)
+  assert.deepEqual(blocked.draft!.repairFlow!.changes.map(item => item.caseId), [early, late])
+  assert.equal(blocked.draft!.repairFlow!.phase, 'blocked')
+  assert.equal(blocked.draft!.assessment?.caseReviews?.find(item => item.caseId === held)?.status, 'unknown')
+  assert.equal(blocked.draft!.assessment?.caseReviews?.find(item => item.caseId === late)?.status, 'qualified')
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+
+  const other = blocked.draft!.cases.find(item => item.id === unrelated)!
+  const edited = await adapter.editCase(1, project.id, unrelated, blocked.version, { ...other, title: 'Unrelated edit' })
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'review', version: edited.version }), code('UNQUALIFIED'))
+  const reviewed = await adapter.detail(1, project.id)
+  assert.deepEqual(reviewed.draft!.repairFlow!.manual, blocked.draft!.repairFlow!.manual)
+  assert.equal(reviewed.draft!.assessment?.caseReviews?.find(item => item.caseId === held)?.status, 'unknown')
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+  assert.equal(repository.packageCreates, 0)
+
+  const heldCase = reviewed.draft!.cases[0]
+  assert.equal((await adapter.editCase(1, project.id, held, reviewed.version, heldCase)).version, reviewed.version)
+  const corrected = await adapter.editCase(1, project.id, held, reviewed.version, { ...heldCase, assertions: ['Compare the saved name after a fresh reload'] })
+  assert.equal(corrected.draft!.repairFlow!.manual?.length, 0)
+  assert.equal(corrected.draft!.repairFlow!.requests, blocked.draft!.repairFlow!.requests)
+  assert.equal(corrected.draft!.assessment, undefined)
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+  await adapter.generate(1, project.id, 'fake', { mode: 'continue', version: corrected.version })
+  const done = await adapter.detail(1, project.id)
+  assert.equal(done.status, 'completed')
+  assert.deepEqual(done.caseSetIds, [])
+  assert.equal(repairs.length, 5)
+  assert.equal((await adapter.publish(1, project.id)).cases.length, ids.length)
+})
+
+test('reviewing unchanged definitions preserves the saved selected review and generation budget', async context => {
+  const pass = '{"qualified":true,"issues":[],"caseIssues":[]}'
+  sdk(context, (_config, { prompt }) => {
+    if (prompt.includes('Only PRD, design')) return JSON.stringify(baseline)
+    if (prompt.includes('independent design quality reviewer')) return pass
+    return JSON.stringify(cases.map(item => ({ ...item, classification: { testType: 'functional', tags: [], priority: 'P1', riskReason: 'Persistence', executionPolicy: 'always' } })))
+  })
+  const { service, project } = await fixture(context, new CopilotPlanningModel())
+  await service.generate(1, project.id, 'fake')
+  const generated = await service.detail(1, project.id)
+  assert.ok(generated.draft!.generationRequests! > 0)
+  await service.generate(1, project.id, 'fake', { mode: 'review', version: generated.version, caseIds: [generated.draft!.cases[0].id], reason: 'Persistence scope' })
+  const selected = await service.detail(1, project.id)
+  assert.ok(selected.draft!.customReview)
+  await service.generate(1, project.id, 'fake', { mode: 'continue', version: selected.version })
+  const resumed = await service.detail(1, project.id)
+  assert.deepEqual(resumed.draft!.customReview, selected.draft!.customReview)
+  assert.equal(resumed.draft!.generationRequests, generated.draft!.generationRequests)
+  assert.deepEqual(resumed.draft!.cases, generated.draft!.cases)
+})
+
+test('review clarification preserves definitions, budgets and source binding before automatic re-review', async context => {
+  const pass = '{"qualified":true,"issues":[],"caseIssues":[]}'
+  let reviews = 0, generations = 0
+  sdk(context, async (config, { prompt }) => {
+    if (prompt.includes('Only PRD, design')) return JSON.stringify(baseline)
+    if (prompt.includes('independent design quality reviewer')) {
+      if (++reviews === 1) { await config.hooks!.onPreToolUse!({ toolName: 'ask_user', toolArgs: { question: 'Which account?', choices: ['Owner', 'Delegate'], allowFreeform: false } } as never, {} as never); return undefined }
+      assert.match(prompt, /User-confirmed design review clarification.*Owner/); return pass
+    }
+    generations++; return JSON.stringify(cases.map(item => ({ ...item, classification: { testType: 'functional', tags: [], priority: 'P1', riskReason: 'Persistence', executionPolicy: 'always' } })))
+  })
+  const { service, project } = await fixture(context, new CopilotPlanningModel())
+  await assert.rejects(service.generate(1, project.id, 'fake'), code('NEEDS_INPUT'))
+  const waiting = await service.detail(1, project.id)
+  assert.equal(waiting.question!.reviewLoop, true)
+  const answered = await service.answer(1, project.id, waiting.question!.id, 'Owner', waiting.version)
+  assert.deepEqual(answered.draft!.cases, waiting.draft!.cases)
+  assert.equal(answered.draft!.repairFlow!.requests, waiting.draft!.repairFlow!.requests)
+  assert.notEqual(answered.draft!.sourceFingerprint, waiting.draft!.sourceFingerprint)
+  await service.generate(1, project.id, 'fake', { mode: 'continue', version: answered.version })
+  assert.equal((await service.detail(1, project.id)).status, 'completed'); assert.equal(generations, 1); assert.equal(reviews, 2)
 })
 
 test('continue preserves generated cases and only requests missing coverage after a model failure', async context => {
@@ -879,6 +1042,108 @@ test('scoped review leaves full assessment unchanged and rejected review can be 
   await writeFile(join(root, 'testing', 'planning', project.id, 'workspace', 'requirements.txt'), 'changed')
   await assert.rejects(service.generate(1, project.id, 'fake', { mode: 'review', version: saved.version }), code('SOURCE_CHANGED'))
   assert.equal((await service.detail(1, project.id)).status, 'completed')
+})
+
+test('default review retries only unresolved cases from an attributable mixed batch', async context => {
+  const pair = [cases[0], { ...cases[0], id: 'TC-2' }]
+  const { service, root, repository, project } = await fixture(context, { generate: async () => ({ baseline, cases: pair }) })
+  await assert.rejects(service.generate(1, project.id, 'fake'), code('UNQUALIFIED'))
+  const adapter = new CasePlanningService(repository, root, new CopilotPlanningModel())
+  const requested: string[][] = []
+  sdk(context, (_config, options) => {
+    const reviewBatch = options.prompt.split('\n').find(line => line.startsWith('Review batch: '))!
+    requested.push(JSON.parse(reviewBatch.slice('Review batch: '.length)).map((item: { id: string }) => item.id))
+    return requested.length === 1 ? JSON.stringify({
+      qualified: false, issues: [], caseIssues: [{ caseId: 'TC-2', message: 'Fix the assertion' }],
+      caseVerdicts: [{ caseId: 'TC-1', status: 'qualified' }, { caseId: 'TC-2', status: 'rejected' }],
+    }) : '{"qualified":true,"issues":[],"caseIssues":[]}'
+  })
+  let saved = await adapter.detail(1, project.id)
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version }), code('UNQUALIFIED'))
+  saved = await adapter.detail(1, project.id)
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version })
+  assert.deepEqual(requested, [['TC-1', 'TC-2'], ['TC-2']])
+  assert.equal((await adapter.publish(1, project.id)).assessment.status, 'qualified')
+})
+
+test('incremental review reuses unchanged evidence after editing only when related context matches', async context => {
+  const requirements = [...baseline, { ...baseline[0], id: 'REQ-002', criterion: 'Keep notification settings' }]
+  const definitions = [cases[0], { ...cases[0], id: 'TC-2' }, {
+    ...cases[0], id: 'TC-3', requirementIds: ['REQ-002'], preconditions: 'Notifications enabled', testData: 'Daily digest', cleanup: 'Restore digest schedule',
+  }]
+  const { service, root, repository, project } = await fixture(context, { generate: async () => ({ baseline: requirements, cases: definitions }) })
+  await assert.rejects(service.generate(1, project.id, 'fake'), code('UNQUALIFIED'))
+  const adapter = new CasePlanningService(repository, root, new CopilotPlanningModel())
+  const requested: string[][] = []
+  sdk(context, (_config, options) => {
+    const reviewBatch = options.prompt.split('\n').find(line => line.startsWith('Review batch: '))!
+    requested.push(JSON.parse(reviewBatch.slice('Review batch: '.length)).map((item: { id: string }) => item.id))
+    return '{"qualified":true,"issues":[],"caseIssues":[]}'
+  })
+  let saved = await adapter.detail(1, project.id)
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version })
+  saved = await adapter.detail(1, project.id)
+  const retained = saved.draft!.caseReviewRecords!.find(item => item.caseId === 'TC-3')
+  const edited = await adapter.editCase(1, project.id, 'TC-1', saved.version, { ...definitions[0], steps: 'Save a new name, leave the page and reload' })
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: edited.version })
+  saved = await adapter.detail(1, project.id)
+  assert.deepEqual(requested, [['TC-1', 'TC-2', 'TC-3'], ['TC-1', 'TC-2']])
+  assert.deepEqual(saved.draft!.reviewBatches!.filter(item => item.reused).flatMap(item => item.caseIds), ['TC-3'])
+  assert.deepEqual(saved.draft!.caseReviewRecords!.find(item => item.caseId === 'TC-3'), retained)
+  assert.equal((await adapter.publish(1, project.id)).assessment.status, 'qualified')
+  saved = await adapter.detail(1, project.id)
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version, fullAudit: true })
+  assert.deepEqual(requested.at(-1), ['TC-1', 'TC-2', 'TC-3'])
+  assert.ok((await adapter.detail(1, project.id)).draft!.reviewBatches!.every(item => !item.reused))
+})
+
+test('full audit grounds reversals on unchanged cases and keeps unresolved conflicts blocking across retries', async context => {
+  const pair = [cases[0], { ...cases[0], id: 'TC-2' }]
+  const { service, root, repository, project } = await fixture(context, { generate: async () => ({ baseline, cases: pair }) })
+  await assert.rejects(service.generate(1, project.id, 'fake'), code('UNQUALIFIED'))
+  const adapter = new CasePlanningService(repository, root, new CopilotPlanningModel())
+  const evidence = { requirementId: 'REQ-001', requirementQuote: 'Persist the saved name', field: 'steps', caseQuote: 'Save a new name and reload', consequence: 'A stale UI could appear to pass unless the reload is verified.' }
+  let audit = false
+  sdk(context, (_config, options) => {
+    if (!audit) return '{"qualified":true,"issues":[],"caseIssues":[]}'
+    assert.match(options.prompt, /unchanged definitions were previously qualified: \["TC-1","TC-2"\]/)
+    return JSON.stringify({
+      qualified: false, issues: [], caseIssues: [{ caseId: 'TC-1', message: 'Reload is not independently verified' }, { caseId: 'TC-2', message: 'Unsubstantiated assumption' }],
+      caseVerdicts: [{ caseId: 'TC-1', status: 'rejected' }, { caseId: 'TC-2', status: 'rejected' }],
+      reversalEvidence: [{ caseId: 'TC-1', ...evidence }, { caseId: 'TC-2', ...evidence, caseQuote: 'Nonexistent step' }],
+    })
+  })
+  let saved = await adapter.detail(1, project.id)
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version })
+  saved = await adapter.detail(1, project.id)
+  const checkedAt = saved.draft!.caseReviewRecords![0].checkedAt
+  audit = true
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version, fullAudit: true }), code('UNQUALIFIED'))
+  saved = await adapter.detail(1, project.id)
+  const [grounded, conflict] = saved.draft!.caseReviewRecords!
+  assert.equal(grounded.status, 'rejected')
+  assert.equal(grounded.reversal?.previousCheckedAt, checkedAt)
+  assert.deepEqual(grounded.reversal?.evidence, evidence)
+  assert.equal(conflict.status, 'unknown')
+  assert.equal(conflict.reversal?.finding, 'Unsubstantiated assumption')
+  assert.equal(conflict.reversal?.evidence, undefined)
+  assert.equal(saved.draft!.assessment!.caseIssues!.length, 1)
+  assert.deepEqual(saved.draft!.assessment!.caseReviews, [{ caseId: 'TC-1', status: 'rejected' }, { caseId: 'TC-2', status: 'unknown' }])
+  audit = false
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'review', version: saved.version, fullAudit: true }), code('UNQUALIFIED'))
+  saved = await adapter.detail(1, project.id)
+  assert.deepEqual(saved.draft!.caseReviewRecords!.map(item => item.reversal), [grounded.reversal, conflict.reversal])
+  assert.equal(saved.draft!.caseReviewRecords!.find(item => item.caseId === 'TC-1')?.transition, 'still_rejected')
+  await assert.rejects(adapter.publish(1, project.id), code('UNQUALIFIED'))
+  const edited = await adapter.editCase(1, project.id, 'TC-1', saved.version, { ...pair[0], steps: 'Save the name and confirm persistence across a fresh navigation' })
+  await assert.rejects(adapter.generate(1, project.id, 'fake', { mode: 'review', version: edited.version }), code('UNQUALIFIED'))
+  saved = await adapter.detail(1, project.id)
+  assert.equal(saved.draft!.caseReviewRecords!.find(item => item.caseId === 'TC-1')?.transition, 'repaired')
+  assert.deepEqual(saved.draft!.caseReviewRecords!.find(item => item.caseId === 'TC-2')?.reversal, conflict.reversal)
+  const completed = await adapter.editCase(1, project.id, 'TC-2', saved.version, { ...pair[1], expected: 'The exact saved name is displayed after navigation' })
+  await adapter.generate(1, project.id, 'fake', { mode: 'review', version: completed.version })
+  assert.equal((await adapter.publish(1, project.id)).assessment.status, 'qualified')
 })
 
 test('production scoped review normalizes detailed rejection and excludes unselected case index', async context => {

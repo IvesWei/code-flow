@@ -64,6 +64,8 @@ test('isolated App preserves planning selection through optimization and hands o
         }
         if (path === '/api/testing/packages') return reply(published ? [published] : [])
         if (path === '/api/testing/packages/scopepkg' && published) { packageReads++; return reply(published) }
+        if (path === '/api/testing/execution-environments') return reply([])
+        if (path === '/api/testing/browser-environments') return reply([{ id: 'orders-qa', name: '订单测试', origin: 'https://orders-qa.example.invalid' }])
         if (path === '/api/testing/executions') return reply(execution ? [execution] : [])
         if (path === '/api/testing/executions/scope-run' && execution) return reply(execution)
       }
@@ -78,7 +80,7 @@ test('isolated App preserves planning selection through optimization and hands o
           return reply(current, 202)
         }
         if (path === '/api/testing/projects/scope-planning/review') {
-          assert.deepEqual(body, { mode: 'review', version: 6, caseIds: selectedIds, reason })
+          assert.deepEqual(body, { version: 6, caseIds: selectedIds, reason })
           assert.equal(current.draft!.customReview, undefined)
           current.version++
           current.draft!.customReview = {
@@ -179,6 +181,8 @@ test('isolated App preserves planning selection through optimization and hands o
     await proceed.click()
     await expect(page).toHaveURL(/\?view=execution&package=scopepkg$/)
     const form = main.getByRole('form', { name: '新建执行', exact: true })
+    await expect(form.getByRole('radio', { name: '按测试环境执行', exact: true })).toBeChecked()
+    await expect(form.getByRole('textbox', { name: '目标仓库', exact: true })).toHaveCount(0)
     await expect(form.getByRole('status')).toContainText('已审查范围包 · 2 条')
     assert.equal(publishAttempts, 2)
     const snapshot = structuredClone(published!)
@@ -201,6 +205,7 @@ test('isolated App preserves planning selection through optimization and hands o
     await expect(form.getByRole('checkbox', { name: /^TC-3 ·/ })).toHaveCount(0)
     await expect(form.getByRole('textbox', { name: '范围调整理由', exact: true })).toHaveValue(reason)
     await expect(form.getByRole('textbox', { name: '范围调整理由', exact: true })).toBeDisabled()
+    await form.getByRole('radio', { name: '按代码仓库执行', exact: true }).check()
     await form.getByRole('textbox', { name: '执行标题', exact: true }).fill('Scoped order execution')
     await form.getByRole('textbox', { name: '目标仓库', exact: true }).fill('https://github.com/example/isolated-orders.git')
     assert.deepEqual(executionPosts(), [])

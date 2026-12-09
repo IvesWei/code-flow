@@ -1,4 +1,6 @@
-export interface RequirementRemoteCodeConfig { repository: string; branch?: string; directory?: string }
+import type { RepositoryConfig, RepositoryConfigs, RepositoryRole } from './code-repositories.js'
+export type RequirementRemoteCodeConfig = RepositoryConfig
+export type RequirementCodingResult = { kind: 'task'; task: { id: string; status: import('./task.js').TaskStatus; baseCommit: string }; created: boolean } | { kind: 'choose-base'; role?: RepositoryRole; head: string; designCommits: string[] }
 export interface RequirementSource {
   id: string
   name: string
@@ -8,6 +10,7 @@ export interface RequirementSource {
   storageKey?: string
   url?: string
   remoteCode?: RequirementRemoteCodeConfig & { commit: string }
+  repositoryRole?: RepositoryRole
 }
 export interface RequirementQuestion {
   id: string
@@ -171,6 +174,7 @@ export interface RequirementRevision {
   screens: RequirementScreen[]
   prototypes?: RequirementPrototype[]
   designConfirmedAt?: string
+  noDesignConfirmedAt?: string
   screenshots?: { screenId: string; storageKey: string; sha256: string }[]
   validation?: { at: string; errors: string[] }
   existingPages?: { blockId: string; viewId?: string; path: string; capturedAt: string; fingerprint: string; image: RequirementSource; structure: string }[]
@@ -201,6 +205,9 @@ export interface RequirementProject {
   description: string
   modelId: string
   remoteCodeConfig?: RequirementRemoteCodeConfig
+  repositories?: RepositoryConfigs
+  codingHandoffs?: { revisionId: string; taskId: string }[]
+  planningHandoffs?: { revisionId: string; planningId: string }[]
   preview?: { origin: string; generation: number; entryPaths?: string[] }
   scopeCheckpoint?: RequirementScopeCheckpoint
   sourceAnchors?: RequirementSourceAnchor[]
@@ -209,13 +216,13 @@ export interface RequirementProject {
   updatedAt: string
   status: 'draft' | 'running' | 'needs_input' | 'prd_review' | 'design_review' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
   sources: RequirementSource[]
-  evidence: { sourceId: string; summary: string; limitations: string }[]
+  evidence: { sourceId: string; summary: string; limitations: string; references?: { path: string; quote: string }[] }[]
   questions: RequirementQuestion[]
   decisions: RequirementDecision[]
   revisions: RequirementRevision[]
   prototypeConversations?: RequirementPrototypeConversation[]
   jobs: RequirementJob[]
-  events: { id: string; at: string; text: string }[]
+  events: { id: string; at: string; text: string; jobId?: string }[]
 }
 export interface RequirementPrototypeConversation {
   prototypeId: string
@@ -233,6 +240,8 @@ export interface RequirementRepository {
   replace(project: RequirementProject, expectedVersion: number): Promise<void>
   recover(): Promise<void>
   appendConversation?(ownerId: number, projectId: string, jobId: string, entry: RequirementConversationEntry): Promise<void>
+  readJobTrace?(ownerId: number, projectId: string, jobId: string, after?: string): Promise<RequirementTracePage>
+  readJobReply?(ownerId: number, projectId: string, jobId: string, entryId: string, offset: number): Promise<RequirementReplyPage | undefined>
   readPrdAudit?(ownerId: number, projectId: string, jobId: string): Promise<RequirementPrdAudit | undefined>
 }
 export interface RequirementPrdGrounding {
@@ -259,6 +268,25 @@ export interface RequirementConversationEntry {
   kind: string
   body: Record<string, unknown>
 }
+export interface RequirementTraceEntry {
+  id: string
+  at: string
+  conversationId: string
+  requestIndex: number
+  kind: string
+  title: string
+  detail?: string
+  toolCallId?: string
+  tone?: 'error' | 'warning'
+  truncated?: boolean
+}
+export interface RequirementTracePage {
+  entries: RequirementTraceEntry[]
+  cursor?: string
+  hasMore: boolean
+}
+export const requirementReplyPageSize = 4000
+export interface RequirementReplyPage { text: string; nextOffset?: number }
 export interface RequirementModelResult {
   businessReview?: BusinessReview
   evidence?: RequirementProject['evidence']

@@ -21,6 +21,7 @@ const now = '2026-10-20T08:00:00.000Z'
 const cases: CasePackage['cases'] = [{ id: 'TC-1', title: '订单保存与支付结果核对：跨功能需求映射与异常场景完整验证', source: '需求文档', steps: '保存订单，然后查询订单状态', expected: '订单已保存', assertions: ['订单数据一致', '订单状态可见'], requirementIds: ['REQ-1'], preconditions: '服务已启动', testData: '隔离数据', cleanup: '删除测试订单' }, { id: 'TC-2', title: '补充性能检查', source: '需求文档', steps: '测量耗时', expected: '耗时满足要求', assertions: ['满足阈值'], classification: { testType: 'performance', tags: [], priority: 'P2', riskReason: '补充检查', executionPolicy: 'on_demand' } }]
 const assessment: CasePackage['assessment'] = { status: 'qualified', checkedAt: now, coveredIds: ['REQ-1'], missingIds: [], issues: [], caseReviews: [{ caseId: 'TC-1', status: 'qualified' }, { caseId: 'TC-2', status: 'warning' }] }
 const casePackage: CasePackage = { schemaVersion: 1, id: 'package-1', projectId: 'planning-1', revision: 1, createdAt: now, sourceFingerprint: 'source', definitionFingerprint: 'definition', rulesVersion: 'rules-1', modelId: 'auto', baseline: [{ id: 'REQ-1', criterion: '保存订单并保留默认质量门禁', source: '需求', required: true, scenarios: ['normal'] }], cases, assessment }
+const legacyPreparationError = 'Workspace preparation failed; no credentials or raw command output retained.'
 const implementation = { testFile: 'tests/order.spec.ts', testTitle: 'orders saves an order', project: 'chromium' }
 const implementationSource = `import { test, expect } from '@playwright/test';
 
@@ -90,6 +91,12 @@ test('planning progress uses current generation only and keeps clarification and
   const activity = renderToStaticMarkup(createElement(PlanningActivity, { project }))
   assert.match(activity, /正在提取需求基线/)
   assert.doesNotMatch(activity, /<details open/)
+  project.status = 'running'
+  project.draft.repairFlow = { round: 2, phase: 'repair', requests: 5, pending: ['TC-2'], history: [], changes: [] }
+  assert.match(renderToStaticMarkup(createElement(PlanningProgress, { project })), /正在定向修复用例/)
+  project.status = 'failed'; project.draft.repairFlow.phase = 'blocked'; project.draft.repairFlow.stopReason = 'TC-2 已达到两轮修复上限'
+  const blocked = renderToStaticMarkup(createElement(PlanningProgress, { project }))
+  assert.match(blocked, /自动修复待人工核对/); assert.match(blocked, /TC-2 已达到两轮修复上限/)
 })
 
 test('scoped planning rejects selected design problems without importing old unselected failures', () => {
@@ -223,6 +230,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
       if (path === '/api/testing/projects' && method === 'GET') return reply(projects)
       if (path === '/api/testing/packages' && method === 'GET') return reply(packages)
       if (path === '/api/testing/executions' && method === 'GET') return reply(executions)
+      if (path === '/api/testing/execution-environments' && method === 'GET') return reply([])
       if (path === '/api/testing/projects' && method === 'POST') {
         assert.equal('referenceRepository' in body, false)
         assert.equal('referenceBranch' in body, false)
@@ -286,7 +294,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
         assert.equal('branch' in body, false)
         assert.equal('previewUrl' in body, false)
         assert.equal(packages.length, 1)
-        const run: ExecutionRun = { id: `execution-${executions.length + 1}`, ownerId: 1, version: 1, createdAt: now, updatedAt: now, input: body as ExecutionInput, status: 'draft', phase: 'cloning', packageFingerprint: 'package-fingerprint', events: [], cases: [{ caseId: 'TC-1', selected: true, blocking: true, status: 'pending' }, { caseId: 'TC-2', selected: false, blocking: false, status: 'skipped' }] }
+        const run: ExecutionRun = { id: `execution-${executions.length + 1}`, ownerId: 1, version: 1, createdAt: now, updatedAt: now, input: body as ExecutionInput, status: 'draft', phase: 'cloning', packageFingerprint: 'package-fingerprint', readiness: { ...assessment, readiness: 'ready' }, events: [], cases: [{ caseId: 'TC-1', selected: true, blocking: true, status: 'pending' }, { caseId: 'TC-2', selected: false, blocking: false, status: 'skipped' }] }
         executions.push(run)
         return reply(run, 201)
       }
@@ -297,11 +305,12 @@ test('isolated planning and execution workflows, trusted bindings and responsive
         assert.equal(run.workspaceFingerprint, undefined)
         if (preparationFailure) {
           run.status = 'blocked'; run.phase = 'cloning'; run.version++
-          run.error = '克隆仓库失败，未自动重试'
-          return reply({ error: run.error }, 422)
+          run.error = legacyPreparationError; run.preparationFailure = 'repository_access'
+          run.cases[0] = { ...run.cases[0], reason: undefined, status: 'pending' }
+          return reply({ error: '环境准备失败，请检查仓库、分支和本地运行依赖后重试。' }, 503)
         }
         pendingOperation = 'prepare'; operationReads = 0
-        run.status = 'preparing'; run.phase = 'cloning'; run.error = undefined; run.version++
+        // A 202 and the first detail read can both precede the first saved change.
         return reply(run, 202)
       }
       if (path === '/api/testing/executions/execution-1/implement') {
@@ -350,6 +359,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
               run.phase = 'installing'; run.error = '安装依赖失败，未自动重试'
             } else if (pendingOperation === 'prepare') {
               run.workspaceFingerprint = 'cloned-workspace'; run.phase = 'awaiting_implementation'
+              run.actualCommit = 'a'.repeat(40); run.preparationFailure = undefined
               run.error = '缺少目标仓库 Playwright 依赖；未自动安装或启动服务'
             } else {
               if (pendingOperation === 'implement') run.cases[0].implementation = structuredClone(implementation)
@@ -370,7 +380,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     const base = `http://127.0.0.1:${address.port}`
     const assertLayout = async (width: number) => {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `No horizontal overflow at ${width}`)
-      assert.equal(await page.locator('.testing-fields, .filter-select, .testing-fields label, .filter-select-trigger').evaluateAll(elements => elements.every(element => {
+      assert.equal(await page.locator('.testing-fields, .filter-select, .testing-fields label, .filter-select-trigger, .testing-preparation-blocker, .execution-gate-stepper > li, .testing-actions > button').evaluateAll(elements => elements.every(element => {
         const box = element.getBoundingClientRect(), parent = element.parentElement!.getBoundingClientRect()
         return box.left >= parent.left - 1 && box.right <= parent.right + 1
       })), true, `Controls stay within containers at ${width}`)
@@ -611,9 +621,13 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     await caseList.getByRole('button', { name: '定位用例 TC-25', exact: true }).click()
     await expect(caseList.locator('#planning-case-TC-25 details')).toHaveAttribute('open', '')
     await expect(caseList.locator('#planning-case-TC-25 summary')).toBeFocused()
-    await planningDetail.getByRole('button', { name: '继续全量审查', exact: true }).click()
+    await planningDetail.getByRole('button', { name: '增量复审', exact: true }).click()
     await expect.poll(() => requests.filter(item => item.path === '/api/testing/projects/planning-1/review').length).toBe(3)
-    await planningDetail.getByRole('button', { name: '继续生成并审查', exact: true }).click()
+    assert.deepEqual(requests.findLast(item => item.path === '/api/testing/projects/planning-1/review')!.body, { version: projects[0].version - 1 })
+    await planningDetail.getByRole('button', { name: '全量复审', exact: true }).click()
+    await expect.poll(() => requests.filter(item => item.path === '/api/testing/projects/planning-1/review').length).toBe(4)
+    assert.deepEqual(requests.findLast(item => item.path === '/api/testing/projects/planning-1/review')!.body, { version: projects[0].version - 1, fullAudit: true })
+    await planningDetail.getByRole('button', { name: '继续修复并审查', exact: true }).click()
     assert.ok(requests.some(item => item.path === '/api/testing/projects/planning-1/continue'))
     const longFeature = '登录引导与身份认证状态切换：保留需求原文并验证长标题在移动端完整换行展示'
     const groupedBaseline = [
@@ -698,7 +712,12 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     await page.getByLabel('执行标题', { exact: true }).fill('独立执行')
     await page.getByLabel('目标仓库', { exact: true }).fill('https://github.com/example/target.git')
     await page.getByLabel('执行分支（可选）', { exact: true }).fill('   ')
-    await expect(page.getByLabel('预览 URL（可选）', { exact: true })).toHaveValue('')
+    await expect(page.getByRole('combobox', { name: '运行环境' })).toContainText('无需部署环境')
+    await page.getByRole('combobox', { name: '运行环境' }).click()
+    await page.getByRole('option', { name: '本机调试' }).click()
+    await expect(page.getByLabel('本机调试地址')).toHaveValue('')
+    await page.getByRole('combobox', { name: '运行环境' }).click()
+    await page.getByRole('option', { name: '无需部署环境' }).click()
     await page.getByRole('radio', { name: '自定义范围', exact: true }).check()
     assert.equal(await page.getByRole('button', { name: '创建执行', exact: true }).isDisabled(), true)
     await page.getByRole('checkbox', { name: /TC-1/ }).check()
@@ -741,7 +760,9 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     assert.equal(await page.getByRole('button', { name: '执行已选用例', exact: true }).isDisabled(), true)
     const posts = () => requests.filter(item => item.method === 'POST' && item.path.includes('/executions/execution-1/')).map(item => item.path.split('/').at(-1))
     const generateImplementation = page.getByRole('button', { name: '生成测试实现', exact: true })
-    const prepare = page.getByRole('button', { name: '准备执行环境', exact: true })
+    const prepare = page.getByRole('button', { name: '准备代码', exact: true })
+    const retryPreparation = page.getByRole('button', { name: '重试准备代码', exact: true })
+    const detail = page.getByRole('region', { name: '执行详情', exact: true })
     const assertPersistentFailure = async (message: string, phase: ExecutionRun['phase']) => {
       await expect(page.getByRole('alert').filter({ hasText: message }).first()).toBeVisible()
       assert.equal(executions[0].status, 'blocked')
@@ -757,20 +778,53 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     }
     await page.clock.install()
     assert.equal(await generateImplementation.isDisabled(), true)
-    await prepare.click()
-    await assertPersistentFailure('克隆仓库失败，未自动重试', 'cloning')
     await expect(prepare).toBeEnabled()
+    // Load the historical phase mismatch: no checkout and only a mirrored batch error.
+    const legacy = executions[0]
+    legacy.status = 'blocked'; legacy.phase = 'awaiting_implementation'; legacy.version++; legacy.error = legacyPreparationError
+    legacy.cases[0] = { ...legacy.cases[0], status: 'blocked', reason: legacyPreparationError }
+    legacy.cases[1].reason = '此用例未纳入自定义范围'
+    await page.reload({ waitUntil: 'networkidle' })
+    await assertPersistentFailure('历史记录没有保留具体原因', 'awaiting_implementation')
+    await expect(detail.getByRole('status')).toContainText('准备代码受阻')
+    await expect(detail.getByRole('status')).not.toContainText('等待生成实现')
+    await expect(detail.locator('li[aria-current="step"]')).toContainText('受阻 · 尚无工作区')
+    await expect(detail.getByRole('alert')).toContainText('第 1 步受阻：准备代码')
+    await expect(detail.getByRole('article').filter({ hasText: 'TC-1' })).toContainText('未执行 · 门禁')
+    await expect(detail.getByRole('article').filter({ hasText: 'TC-2' })).toContainText('此用例未纳入自定义范围')
+    await expect(detail.getByText(legacyPreparationError, { exact: true })).toHaveCount(0)
+    await expect(detail.getByRole('region', { name: '用例设计与范围审查' })).toContainText('此检查不代表运行环境已就绪')
+    await expect(page.getByRole('region', { name: '用例包设计审查' })).toContainText('审查通过')
+    await expect(page.getByText('执行就绪：', { exact: false })).toHaveCount(0)
+    assert.deepEqual(posts(), [], 'Viewing an old failure never submits preparation')
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(retryPreparation).toBeEnabled()
+      await assertLayout(width)
+      await page.screenshot({ path: join(temporary, `preparation-blocked-${width}.png`), fullPage: true })
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await retryPreparation.focus()
+    await retryPreparation.press('Enter')
+    await assertPersistentFailure('执行服务没有取得目标仓库的读取权限', 'cloning')
+    await expect(page.getByRole('alert')).toHaveCount(1)
+    await expect(retryPreparation).toBeEnabled()
     await expect(generateImplementation).toBeDisabled()
     preparationFailure = false
+    const blockedVersion = executions[0].version
     const preparingResponse = page.waitForResponse(response => response.url().endsWith('/execution-1/prepare') && response.status() === 202)
-    await prepare.click()
-    await preparingResponse
-    await expect(prepare).toBeDisabled()
+    await retryPreparation.click()
+    assert.equal((await (await preparingResponse).json()).version, blockedVersion)
+    await expect(detail.getByRole('status')).toContainText('已提交准备请求')
+    await expect(detail.getByRole('button', { name: '准备代码中', exact: true })).toBeDisabled()
     await expect(generateImplementation).toBeDisabled()
-    await expect(page.getByRole('alert').filter({ hasText: '缺少目标仓库' })).toBeVisible()
-    assert.ok(operationReads >= 2, 'Preparation retry 202 is followed by detail polling')
-    await expect(page.getByRole('region', { name: '执行详情', exact: true }).getByRole('status')).toContainText('等待生成实现')
-    assert.equal(await page.getByRole('button', { name: '准备执行环境', exact: true }).isDisabled(), true)
+    await expect(detail.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('alert').filter({ hasText: '缺少目标仓库' })).toBeVisible({ timeout: 10000 })
+    assert.ok(operationReads >= 2, 'A stale 202 and stale detail result do not stop polling')
+    await expect(detail.getByRole('status')).toContainText('等待生成实现')
+    await expect(prepare).toBeDisabled()
+    await expect(generateImplementation).toBeEnabled()
+    await expect(detail.getByRole('button', { name: '执行已选用例', exact: true })).toBeDisabled()
     assert.deepEqual(posts(), ['prepare', 'prepare'])
     await generateImplementation.click()
     await expect(generateImplementation).toBeDisabled()
@@ -869,7 +923,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     assert.equal(await page.getByRole('button', { name: '审阅绑定 TC-2', exact: true }).count(), 0)
     await page.getByRole('button', { name: '执行已选用例', exact: true }).click()
     await expect(page.getByRole('list', { name: '断言结果 TC-1' })).toContainText('缺失')
-    await expect(page.getByRole('button', { name: '准备执行环境', exact: true })).toBeDisabled()
+    await expect(prepare).toBeDisabled()
     await expect(generateImplementation).toBeDisabled()
     await expect(page.getByRole('button', { name: '审阅绑定 TC-1', exact: true })).toBeDisabled()
     await expect(page.getByRole('button', { name: '执行已选用例', exact: true })).toBeDisabled()
@@ -913,6 +967,7 @@ test('isolated planning and execution workflows, trusted bindings and responsive
     const switchedReads = requests.filter(item => item.path === '/api/testing/executions/execution-1').length
     await page.clock.fastForward(10000)
     assert.equal(requests.filter(item => item.path === '/api/testing/executions/execution-1').length, switchedReads)
+    await page.getByRole('button', { name: '展开记录列表', exact: true }).click()
     await page.getByRole('link', { name: /全新独立规划/ }).click()
     await expect(page.getByRole('button', { name: '重新生成新草稿' })).toBeEnabled()
     await page.getByRole('button', { name: '重新生成新草稿' }).click()

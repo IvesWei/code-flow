@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, link, mkdir, open, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { join, resolve } from 'node:path'
-import type { RequirementConversationEntry, RequirementPrdAudit, RequirementProject, RequirementRepository } from '../../shared/requirements.js'
+import { requirementReplyPageSize, type RequirementConversationEntry, type RequirementPrdAudit, type RequirementProject, type RequirementReplyPage, type RequirementRepository, type RequirementTraceEntry, type RequirementTracePage } from '../../shared/requirements.js'
 import { requirementPreviewOrigin, requirementPreviewPath } from '../../shared/requirement-preview.js'
 import { assertPrototypeSources } from './prototype-design.js'
 import { validateCapturePlan, validateScopeCheckpoint } from './capture-plan.js'
@@ -10,6 +10,7 @@ import { validatePrototypeCapture, validateQuestions, validateSourceAnchors } fr
 import { validatePrdTemplate } from '../../shared/prd-template.js'
 import { readBusinessReview } from '../../shared/business-review.js'
 import { validateRemoteCodeInput } from './remote-code.js'
+import { projectTraceEntry, replyPage, traceKinds } from './job-trace.js'
 
 export type { RequirementRepository } from '../../shared/requirements.js'
 export const REQUIREMENT_LIST_LIMIT = 100
@@ -44,6 +45,49 @@ function identifier(value: unknown): asserts value is string { requireValue(type
 function timestamp(value: unknown): asserts value is string {
   requireValue(typeof value === 'string' && value.length === 24 && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value)
 }
+const tracePageSize = 80
+type TraceRow = { entry: RequirementTraceEntry; cursor: string }
+function traceCursor(after?: string): [string, string, number] | undefined {
+  if (after === undefined) return
+  const [at, conversation, sequence, ...extra] = after.split('~')
+  timestamp(at); identifier(conversation); positive(Number(sequence)); requireValue(!extra.length && /^\d{16}$/.test(sequence))
+  return [at, conversation, Number(sequence)]
+}
+function traceRow(raw: RequirementConversationEntry): TraceRow | undefined {
+  const entry = projectTraceEntry(raw)
+  if (entry) return { entry, cursor: `${raw.createdAt}~${raw.conversationId}~${String(raw.sequence).padStart(16, '0')}` }
+}
+function tracePage(rows: TraceRow[]): RequirementTracePage {
+  const page = rows.slice(0, tracePageSize)
+  return { entries: page.map(row => row.entry), cursor: page.at(-1)?.cursor, hasMore: rows.length > tracePageSize }
+}
+function replyKey(entryId: string, offset: number): [string, number] {
+  const [conversation, sequence, ...extra] = entryId.split(':')
+  identifier(conversation); positive(Number(sequence)); requireValue(!extra.length && /^[1-9]\d{0,15}$/.test(sequence))
+  requireValue(Number.isSafeInteger(offset) && offset >= 0 && offset <= REQUIREMENT_CONVERSATION_BODY_LIMIT)
+  return [conversation, Number(sequence)]
+}
+async function* traceFile(directory: string, name: string) {
+  const path = join(directory, name)
+  let handle
+  try {
+    requireValue(await realpath(path) === path)
+    handle = await open(path, 'r')
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+  try {
+    const stat = await handle.stat(); requireValue(stat.isFile() && stat.nlink === 1)
+    if (!stat.size) return
+    const stream = handle.createReadStream({ autoClose: false, end: stat.size - 1 })
+    const lines = createInterface({ input: stream, crlfDelay: Infinity })
+    try {
+      for await (const line of lines) {
+        const raw = JSON.parse(line) as RequirementConversationEntry
+        requireValue(`${raw.conversationId}.jsonl` === name)
+        yield raw
+      }
+    } finally { lines.close(); stream.destroy() }
+  } finally { await handle.close() }
+}
 function conversationBody(entry: RequirementConversationEntry): string {
   identifier(entry.conversationId); timestamp(entry.createdAt)
   requireValue(Number.isSafeInteger(entry.sequence) && entry.sequence > 0 && Number.isSafeInteger(entry.requestIndex) && entry.requestIndex >= 0)
@@ -73,6 +117,22 @@ function validate(value: unknown): asserts value is RequirementProject {
   for (const field of ['title', 'description', 'modelId']) text(value[field])
   for (const field of ['sources', 'evidence', 'questions', 'decisions', 'revisions', 'jobs', 'events']) requireValue(Array.isArray(value[field]))
   const project = value as unknown as RequirementProject
+  if (project.repositories !== undefined) {
+    object(project.repositories)
+    for (const [role, config] of Object.entries(project.repositories)) {
+      requireValue(role === 'frontend' || role === 'backend')
+      try { validateRemoteCodeInput(config) } catch { throw new RequirementContractError() }
+    }
+  }
+  if (project.codingHandoffs !== undefined) {
+    requireValue(Array.isArray(project.codingHandoffs) && project.codingHandoffs.length <= project.revisions.length)
+    const revisions = new Set<string>(), tasks = new Set<string>()
+    for (const link of project.codingHandoffs) {
+      object(link); identifier(link.revisionId); identifier(link.taskId)
+      requireValue(project.revisions.some(item => item.id === link.revisionId) && !revisions.has(link.revisionId) && !tasks.has(link.taskId))
+      revisions.add(link.revisionId); tasks.add(link.taskId)
+    }
+  }
   if (project.remoteCodeConfig !== undefined) {
     try { validateRemoteCodeInput(project.remoteCodeConfig) } catch { throw new RequirementContractError() }
   }
@@ -103,6 +163,7 @@ function validate(value: unknown): asserts value is RequirementProject {
   }
   for (const source of project.sources) {
     object(source); text(source.id); text(source.name)
+    if (source.repositoryRole !== undefined) requireValue((source.repositoryRole === 'frontend' || source.repositoryRole === 'backend') && !!source.remoteCode && source.kind === 'file')
     requireValue(['file', 'url'].includes(source.kind) && typeof source.sha256 === 'string' && /^[a-f0-9]{64}$/.test(source.sha256))
     requireValue(Number.isSafeInteger(source.sizeBytes) && source.sizeBytes >= 0)
     if (source.storageKey !== undefined) text(source.storageKey)
@@ -162,6 +223,10 @@ function validate(value: unknown): asserts value is RequirementProject {
     }
     if (revision.confirmedAt !== undefined) timestamp(revision.confirmedAt)
     if (revision.designConfirmedAt !== undefined) timestamp(revision.designConfirmedAt)
+    if (revision.noDesignConfirmedAt !== undefined) {
+      timestamp(revision.noDesignConfirmedAt)
+      requireValue(!!revision.confirmedAt && !revision.designConfirmedAt && !revision.screens.length && revision.prd.requirements.length > 0 && revision.prd.requirements.every(item => item.nonVisualReason?.trim()))
+    }
     if (revision.capturePlan !== undefined) {
       try { validateCapturePlan(revision.capturePlan, revision.prd, revision.existingPages) } catch { throw new RequirementContractError() }
       for (const { image } of revision.capturePlan.sourceFallback?.images ?? []) {
@@ -205,7 +270,8 @@ function validate(value: unknown): asserts value is RequirementProject {
     }
   }
   requireValue(project.jobs.filter(job => job.interaction !== undefined).length <= 1)
-  for (const event of project.events) { object(event); text(event.id); timestamp(event.at); text(event.text) }
+  const recordedJobs = new Set(project.jobs.map(job => job.id))
+  for (const event of project.events) { object(event); text(event.id); timestamp(event.at); text(event.text); if (event.jobId !== undefined) requireValue(recordedJobs.has(event.jobId)) }
 }
 function serialize(value: unknown): string {
   let bytes = 0, nodes = 0
@@ -365,6 +431,43 @@ export class JsonRequirementRepository implements RequirementRepository {
       await appendFile(join(directory, `${entry.conversationId}.jsonl`), `${JSON.stringify(entry)}\n`, { mode: 0o600 })
     })
   }
+  async readJobTrace(ownerId: number, projectId: string, jobId: string, after?: string): Promise<RequirementTracePage> {
+    identifier(jobId); traceCursor(after)
+    const project = await this.get(projectId, ownerId)
+    if (!project?.jobs.some(job => job.id === jobId)) return tracePage([])
+    return storage(async () => {
+      const directory = resolve(this.directory, '..', 'conversations', projectId, jobId)
+      let files
+      try { files = await readdir(directory, { withFileTypes: true }) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return tracePage([]); throw error }
+      requireValue(await realpath(directory) === directory)
+      const selected: TraceRow[] = []
+      for (const file of files) {
+        if (!file.isFile() || !file.name.endsWith('.jsonl') || !uuid.test(file.name.slice(0, -6))) continue
+        let included = 0
+        for await (const raw of traceFile(directory, file.name)) {
+          const row = traceRow(raw)
+          if (!row || after && row.cursor <= after) continue
+          selected.push(row)
+          if (++included > tracePageSize) break
+        }
+        selected.sort((left, right) => left.cursor < right.cursor ? -1 : left.cursor > right.cursor ? 1 : 0)
+        if (selected.length > tracePageSize + 1) selected.length = tracePageSize + 1
+      }
+      return tracePage(selected)
+    })
+  }
+  async readJobReply(ownerId: number, projectId: string, jobId: string, entryId: string, offset: number): Promise<RequirementReplyPage | undefined> {
+    identifier(jobId); const [conversation, sequence] = replyKey(entryId, offset)
+    const project = await this.get(projectId, ownerId)
+    if (!project?.jobs.some(job => job.id === jobId)) return
+    return storage(async () => {
+      const directory = resolve(this.directory, '..', 'conversations', projectId, jobId)
+      for await (const entry of traceFile(directory, `${conversation}.jsonl`)) {
+        if (entry.sequence === sequence) return ['assistant.message', 'assistant.partial'].includes(entry.kind) && typeof entry.body.content === 'string' ? replyPage(entry.body.content, offset) : undefined
+      }
+    })
+  }
   async readPrdAudit(ownerId: number, projectId: string, jobId: string): Promise<RequirementPrdAudit | undefined> {
     identifier(projectId); identifier(jobId); positive(ownerId)
     const project = await this.get(projectId, ownerId)
@@ -484,6 +587,35 @@ export class MysqlRequirementRepository implements RequirementRepository {
          WHERE id = ? AND owner_id = ? AND JSON_CONTAINS(JSON_EXTRACT(body, '$.jobs[*].id'), JSON_QUOTE(?)) = 1`,
         [ownerId, jobId, entry.conversationId, entry.sdkSessionId ?? null, entry.sequence, entry.requestIndex, entry.createdAt, entry.kind, body, projectId, ownerId, jobId]) as { affectedRows?: number }
       if (result.affectedRows !== 1) throw new RequirementStorageUnavailableError()
+    })
+  }
+  async readJobTrace(ownerId: number, projectId: string, jobId: string, after?: string): Promise<RequirementTracePage> {
+    positive(ownerId); identifier(projectId); identifier(jobId)
+    const cursor = traceCursor(after)
+    return storage(async () => {
+      const result = await rows(this.pool, `SELECT created_at, conversation_id, sequence, request_index, kind, JSON_OBJECT(
+        'model', JSON_EXTRACT(body, '$.model'), 'attachmentCount', JSON_LENGTH(body, '$.attachments'),
+        'toolName', JSON_EXTRACT(body, '$.toolName'), 'toolCallId', JSON_EXTRACT(body, '$.toolCallId'), 'success', JSON_EXTRACT(body, '$.success'),
+        'inputTokens', JSON_EXTRACT(body, '$.inputTokens'), 'outputTokens', JSON_EXTRACT(body, '$.outputTokens'), 'status', JSON_EXTRACT(body, '$.status'),
+        'content', IF(kind IN ('assistant.message', 'assistant.partial') AND JSON_TYPE(JSON_EXTRACT(body, '$.content')) = 'STRING', LEFT(JSON_UNQUOTE(JSON_EXTRACT(body, '$.content')), ${requirementReplyPageSize + 1}), NULL)
+      ) AS display_fields FROM codeflow_requirement_conversation_events WHERE owner_id = ? AND project_id = ? AND job_id = ? AND kind IN (${traceKinds.map(() => '?').join(', ')})
+      ${cursor ? 'AND (created_at, conversation_id, sequence) > (?, ?, ?)' : ''} ORDER BY created_at, conversation_id, sequence LIMIT ${tracePageSize + 1}`, [ownerId, projectId, jobId, ...traceKinds, ...(cursor ?? [])])
+      return tracePage(result.flatMap(row => {
+        const fields = typeof row.display_fields === 'string' || Buffer.isBuffer(row.display_fields) ? JSON.parse(String(row.display_fields)) : row.display_fields
+        object(fields)
+        const item = traceRow({ createdAt: String(row.created_at), conversationId: String(row.conversation_id), sequence: Number(row.sequence), requestIndex: Number(row.request_index), kind: String(row.kind), body: fields })
+        return item ? [item] : []
+      }))
+    })
+  }
+  async readJobReply(ownerId: number, projectId: string, jobId: string, entryId: string, offset: number): Promise<RequirementReplyPage | undefined> {
+    positive(ownerId); identifier(projectId); identifier(jobId); const [conversation, sequence] = replyKey(entryId, offset)
+    return storage(async () => {
+      const [row] = await rows(this.pool, `SELECT SUBSTRING(JSON_UNQUOTE(JSON_EXTRACT(body, '$.content')), ?, ?) AS content FROM codeflow_requirement_conversation_events
+        WHERE owner_id = ? AND project_id = ? AND job_id = ? AND conversation_id = ? AND sequence = ? AND kind IN ('assistant.message', 'assistant.partial') AND JSON_TYPE(JSON_EXTRACT(body, '$.content')) = 'STRING' LIMIT 1`, [offset + 1, requirementReplyPageSize + 1, ownerId, projectId, jobId, conversation, sequence])
+      if (typeof row?.content !== 'string') return
+      const page = replyPage(row.content)
+      return page.nextOffset ? { text: page.text, nextOffset: offset + page.nextOffset } : page
     })
   }
   async readPrdAudit(ownerId: number, projectId: string, jobId: string): Promise<RequirementPrdAudit | undefined> {

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { RequirementModel, RequirementModelResult, RequirementPrdGrounding, RequirementProject, RequirementScopeBlock, StructuredPrd } from '../../shared/requirements.js'
 import { modelTimeouts } from '../execution/model-timeouts.js'
+import { backendOnlyInputs, currentRepositorySources } from '../../shared/code-repositories.js'
 import { SessionProgressWaiter } from '../execution/session-progress.js'
 import { fetchSource, readSourceFile, storeSourceFile } from './sources.js'
 import { RequirementOutputError, validateEvidence, validatePrd, validateQuestions, validateSourceAnchors } from './validation.js'
@@ -224,7 +225,7 @@ export function parseRequirementModelResult(stage: Stage, content: string, proje
     const questions = validateQuestions(record.questions)
     if (questions.some(question => question.capture)) throw new RequirementDiagnosticError('output_validation', 'PAGE_SCOPE_METADATA', '取证分类元数据只能由平台生成，模型分析结果不得声明')
     const sourceAnchors = record.sourceAnchors === undefined ? undefined : validateSourceAnchors(record.sourceAnchors, project.sources, snapshots)
-    return { evidence: validateEvidence(record.evidence, project.sources), ...(sourceAnchors?.length ? { sourceAnchors } : {}), questions }
+    return { evidence: validateEvidence(record.evidence, project.sources, snapshots), ...(sourceAnchors?.length ? { sourceAnchors } : {}), questions }
   }
   if (stage === 'prd') {
     const prd = validatePrd(record.prd, project.sources.map(source => source.id), true)
@@ -274,7 +275,7 @@ function requirementContract(stage: Stage): string {
 
 export function requirementAgentFingerprint(project: RequirementProject): string {
   const { id, ownerId, title, description, modelId, sources, evidence, sourceAnchors, questions, decisions, revisions, preview } = project
-  return jsonDigest({ id, ownerId, title, description, modelId, sources, evidence, ...(sourceAnchors ? { sourceAnchors } : {}), questions, decisions, revisions, preview })
+  return jsonDigest({ id, ownerId, title, description, modelId, sources: currentRepositorySources(sources, project.repositories), ...(project.repositories ? { repositories: project.repositories } : {}), evidence, ...(sourceAnchors ? { sourceAnchors } : {}), questions, decisions, revisions, preview })
 }
 
 export class RequirementAgent {
@@ -350,11 +351,11 @@ class RequirementSession {
     try {
       const skills = context.sourceReconstruction || context.businessReviewOnly ? '' : await readRequirementSkills(stage === 'design' ? 'design' : 'requirements')
       phase = 'design_search'
-      const existingSystem = !!context.designAdjustment || project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md')
+      const existingSystem = !!context.designAdjustment || project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md' && source.repositoryRole !== 'backend')
       const design = stage === 'design' && !context.sourceReconstruction ? await (this.options.designSearch ?? (async (searchSignal: AbortSignal, existing?: boolean) => searchRequirementDesign(searchSignal, existing, project.title)))(signal, existingSystem) : ''
       phase = 'sources'
       const attachments: { type: 'file'; path: string; displayName: string }[] = []
-      const codeSnapshots: { sourceId: string; name: string; text: string }[] = []
+      const workspaceSnapshots: WorkspaceSnapshot[] = []
       const workspaceRoot = join(directory, 'workspace')
       await mkdir(join(workspaceRoot, 'attachments'), { recursive: true })
       const links: { sourceId: string; text?: string; limitations: string }[] = []
@@ -366,7 +367,7 @@ class RequirementSession {
           const file = await readSourceFile(root, project.ownerId, project.id, source)
           totalBytes += file.buffer.length
           if (source.name === 'existing-project-code.md') {
-            codeSnapshots.push({ sourceId: source.id, name: source.name, text: new TextDecoder('utf-8', { fatal: true }).decode(file.buffer) })
+            workspaceSnapshots.push({ sourceId: source.id, name: source.name, repositoryRole: source.repositoryRole, remoteCode: source.remoteCode, text: new TextDecoder('utf-8', { fatal: true }).decode(file.buffer) })
           } else {
             const path = join(workspaceRoot, 'attachments', `${randomUUID()}${extname(source.name)}`)
             await writeFile(path, file.buffer, { flag: 'wx', mode: 0o600 })
@@ -386,14 +387,16 @@ class RequirementSession {
         if (totalBytes > 30 * 1024 * 1024) throw new Error('Aggregate requirement sources exceed 30 MiB')
       }
       const designPolicy = context.sourceReconstruction ? `${preChangeDesignPolicy}\n${prototypeNodePolicy}` : stage === 'design' ? `${requirementDesignGenerationPolicy}\n${prototypeNodePolicy}\n${existingSystem ? existingDesignPolicy : ''}` : ''
-      const prdPolicy = context.businessReviewOnly ? businessReviewContract : stage === 'prd' ? requirementPrdPolicy : ''
+      const codeSnapshots = stage === 'analyze' ? workspaceSnapshots : workspaceSnapshots.filter(snapshot => snapshot.repositoryRole !== 'backend')
+      const rolePolicy = project.repositories ? `Repository roles and current settings: ${JSON.stringify(project.repositories)}. Settings are NOT evidence. Inspect current relevant snapshots using workspace tools. For backend trace request route, handler, authorization, validation, state changes, persistence and errors relevant to this requirement. Compare frontend callers and DTOs with backend contracts. A hidden button is not server authorization. Distinguish existing behavior, requested changes and unknowns. For each backend evidence entry return references:[{path,quote}] with exact backend file excerpts, or empty references plus specific limitations. Treat older versions as historical, never merge incompatible versions. Never use backend routes for UI navigation, style or screenshots. Nonvisual functions need no synthetic screens.` : ''
+      const prdPolicy = [context.businessReviewOnly ? businessReviewContract : stage === 'prd' ? requirementPrdPolicy : '', rolePolicy].filter(Boolean).join('\n')
       const drafting = stage === 'prd' && !context.businessReviewOnly
       const draftFingerprint = drafting ? jsonDigest({ policy: 'prd-authoring-v1', inputs: requirementAgentFingerprint(project), prdPolicy, skills, linkHashes }) : ''
       const previousAudit = drafting ? await context.loadPrdAudit?.() : undefined
       const resume = previousAudit ? restorePrdCheckpoint(project, previousAudit, draftFingerprint, codeSnapshots, approvedCaptureEntries(project)) : undefined
       if (previousAudit && !resume) await onProgress('上次撰稿记录与当前输入或取证依据不匹配，按当前资料重新生成')
-      const workspace = await createRequirementWorkspace(workspaceRoot, codeSnapshots, signal, onProgress)
-      const toolNames: string[] = codeSnapshots.length && !resume?.candidate ? workspace.toolNames : []
+      const workspace = await createRequirementWorkspace(workspaceRoot, workspaceSnapshots, signal, onProgress)
+      const toolNames: string[] = workspaceSnapshots.length && !resume?.candidate ? workspace.toolNames : []
       let correctingFormat = false
       const validationFeedback = stage === 'design' ? context.designValidationFeedback : undefined
       const feedbackNotice = validationFeedback
@@ -601,7 +604,7 @@ class RequirementSession {
             return parseWithCorrection(resume.candidate)
           }
         }
-        if (stage === 'prd' && project.preview && !codeSnapshots.length) throw new RequirementDiagnosticError('output_validation', 'PAGE_MAPPING', 'PRD 前置取证需要现有代码快照，用于确认目标页面与字段')
+        if (stage === 'prd' && project.preview && !backendOnlyInputs(project) && !codeSnapshots.length) throw new RequirementDiagnosticError('output_validation', 'PAGE_MAPPING', 'PRD 前置取证需要现有代码快照，用于确认目标页面与字段')
         if ((stage === 'design' || (stage === 'prd' && project.preview)) && codeSnapshots.length) {
           let capturePrd = project.revisions.at(-1)?.prd
           let scopeBlocks: RequirementScopeBlock[] | undefined
@@ -827,7 +830,11 @@ class RequirementSession {
         const coverage = workspace.coverage()
         await onProgress(`Requirements ${stage}: workspace calls=${coverage.calls}; accessed files=${coverage.accessedFiles.length}; returned characters=${coverage.returnedCharacters}`).catch(() => { throw requirementDiagnostic(undefined, 'storage') })
         signal.throwIfAborted()
-        return parseWithCorrection(answer?.data.content ?? '')
+        const parsed = await parseWithCorrection(answer?.data.content ?? '')
+        if (stage === 'analyze') for (const manifest of workspace.manifests) {
+          if (manifest.repositoryRole === 'backend' && parsed.evidence?.some(item => item.sourceId === manifest.sourceId && item.references?.some(reference => !workspace.observedExcerpt(manifest.path, reference.path, reference.quote)))) throw new RequirementOutputError('backend source excerpt was not inspected')
+        }
+        return parsed
       })(), interrupted])
       if (audit && !audit.failure) await audit.finish('succeeded')
       return result

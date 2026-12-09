@@ -173,18 +173,18 @@
         <h1>当前系统架构</h1>
         <p class="lead">按业务模块组织的全栈模块化单体。平台掌握流程与审批，专业 Agent 负责阶段任务，确定性服务负责实际执行。不是自治 Agent 网络，也不是微服务部署图。</p>
       </div>
-      <div class="stamp"><strong>源码核对日期</strong><time datetime="2026-11-20">2026-11-20</time><br>撰稿检查点、取证依据和正式修订分别保存<br><span class="pill">离线可读 · 非运行监控</span></div>
+      <div class="stamp"><strong>源码核对日期</strong><time datetime="2026-12-04">2026-12-04</time><br>已核对：测试环境的源码候选、批量审查与登录核验<br><span class="pill">离线可读 · 非运行监控</span></div>
     </div>
 
     <section id="overview" aria-labelledby="overview-title">
       <div class="section-heading"><h2 id="overview-title"><span class="section-number">01</span>系统总览</h2><p>从浏览器入口到模型、执行工具和数据</p></div>
       <div class="diagram" aria-label="系统分层架构图">
-        <div class="layer-title">浏览器 / React 19 + React Router 7 <span>开发使用 Vite 8；前端与 API 独立启动</span></div>
+        <div class="layer-title">浏览器 / React 19 + React Router 7 <span>共享闭环导航、顶栏与记录栏；前端与 API 独立启动</span></div>
         <div class="grid four">
-          <article class="node"><span class="kind">WORKSPACE</span><h3>需求与设计</h3><code>/requirements<br>/requirements/:projectId</code><p>材料、澄清、双版 PRD、原型与导出</p></article>
-          <article class="node"><span class="kind">WORKSPACE</span><h3>编码工作台</h3><code>/</code><p>任务、问答、代码变更、发布与自测</p></article>
-          <article class="node"><span class="kind">WORKSPACE</span><h3>用例规划</h3><code>/planning</code><p>用例生成、独立评审、发布用例包</p></article>
-          <article class="node"><span class="kind">WORKSPACE</span><h3>用例执行</h3><code>/execution</code><p>工作区、脚本提案、安装审批与结果</p></article>
+          <article class="node"><span class="kind">WORKSPACE 01</span><h3>需求与设计</h3><code>/requirements<br>/requirements/:projectId</code><p>材料、澄清、PRD、原型与导出；确认后交接开发或测试规划</p></article>
+          <article class="node"><span class="kind">WORKSPACE 02</span><h3>代码开发</h3><code>/</code><p>按仓授权编码、差异审阅、人工审批与分支交付；详情只显示编码阶段</p></article>
+          <article class="node"><span class="kind">WORKSPACE 03</span><h3>用例规划</h3><code>/planning</code><p>基线与澄清、增量与全量复审、不可变用例包发布</p></article>
+          <article class="node"><span class="kind">WORKSPACE 04</span><h3>用例执行</h3><code>/execution</code><p>仓库与 QA 版本核验，或手动登录测试站点后执行页面用例</p></article>
         </div>
         <div class="arrow">HTTP JSON 请求 / 轮询读取进度与产物</div>
         <article class="node soft"><span class="kind">API ENTRY / EXPRESS 5</span><h3>server/index.ts + server/http</h3><p>GitHub OAuth、HttpOnly 会话、用户归属、Origin 校验、上传与 API 路由；开发时由 Vite 代理 /api。</p><a data-source href="../server/index.ts">查看 API 组装入口</a></article>
@@ -192,9 +192,9 @@
         <div class="boundary">
           <div class="layer-title">业务编排模块 <span>共享 Node.js 服务进程；业务状态仍由 Service / Worker 持有</span></div>
           <div class="grid four">
-            <article class="node"><h3>RequirementService</h3><p>导入、取证、澄清、PRD 与设计；按修订补充现状图或业务变更清单，不改变已有确认</p><a data-source href="../server/requirements/service.ts">requirements/service.ts</a></article>
-            <article class="node"><h3>CodingWorker</h3><p>编码、工程检查、发布等待、分阶段自测与恢复</p><a data-source href="../server/execution/worker.ts">execution/worker.ts</a></article>
-            <article class="node"><h3>CasePlanningService</h3><p>规划版本、生成和评审、不可变用例包</p><a data-source href="../server/testing/planning-service.ts">testing/planning-service.ts</a></article>
+            <article class="node"><h3>RequirementService</h3><p>编排取证、澄清、PRD 与设计；按修订补充产物。阶段任务 → 平台进度与会话审计 → 属主只读执行记录。</p><a data-source href="../server/requirements/service.ts">requirements/service.ts</a></article>
+            <article class="node"><h3>CodingWorker</h3><p>按仓冻结基线、受限编码、范围复核和发布等待；保留旧单仓的交付前工程检查</p><a data-source href="../server/execution/worker.ts">execution/worker.ts</a></article>
+            <article class="node"><h3>CasePlanningService</h3><p>来源版本与逐条审查证据、生成和修订、不可变用例包</p><a data-source href="../server/testing/planning-service.ts">testing/planning-service.ts</a></article>
             <article class="node"><h3>TestExecutionService</h3><p>工作区、提案校验、安装与绑定审批、实际执行</p><a data-source href="../server/testing/execution-service.ts">testing/execution-service.ts</a></article>
           </div>
         </div>
@@ -221,7 +221,7 @@
         <p class="external"><strong>其他外部交互：</strong>认证模块 ↔ GitHub OAuth；平台 Git 工具 ↔ 远端仓库；浏览器执行器 ↔ 用户指定的被测预览站点。OAuth 登录不等于自动取得所有私有仓库的 Git 凭据。</p>
         <div class="legend"><span>↓ / →：主要调用或数据方向</span><span>虚线框：共享服务进程内的模块边界</span><span>来源、产物与状态有各自版本，不以会话 ID 代替</span></div>
       </div>
-      <p class="notice">页面更新以 HTTP 轮询为主：需求作业约 2.5 秒，编码活动详情与独立测试约 2 秒；列表及自动化详情另有频率。登录会话保存在服务端内存，重启后需要重新授权。</p>
+      <p class="notice">页面更新以 HTTP 轮询为主：需求作业约 2.5 秒；打开任务记录时，已追到末页的选中运行任务约 4 秒读取一次新增 AI 记录。编码活动详情与独立测试约 2 秒。登录会话保存在服务端内存，重启后需要重新授权。</p>
     </section>
 
     <section id="components" aria-labelledby="components-title">
@@ -231,12 +231,15 @@
           <caption>主要组件与依赖关系</caption>
           <thead><tr><th scope="col">组件 / 层</th><th scope="col">调用方向</th><th scope="col">职责及源码</th></tr></thead>
           <tbody>
-            <tr><td>前端工作区</td><td>AppRouter → 各业务工作区 → /api</td><td>入口、懒加载与导航；非浏览器直连模型。<br><a data-source href="../src/app/AppRouter.tsx">src/app/AppRouter.tsx</a></td></tr>
+            <tr><td>前端工作区</td><td>AppRouter → 各业务工作区 → /api</td><td>入口、懒加载与导航；非浏览器直连模型。编码表单经 multipart 建立任务，与需求交接共用启动互斥和仓库计划。<br><a data-source href="../src/app/AppRouter.tsx">src/app/AppRouter.tsx</a> · <a data-source href="../server/http/task-creation.ts">上传与建任务</a></td></tr>
             <tr><td>认证与访问控制</td><td>HTTP → 认证 / 来源 / 用户归属 → 业务模块</td><td>不是交给 Agent 决定谁能访问。<br><a data-source href="../server/security/auth.ts">security/auth.ts</a> · <a data-source href="../server/security/access.ts">security/access.ts</a></td></tr>
             <tr><td>需求与设计</td><td>HTTP → RequirementService → RequirementAgent / DesignAgent</td><td>证据、澄清、PRD、原型及调整；保留专属原型会话。创建时将仓库、分支和目录作为项目配置保存，不依赖快照成功；只有成功快照才进入原始资料。详情分别回显配置和快照来源，旧快照只读校验后解析记录。PRD 重试由平台验证取证和候选，模型仅提议字段补丁。<br><a data-source href="../server/http/requirements.ts">http/requirements.ts</a> · <a data-source href="../server/requirements/model.ts">requirements/model.ts</a> · <a data-source href="../server/requirements/prd-authoring.ts">prd-authoring.ts</a> · <a data-source href="../server/requirements/prd-repair.ts">prd-repair.ts</a> · <a data-source href="../server/requirements/prototype-adjustment.ts">prototype-adjustment.ts</a></td></tr>
-            <tr><td>编码与自测</td><td>CodingWorker → CodingAgent → 平台选择的自测角色</td><td>工作区编码及分阶段自测；平台运行测试并核定状态。<br><a data-source href="../server/execution/coding-agent.ts">execution/coding-agent.ts</a> · <a data-source href="../server/verification/self-test-artifacts.ts">verification/self-test-artifacts.ts</a></td></tr>
-            <tr><td>独立用例规划</td><td>CasePlanningService → TestPlanningAgent → 全新评审会话</td><td>生成、评审、版本与发布；评审给出 findings，不持有最终审批权。<br><a data-source href="../server/testing/planning-model.ts">testing/planning-model.ts</a></td></tr>
-            <tr><td>独立用例执行</td><td>TestExecutionService → TestImplementationAgent → 平台写入 / 安装 / 执行</td><td>Agent 只返回实现提案；平台校验提案与来源版本，人工确认安装和绑定。<br><a data-source href="../server/testing/execution-model.ts">testing/execution-model.ts</a> · <a data-source href="../server/http/testing.ts">http/testing.ts</a></td></tr>
+            <tr><td>编码与交付</td><td>CodingWorker → CodingAgent → 仓库工具 → 人工交付 → TaskStore</td><td>分仓只写授权模块。平台复核差异、冻结清单，人决定是否推送；新旧任务均在代码交付处完成，历史自测只读，不触发独立测试。<br><a data-source href="../server/execution/coding-agent.ts">CodingAgent</a> · <a data-source href="../server/git/repository-workspace.ts">签出与文件边界</a> · <a data-source href="../server/tasks/delivery.ts">交付状态</a> · <a data-source href="../src/features/coding/CodingWorkspace.tsx">编码详情与归档</a></td></tr>
+            <tr><td>设计交接开发（可选）</td><td>RequirementCodingHandoff → RequirementService / TaskStore → CodingWorker</td><td>从当前已确认修订制作开发材料，核对基线，登记关联并持久化任务，再派发给既有 worker。两侧状态独立；不经过发布审批，也不代替它。<br><a data-source href="../src/features/requirements/CodingHandoff.tsx">需求侧入口</a> · <a data-source href="../server/requirements/coding-handoff.ts">交接服务</a> · <a data-source href="../server/requirements/coding-materials.ts">材料与哈希</a></td></tr>
+            <tr><td>阶段任务执行记录</td><td>任务记录 → 需求 HTTP → RequirementService → JSON / MySQL 审计投影</td><td>按属主、项目和任务读取；按会话及请求呈现真实模型轮次、工具结果状态、用量与可见回复。平台进度以任务 ID 关联，未归属旧事件单列。只读分页，不返回提示词、工具参数、附件、检查点或隐藏推理，不触发 Agent。<br><a data-source href="../src/features/requirements/RequirementActivity.tsx">选择与折叠</a> · <a data-source href="../server/http/requirements.ts">读取接口</a> · <a data-source href="../server/requirements/job-trace.ts">展示字段</a></td></tr>
+            <tr><td>独立用例规划</td><td>CasePlanningService → TestPlanningAgent ⇄ 独立评审</td><td>平台管理逐条结论、指纹复用、改判证据及人工项，按有依据的问题派发单条修订；Agent 只提案，不发布。<br><a data-source href="../server/http/testing.ts">复审接口</a> · <a data-source href="../server/testing/planning-model.ts">规划与模型会话</a> · <a data-source href="../server/verification/planning-review.ts">复用与改判校验</a> · <a data-source href="../server/testing/planning-case.ts">定义校验</a> · <a data-source href="../server/testing/planning-repair.ts">修复队列与检查点</a></td></tr>
+            <tr><td>仓库执行</td><td>TestExecutionService → TestImplementationAgent → 人工绑定 → 可选 QA 预检 → 平台执行</td><td>Agent 只返回实现提案。QA 开关默认关闭；仅可选运维登记的环境，核对工作区提交、关联组件和部署证据。调试不计正式验收；正式批次结束后复核部署。配置不是网络沙箱。<br><a data-source href="../server/testing/execution-model.ts">testing/execution-model.ts</a> · <a data-source href="../server/testing/qa-environment.ts">testing/qa-environment.ts</a> · <a data-source href="../server/http/testing.ts">http/testing.ts</a></td></tr>
+            <tr><td>按测试环境执行</td><td>TestExecutionService → 只读前端源码（可选） → 候选映射与审查；BrowserEnvironmentStore / TestBrowserSessions → 人工登录 → 同一 Chrome 执行</td><td>按账号维护环境或使用只读运维登记；环境版本固定跨域策略和静态资源名单。登录检查、页面操作和断言仍限登记站点。只读源码与完整用例断言生成候选，不调用模型、不安装脚本、不核验部署；会话关闭不持久化。<br><a data-source href="../server/testing/browser-environment.ts">环境存储与校验</a> · <a data-source href="../server/testing/browser-source-plans.ts">候选映射</a> · <a data-source href="../server/testing/browser-sessions.ts">浏览器会话与网络策略</a> · <a data-source href="../src/features/testing/execution/BrowserEnvironmentManager.tsx">测试环境管理</a> · <a data-source href="../src/features/testing/execution/BrowserExecutionDetail.tsx">环境执行工作台</a></td></tr>
             <tr><td>跨模块关联</td><td>需求材料 / 任务引用 ↔ 独立规划包 / 执行记录</td><td>按各模块接口交接；可选 testingLinks 是引用，不迁移旧任务，也不统一两套编排。<br><a data-source href="../server/http/testing-links.ts">http/testing-links.ts</a> · <a data-source href="../server/testing/package-import.ts">testing/package-import.ts</a></td></tr>
             <tr><td>共享契约与校验</td><td>src + server → shared；业务模块 → 对应领域校验器</td><td>前后端共享结构；字段、映射、HTML、用例覆盖与断言校验继续生效。<br><a data-source href="../shared/requirements.ts">shared/requirements.ts</a> · <a data-source href="../shared/testing.ts">shared/testing.ts</a> · <a data-source href="../server/requirements/validation.ts">requirements/validation.ts</a></td></tr>
             <tr><td>产物与发布服务</td><td>业务模块 → 捕获 / 导出 / Git 发布</td><td>真实页面取证与原型截图分开。原型确认检查源内容和桌面视觉证据，不认证业务交互；Git 推送依赖人工确认。<br><a data-source href="../server/requirements/page-capture.ts">requirements/page-capture.ts</a> · <a data-source href="../server/requirements/html-policy.ts">requirements/html-policy.ts</a> · <a data-source href="../server/requirements/artifacts.ts">requirements/artifacts.ts</a> · <a data-source href="../server/git/publish.ts">git/publish.ts</a></td></tr>
@@ -252,8 +255,8 @@
       <article class="panel workflow">
         <h3>需求与设计</h3>
         <ol class="flow">
-          <li><strong>材料与快照</strong><span>业务输入、代码、页面基线等来源</span></li>
-          <li><strong>分析与锚点蒸馏</strong><span>RequirementAgent 提取证据、澄清与路由壳子锚点</span></li>
+          <li><strong>保存配置 / 读取快照</strong><span>按端显式读取；仓库、目录、实际提交与来源 ID</span></li>
+          <li><strong>对照实现与界面</strong><span>后端规则须有文件原文；页面锚点只用界面证据</span></li>
           <li><strong>保存功能分类</strong><span>平台 CAS 检查点；业务输入变化时失效</span></li>
           <li><strong>逐区块保存映射</strong><span>预检会话保存源码验证提案；仅补充具体缺口</span></li>
           <li><strong>真实页面取证</strong><span>关闭预检会话后浏览器同源只读采集各分支截图</span></li>
@@ -261,9 +264,10 @@
           <li><strong>提取业务变更</strong><span>独立文本会话提出变更，平台核验修订与图片归属</span></li>
           <li><strong>人工确认 PRD</strong><span>显式指纹校验当前版本与需求范围</span></li>
           <li><strong>设计与自动校验</strong><span>平台检查完整画板；业务清单只关联能说明改动的目标状态</span></li>
-          <li><strong>确认与导出</strong><span>人工确认静态设计，导出保留交互未验证标识</span></li>
+          <li><strong>确认与导出</strong><span>设计可到此结束；纯后台需求可显式确认无需界面</span></li>
+          <li><strong>可选：启动开发</strong><span>用户另行授权；固定修订、目标图及代码提交后派发</span></li>
         </ol>
-        <p>分析阶段沿“路由 → 绑定的 Layout 壳子 → 菜单 → 页面容器 → 目标组件与屏位”沉淀结构化 <code>sourceAnchors</code>，下游直接复用；<code>stageState</code> 核对阶段指纹。前置取证在启动浏览器或等待人工登录前关闭预检会话，取证后另开会话编写完整 PRD。开发规格保留字段、防回归规则、异常、权限、验收和完整状态映射。</p>
+        <p>每端仅使用与当前配置匹配的最新成功快照，历史与无角色来源保留。分析沿前端调用对照后端接口、鉴权、校验、状态、存储与错误；平台按来源、文件和工具实际返回的原文核验后端引文。未证实须说明局限。页面 <code>sourceAnchors</code>、路由及样式不采用后端证据。纯后端需求可在确认 PRD 后显式确认无需界面，不因预览地址启动截图。见<a data-source href="../shared/code-repositories.ts">角色与当前快照</a>、<a data-source href="../server/requirements/workspace.ts">取证工作区</a>及<a data-source href="../server/requirements/validation.ts">引文校验</a>。</p>
         <p><strong>PRD 字段修正与恢复：</strong>平台集中诊断选项和验收引用，允许模型一次无工具定点补丁，逐项合并到候选后完整复验；新稿的其他可纠正格式问题仍至多纠正一次。取证依据和候选写入按属主、项目、作业隔离的<a data-source href="../server/requirements/conversation.ts">会话审计</a>，不是正式修订。只有用户显式继续才由<a data-source href="../server/requirements/service.ts">需求服务</a>读取相邻失败或中断作业；按输入指纹、分类和证据校验，实拍须重新核验文件归属与哈希，源码降级不变成实拍。只保存依据则直接撰稿，已有候选则只修字段；旧记录只有可证明的源码降级撰稿才兼容。从头生成跳过撰稿检查点和旧截图，不清空分析或答案，不恢复旧 SDK 会话、不自动审批。见<a data-source href="requirements-workspace.md">重试操作与限制</a>。</p>
         <p><strong>业务评审：</strong>需求角色在独立、无工具的文本会话中依据原始需求、决定、分析证据、完整 PRD 和状态说明提出增删改及待核对项。平台用<a data-source href="../shared/business-review.ts">共享清单契约</a>核对引文、修订、功能及目标状态；纯后台条目禁止挂图。PRD 与设计作业可自动整理或重选图，失败不撤销完整稿。既有双模板通过 <code>business-review</code> 单独补充当前修订，受所有权、版本和单作业限制；不新增修订、不改变静态校验与审批。<a data-source href="../src/features/requirements/BusinessReview.tsx">业务网页</a>和<a data-source href="../server/requirements/artifacts.ts">业务 Word</a>读取同一清单；未整理不显示全量替代稿，引文核对不等于验证业务语义。</p>
         <p>设计生成区分 <code>incremental</code>（绑定真实 <code>sourceAnchor</code> 锁定存量壳子与非改动区）与 <code>redesign</code>，状态支持声明 <code>proves</code> 及精准入镜模式（<code>viewport</code> + <code>scrollTo</code>、<code>element</code> 特写、<code>fullPage</code> 长图）。整份设计生成与单原型微调均由平台在隔离无脚本 Chrome 中自动生成截图、校验静态布局并在首次视觉检查失败时自动携带具体诊断重试一次；单原型微调兼容同一区块的多分支 <code>discover</code> 原始页面基线与源码复刻基线。</p>
@@ -274,28 +278,39 @@
         <p>发现过程仍限制主文档同源和 GET/HEAD，继承列表查询上下文，核对源码中的固定参数；首次真实详情导航后锁定具体 URL，重定向不得换计划。每区块最多 4 个分支、全任务最多 12 个取证视图、采集总时限仍为 120 秒。同一区块的不同分支分别保存 <code>viewId</code>、实际路径和截图，<code>capturePlan.views</code> 校验完整覆盖，不将某一类计划截图当作全部分支。空列表、无权限或不安全入口明确失败，不提交写请求。字段文字检查仍不等同于控件位置或业务语义验收。见 <a href="../server/requirements/capture-plan.ts">分类与基线指纹</a>、<a href="../server/requirements/capture-mapping.ts">逐区块映射</a>、<a href="../server/requirements/capture-discovery.ts">来源校验与记录打开</a>、<a href="../shared/requirement-preview.ts">入口合同</a>及 <a href="../server/requirements/page-capture.ts">实际浏览器执行</a>。</p>
       </article>
       <article class="panel workflow">
-        <h3>编码工作台 / 既有 CodingWorker 路径</h3>
+        <h3>编码工作台 / 按仓交付</h3>
         <ol class="flow">
-          <li><strong>任务与附件</strong><span>编码目标、PRD、设计图</span></li>
-          <li><strong>工作区与编码</strong><span>Git 克隆 / 任务分支；CodingAgent</span></li>
-          <li><strong>工程检查</strong><span>平台运行仓库已有 test / build</span></li>
-          <li><strong>人工发布确认</strong><span>PUBLISH_PENDING；确认推送或明确跳过</span></li>
-          <li><strong>生成 / 评审自测</strong><span>确认后启动；规划、脚本编写、独立评审</span></li>
-          <li><strong>执行与结果</strong><span>平台运行测试；REVIEW / SUCCESS</span></li>
+          <li><strong>任务与附件</strong><span>手工创建，或接收已确认设计的完整开发规格和目标图</span></li>
+          <li><strong>授权与核对基线</strong><span>仅改前端、仅改后端或联动；漂移按仓确认</span></li>
+          <li><strong>签出与编码</strong><span>同仓同源分支共用签出；一次会话，按模块读写</span></li>
+          <li><strong>复核文件差异</strong><span>核对基线、分支、可写路径与待发布内容</span></li>
+          <li><strong>逐仓人工确认</strong><span>确认提交并推送，或仅保留本地；已处理端不重推</span></li>
+          <li><strong>编码交付完成</strong><span>不自动生成用例、运行测试、部署或迁移</span></li>
         </ol>
-        <p>恢复和补跑继续沿用原任务与阶段产物。生成、评审、浏览器规划使用分阶段会话并共享父预算；编码完成不等于已获推送批准，自测成功也不把未选用例算作通过。</p>
+        <p>设计交接和手工创建共用单任务启动限制。需求侧以属主、项目、修订对应唯一编码任务；忙时不排队。平台记录源分支的完整 Git 提交，分支与设计快照不一致时先由用户选择起点；取不到选定提交时停止。任务只在独立分支编码，需求页可查看实际开发状态，编码页可返回准确修订。两套存储不是一个事务：已登记关联但尚无任务时，仅允许显式重试，不因刷新或重启自动派发。</p>
+        <p><a data-source href="../server/git/repository-plan.ts">同一仓库计划</a>服务于需求交接和独立建任务。按物理仓及源分支创建任务分支；同仓仅写一端时目录必须互不重叠。文本规格用 <code>read_prd</code> 分页读取，PDF 和设计图作附件；分仓模型用 <code>repo_list/read/write/delete</code> 和 <code>ask_user</code> 工作，不能运行 shell，平台不执行仓库脚本。每仓审批摘要绑定任务、仓库、分支、基线与文件内容；本地提交落盘后才推送。不同远端无原子性，失败只重试该仓，不回滚已推送端、不宣称统一提交。</p>
+        <p><strong>存量边界：</strong>没有 <code>coding-delivery-v1</code> 的旧单仓任务，推送或仅保留本地后也保存为 <code>SUCCESS</code>。交付不调度自测。编码详情仅显示拉取、编码、确认推送及交付；历史自测记录保留原状态和证据，由归档读取，不批量迁移或重写。用例规划和执行仍由用户在独立工作区启动。</p>
       </article>
       <article class="panel workflow">
         <h3>独立用例规划 / 执行</h3>
         <ol class="flow">
           <li><strong>导入来源</strong><span>材料、代码与来源指纹</span></li>
-          <li><strong>规划与独立评审</strong><span>TestPlanningAgent + test-review</span></li>
-          <li><strong>发布用例包</strong><span>平台门禁；不可变包与版本</span></li>
-          <li><strong>创建执行工作区</strong><span>绑定用例包与代码版本</span></li>
-          <li><strong>实现与准备确认</strong><span>模型提案 → 平台校验写入；安装及绑定审批</span></li>
-          <li><strong>实际执行</strong><span>平台 runner / Playwright；结构化结果与证据</span></li>
+          <li><strong>规划与独立评审</strong><span>生成后全量评审 → 逐条修订或转人工 → 自动修订后全量复审</span></li>
+          <li><strong>已保存草稿复审</strong><span>默认增量；也可显式全量，未改用例改判需依据</span></li>
+          <li><strong>发布用例包</strong><span>全量包须当前审查合格、无待人工项；显式发布</span></li>
+          <li><strong>创建执行批次</strong><span>绑定用例包、范围；选择仓库或登记测试站点</span></li>
+          <li><strong>分模式准备</strong><span>仓库：克隆、核对提交、实现与审批；站点：可选生成候选，手动登录检查，审查确认页面映射</span></li>
+          <li><strong>实际执行</strong><span>平台 Playwright Test 或同一测试浏览器；结构化断言证据</span></li>
         </ol>
-        <p>用例生成状态、设计评审结论、执行准备状态、真实运行结果分开保存和展示。环境失败不改写为设计失败，设计通过不代替实际运行通过。</p>
+        <p>生成与继续规划会自动修复被点名的用例；只审查、范围审查、单条优化和包导入不派发此循环。平台允许依据来源修正风险说明等设计事实，锁定 ID、需求映射、场景和分类策略，保护断言数量与精确长度目标；候选字段诊断与评审意见分开。每条最多两次修订，耗尽、无变化、回退或同一问题复现时保留当前定义、转人工，其余可独立修复的用例继续。未归因缺陷、无法拆分冲突或累计 128 次模型请求上限仍暂停。</p>
+        <p>批次、预算、已应用修订、待修队列、人工项、历轮意见和定义指纹保存在<a data-source href="../shared/testing.ts">项目草稿</a>，由<a data-source href="../src/features/testing/planning/PlanningProgress.tsx">进度区</a>区分展示；中断后由用户显式继续，不自动重放。队列处理后有改动才自动全量复审，待人工项不计通过，实际修改对应定义后仍须审查。范围审查不改变全量发布门禁。设计通过不等于实际执行通过。</p>
+        <p><strong>显式复审：</strong>单条修订清除当前发布结论，但保留逐条证据。默认按定义、来源、关联基线、规则及已知关联项核对通过结论，只送审其余用例；显式全量不复用通过结论。覆盖和结构按当前整份草稿校验。未改用例的新拒绝需有可核对的基线和字段引文及可观察的影响；证据不足保持待人工核实并阻断。本次复审不会因为别的用例被修改或模型重跑而解除已有改判问题。沿用、已修订通过、仍不通过和新发现分别展示。</p>
+        <p><strong>代码准备与运行预检分离：</strong><a data-source href="../server/testing/execution-service.ts">执行服务</a>不沿用编码授权，克隆、核对提交并保存指纹后才进入实现。失败只保存批次级脱敏枚举，不生成用例结果。<a data-source href="../src/features/testing/TestingWorkspace.tsx">执行详情</a>按缺少工作区识别旧批次的准备受阻，不补造具体原因；仅用户可发起重试，<code>202</code> 后跟踪记录版本，不自动重发。设计审查通过不意味着 QA 部署预检通过。</p>
+        <p><strong>已有测试站点：</strong>只运行用户显式确认的页面操作及完整断言映射。登录凭证只输在目标页面；平台不保存浏览器会话或传给模型，不执行自由脚本。会话失效，保存已执行证据、显式检查后才运行剩余用例；无版本核验，不替代仓库版本验收。<a href="./testing-workspaces.md">测试环境登记与使用</a>。</p>
+        <p><strong>源码候选与审批：</strong><a data-source href="../server/requirements/remote-code.ts">既有只读 Git 读取</a>仅在用户发起时获取固定提交，不签出代码。<a data-source href="../server/testing/browser-source-index.ts">本地静态索引</a>和发布包完整断言生成候选或待处理原因，不运行源码、调用模型或访问浏览器会话。只存参考提交、候选、证据位置和原因。<a data-source href="../src/features/testing/execution/BrowserSourceSetup.tsx">批次源码面板</a>可重新生成未确认用例；选中候选经版本核对与登录检查后原子审批，编辑、审批和实际运行相互独立。</p>
+        <p><strong>登录核验：</strong><a data-source href="../server/testing/browser-sessions.ts">同一测试浏览器</a>打开登记的受保护业务页。仅该路径上类型与名称匹配的唯一可见元素，或类型不符时唯一可见的同名文字可作为证据；仍须排除登录页、401、业务文档 403 和跨站。只保存命中方式或未通过原因，不读取业务仓库、不保存页面或截图。</p>
+        <p><strong>默认限制：</strong>跨站 API、页面跳转及 WebSocket 被拦截；每个环境可登记最多 8 个精确 HTTPS 静态来源。只代理脚本、样式、图片、字体的 GET/HEAD，不转发浏览器凭证或引用页，不接受资源端 Cookie 或重定向。脚本、样式受阻时仅记录最多五组来源与原因，不记录资源路径或参数。</p>
+        <p><strong>访问非同源域名：</strong>环境显式配置 <code>allowCrossOrigin</code> 后，由本机 Chrome 原生发出请求、处理同窗口跳转，仍遵守浏览器安全规则。静态资源名单在此模式不参与拦截；弹窗、下载和 Service Worker 限制不变。停留外域时保留人工登录会话，不将该页作为就绪证据；用例跳到外域时停止后续操作。改变策略后旧批次不能切换配置。这不是 OS 或网络沙箱。</p>
       </article>
     </section>
 
@@ -304,8 +319,8 @@
       <div class="boundary">
         <div class="layer-title">平台入口角色 <span>需求 / 设计 / 编码 / 独立测试规划 / 独立测试实现</span></div>
         <div class="grid two">
-          <article class="node"><h3>CodingWorker 按自测阶段配置</h3><code>coding → test-planning / test-authoring / test-review / browser-planning</code><p>箭头表示平台代码选择角色；子角色与父角色共用根预算。不是模型之间发送任务。</p></article>
-          <article class="node"><h3>测试规划中的独立评审</h3><code>test-planning → test-review</code><p>评审创建全新阶段会话；原始依据与待评审定义是输入，脚本本身不能替代独立验收依据。</p></article>
+          <article class="node"><h3>历史编码自测阶段</h3><code>coding → test-planning / test-authoring / test-review / browser-planning</code><p>仅旧自测路径由平台选择子角色并共用根预算。新分仓交付不进入此链。</p></article>
+          <article class="node"><h3>测试规划中的独立评审</h3><code>test-planning → test-review</code><p>平台调度独立的只读会话：评审比对原始依据、定义和上轮意见；规划角色返回修订候选。模型不能自行调度、写入草稿、发布或执行。</p></article>
         </div>
       </div>
       <p class="notice">统一边界来源：<a data-source href="../server/agents/profiles.ts">agents/profiles.ts</a>、<a data-source href="../server/agents/runtime.ts">agents/runtime.ts</a>、<a data-source href="../server/agents/workspace.ts">agents/workspace.ts</a>。以下数字是每次根执行及对应角色的 SDK <code>send</code> / 工具尝试上限，不是 token 或金额硬上限。</p>
@@ -316,7 +331,7 @@
         <article class="node"><h3>权限与执行防护</h3><p>角色限制与原权限取交集；直接文件访问限制工作区和精确只读附件。审批、安装、测试和发布仍由平台控制。</p></article>
         <article class="node"><h3>预算、互斥与可观察性</h3><p>同资源执行互斥，子角色不能重置父预算；记录真实角色、父角色、运行 ID 和请求指纹。编码先保存完成审计，再标记成功。</p></article>
       </div>
-      <p class="notice warning"><strong>当前限制：</strong>没有 OS 级沙箱、分布式队列或持久化图执行器；编码仍保留已有受控 shell。重启按原规则标记中断并显式继续 / 重试，不保证任意节点自动恢复或副作用 exactly-once。Agent completed 只表示调用结束，不代表 PRD 已确认、测试已通过或发布已获批准。</p>
+      <p class="notice warning"><strong>当前限制：</strong>仓库工具是应用级边界，不是 OS 级沙箱；只有未采用分端计划的编码保留原受控 shell。没有分布式队列或持久化图执行器。重启按原规则标记中断并显式继续或重试，不保证自动恢复或副作用 exactly-once。Agent completed 不代表 PRD 已确认、测试已通过或发布已获批准。</p>
     </section>
 
     <section id="maintenance" aria-labelledby="maintenance-title">
@@ -335,9 +350,17 @@
   <script id="architecture-snapshot" type="application/json">
   {
     "routes": ["/", "/planning", "/execution", "/requirements", "/requirements/:projectId"],
-    "apiRegistrations": ["registerTaskReads", "registerExecutionBindings", "registerTestingRoutes", "registerTestingLinks", "registerRequirementsRoutes"],
-    "components": {"RequirementService":"server/requirements/service.ts","CodingWorker":"server/execution/worker.ts","CasePlanningService":"server/testing/planning-service.ts","TestExecutionService":"server/testing/execution-service.ts"},
+    "apiRegistrations": ["registerTaskReads", "registerTaskCreation", "registerExecutionBindings", "registerTestingRoutes", "registerTestingLinks", "registerRequirementsRoutes"],
+    "components": {"RequirementService":"server/requirements/service.ts","RequirementCodingHandoff":"server/requirements/coding-handoff.ts","CodingWorker":"server/execution/worker.ts","CasePlanningService":"server/testing/planning-service.ts","TestExecutionService":"server/testing/execution-service.ts","TestBrowserSessions":"server/testing/browser-sessions.ts"},
+    "qaExecution": {"registry":"CODEFLOW_QA_ENVIRONMENTS","enable":"CODEFLOW_QA_ISOLATED_RUNNER=1 (operator attestation, not a sandbox)","preflight":"Chromium smoke check; read-only QA readiness contract; compare deployed commits and deployment ID","approval":"existing source and assertion binding approval remains mandatory","recheck":"on start and after formal execution","debugCountsAsFormal":false},
+    "executionPreparation": {"trigger":"explicit POST /api/testing/executions/:id/prepare for repository mode only","gate":"clone, verify commit and save workspace fingerprint before implementation; separate from QA preflight","failure":"blocked at cloning without workspace; optional preparationFailure enum in execution JSON; no raw Git output or per-case results","legacy":"display first-step blocker for blocked repository records without workspace, no data migration","retry":"user initiated; poll after 202 even if initial version is stale, never replay automatically"},
+    "browserExecution": {"registry":"per-owner data/testing-browser-environments/{ownerId}.json + optional read-only CODEFLOW_BROWSER_ENVIRONMENTS","enable":"enabled by default; CODEFLOW_BROWSER_LOCAL_RUNNER=0 disables local browser environments","api":["GET /api/testing/browser-environments","POST /api/testing/browser-environments","PUT /api/testing/browser-environments/:id","DELETE /api/testing/browser-environments/:id","POST /api/testing/executions (targetMode:browser)","POST /api/testing/executions/:id/browser/{open,check,close,start}","POST /api/testing/executions/:id/browser/bindings/:caseId","POST /api/testing/executions/:id/browser/source-plans","POST /api/testing/executions/:id/browser/source-approval"],"identity":["ownerId","batch","registry revision","package fingerprint","approval version"],"session":"temporary local visible Chrome, one per API, bounded to 30 minutes, same context for manual login and execution","loginEvidence":{"scope":"registered business path in the same Chrome session","match":"unique visible exact configured marker, otherwise unique visible exact text if no visible type match","reject":"login path, visible login input, observed 401, business document 403, off-origin, wrong business path or no unique visible match","storage":"browserCheck.marker enum only; no page content, screenshots or tokens"},"network":{"field":"allowCrossOrigin","default":false,"enabled":"Chrome handles cross-origin requests, WebSocket and same-window navigation natively; no API-side request proxy","unchanged":"browser web security, disabled service workers, restricted downloads and no extra windows","scope":"login and check entries share the registered origin; readiness and automated evidence require that origin; outside_environment is not a network denial"},"staticResources":{"config":"optional revision-bound staticOrigins, up to 8 exact HTTPS origins, active only in restricted mode","methods":["GET","HEAD"],"types":["script","stylesheet","image","font"],"transport":"no browser credentials, referrers, CDN cookies or redirects; MIME and CORS checks","diagnostics":"static_resources_blocked for script/style failures; up to 5 origin and reason pairs without full URLs"},"sourcePlans":{"git":"explicit and optional; bounded read-only snapshot of a resolved frontend commit, no checkout","parser":"local TypeScript and HTML static index, exact names and routes; only full mappings of frozen case steps and ordered assertions","exceptions":"explicit diagnostics; regeneration affects only unconfirmed pending selected cases","storage":"browserSource and browserCandidate reference metadata, bounded plans, file locations or reasons; no raw source","approval":"only a checked live session and an explicit version-bound list can atomically confirm saved candidate plans","runAutomatically":false},"approval":"explicit individual form or source-candidate bulk approval; bounded click/fill and ordered original assertion IDs or manual blocked reason","storage":"per-owner environment JSON without credentials plus approved mappings, safe status codes and structured assertion outcomes in existing execution JSON; no session export","replay":"explicit start or continue pending cases after login; no automatic replay","model":false,"versionVerified":false},
+    "requirementJobTrace": {"read":"GET /api/requirements/projects/:id/jobs/:jobId/trace","reply":"GET trace/:entryId?offset=... (assistant.message/partial only)","scope":["ownerId","projectId","jobId"],"ordering":["created_at","conversation_id","sequence"],"pageSize":80,"replyChunkCodePoints":4000,"livePollMs":4000,"storage":"existing conversation audit; optional jobId on newly appended project events","replay":false},
+    "codingHandoff": {"trigger":"explicit POST /api/requirements/projects/:id/coding","identity":["ownerId","projectId","revisionId"],"storage":"project.codingHandoffs and task.requirementOrigin; frozen PRD, repository evidence and target images","codeBase":"one baseline per repository and source branch; explicit choice on drift","approval":"design completion never starts coding; publication remains separate","replay":"lookup by stable task ID; no queue or automatic dispatch on restart"},
+    "repositoryDelivery": {"reviewed":"2026-12-02","roles":["frontend","backend"],"maxPerRole":1,"inputs":"project.repositories; latest matching source per role; old unassigned snapshots retain their provenance","workflow":"coding-delivery-v1 on new tasks; unmarked tasks also stop at delivery","storage":["task.publication","task.repositoryTargets","task.publications"],"tools":["repo_list","repo_read","repo_write","repo_delete","read_prd","ask_user"],"shell":false,"automaticTests":false,"publication":"manual push or local-only; SUCCESS after delivery, retry failed target without rollback","atomicAcrossRemotes":false,"legacyHistory":"read-only archive; no status migration or self-test dispatch on delivery"},
     "frameworks": {"react": 19, "react-router-dom": 7, "vite": 8, "express": 5, "typescript": 6, "@github/copilot-sdk": 1},
+    "planningRepair": {"entry":["generate","continue"],"modelRoles":["test-planning","test-review"],"maxRepairsPerCase":2,"maxAutomaticRequests":128,"protected":["id","requirementIds (including order)","scenario","classification presence, testType, priority, tags, executionPolicy","assertion count minimum","exact sample labels and targets"],"candidateFeedback":"field diagnostics separate from independent review; riskReason can be corrected","storage":"PlanningDraft.generationRequests, repairFlow (including discarded diagnostics, pending and manual), reviewBatches and assessment in existing project JSON","onCaseStop":"keep current definition, defer case for manual correction, continue eligible repairs","onGlobalStop":"unattributable or unresolved review, structural gap or total budget","afterChange":"invalidate current verdicts; full review of changed snapshot","resume":"explicit, owner/version/source/definition bound; no SDK replay","publish":"explicit; full requires current qualified review and no manual holds"},
+    "planningReview": {"policy":"design-review-v2-case-evidence","entry":"POST /api/testing/projects/:id/review","default":"incremental","full":{"fullAudit":true},"scoped":"caseIds and reason; separate gate, exclusive with fullAudit","storage":"PlanningDraft.caseReviewRecords and reviewBatches.reused in project JSON","reuseBinding":["case definition","verified source","mapped baseline","review policy","known related case definitions"],"reversal":"exact baseline and case field excerpts plus consequence; missing evidence stays unknown and blocks full publication","publication":"unchanged; current complete structural, coverage and semantic evidence required"},
     "prdAuthoring": {"policy":"prd-authoring-v1","checkpoint":"prd.checkpoint in owned project/job conversation audit","retry":"explicit PRD launch after adjacent failed/interrupted PRD; restartPrd:true bypasses draft and baseline images","repairPaths":["specification.fields[].options","specification.criteria[].refs"],"repairRequestsMax":1,"repairPathsMax":256,"toolsDuringRepair":false,"candidateCharactersMax":2000000,"approval":"complete validation then manual PRD confirmation"},
     "sourceReconstruction": {"stage":"reconstruct","trigger":"explicit; current revision and matching classified source fallback only","model":"design role, fresh source-only session","renderer":"platform static-script-disabled Chrome","output":"capturePlan.sourceFallback.images; one owned PNG per existing block","read":"GET /api/requirements/projects/:id/source-reconstructions/:imageId?revision=:revisionId","approval":"unchanged on success, failure, cancellation or interruption"},
     "businessReview": {"stage":"business-review","trigger":"automatic after v2 PRD or validated target design; explicit on current v2 revision","model":"requirements role, fresh text session, no tools or attachments","storage":"revision.businessReview in existing JSON payload","readers":["business PRD","business preview","business Word"],"checks":"verbatim PRD basis, requirement and current target state membership, no figures for logic","approval":"not part of static confirmation; development PRD and its mappings remain complete"},
@@ -345,7 +368,7 @@
     "roles": {
       "requirements": {"label":"需求 Agent","scope":"分析证据、澄清与编写 PRD；字段修正只提议指定路径的补丁；业务评审只提议变更和选图。两者禁工具，不执行代码或确认修订。","source":"server/requirements/model.ts","tools":["workspace_list","workspace_search","workspace_read","workspace_write_notes"],"permissions":[],"children":[],"maxRequests":12,"maxTools":128},
       "design": {"label":"设计 Agent","scope":"基于已确认 PRD 生成或调整目标原型；现状图作业只按变更前源码生成提案。模型不截图、不确认。","source":"server/requirements/model.ts","tools":["workspace_list","workspace_search","workspace_read","workspace_write_notes","ui_ux_search"],"permissions":[],"children":[],"maxRequests":12,"maxTools":128},
-      "coding": {"label":"编码 Agent","scope":"在任务工作区实现代码；审批、发布和任务状态由平台控制。","source":"server/execution/coding-agent.ts","tools":null,"permissions":["read","write","shell"],"children":["test-planning","test-authoring","test-review","browser-planning"],"maxRequests":256,"maxTools":4096},
+      "coding": {"label":"编码 Agent","scope":"角色总上限见下；分仓任务只开放受授权的仓库工具，不开放 shell、不启动自测。审批、发布和状态由平台控制。","source":"server/execution/coding-agent.ts","tools":null,"permissions":["read","write","shell"],"children":["test-planning","test-authoring","test-review","browser-planning"],"maxRequests":256,"maxTools":4096},
       "test-planning": {"label":"测试规划 Agent","scope":"依据原始需求生成验收基线与用例定义，不执行测试。","source":"server/testing/planning-model.ts","tools":["view","glob","grep","ask_user"],"permissions":["read"],"children":["test-review"],"maxRequests":256,"maxTools":2048},
       "test-review": {"label":"测试评审角色","scope":"独立核对定义与原始依据，返回问题；不能自行批准或修改。","source":"server/testing/planning-model.ts","tools":["view","glob","grep","ask_user"],"permissions":["read"],"children":[],"maxRequests":128,"maxTools":1024},
       "test-authoring": {"label":"测试编写角色","scope":"编码自测中编写获准测试文件；不改业务代码或执行命令。","source":"server/execution/worker.ts","tools":null,"permissions":["read","write"],"children":[],"maxRequests":128,"maxTools":1024},

@@ -1,7 +1,7 @@
 import type { RequirementCaptureMappingPage, RequirementProject, RequirementPrototypeCapture, RequirementQuestion, RequirementScopeBlock, RequirementScreen, RequirementSource, RequirementSourceAnchor, StructuredPrd } from '../../shared/requirements.js'
 import { requirementPreviewPath } from '../../shared/requirement-preview.js'
 import { parseCaptureDiscoveries } from './capture-discovery.js'
-import { codeSnapshotContainsPath } from './code-snapshot.js'
+import { codeSnapshotContainsExcerpt, codeSnapshotContainsPath } from './code-snapshot.js'
 import { inspectRequirementHtml, type HtmlViolation } from './html-policy.js'
 import { PrdTemplateError, readPrdSpecification, validatePrdTemplate } from '../../shared/prd-template.js'
 import { prdIssueSummary, prdRepairIssues, type PrdRepairIssue } from './prd-repair.js'
@@ -92,7 +92,7 @@ export function validateCaptureMappingPages(value: unknown, blocks: RequirementS
 }
 
 export function validateSourceAnchors(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementSourceAnchor[] {
-  const allowed = new Set(sources.map(source => source.id))
+  const allowed = new Set(sources.filter(source => source.repositoryRole !== 'backend').map(source => source.id))
   return array(value, 40).map(item => {
     const record = object(item, ['domain', 'sourceId', 'route', 'layout', 'menu', 'pageFile', 'position', 'summary'])
     const sourceId = id(record.sourceId)
@@ -141,13 +141,20 @@ export function validatePrototypeCapture(value: unknown): RequirementPrototypeCa
     ...(padding === undefined ? {} : { padding }),
   }
 }
-export function validateEvidence(value: unknown, sources: RequirementSource[]): RequirementProject['evidence'] {
-  const allowed = new Set(sources.map(source => source.id))
+export function validateEvidence(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementProject['evidence'] {
+  const allowed = new Map(sources.map(source => [source.id, source]))
   const result = array(value, 100).map(item => {
-    const record = object(item, ['sourceId', 'summary', 'limitations'])
+    const record = object(item, ['sourceId', 'summary', 'limitations', 'references'])
     const sourceId = id(record.sourceId)
     if (!allowed.has(sourceId)) fail('unknown source')
-    return { sourceId, summary: text(record.summary, 8000), limitations: text(record.limitations, 4000, true) }
+    const source = allowed.get(sourceId)!, limitations = text(record.limitations, 4000, true)
+    const references = record.references === undefined ? undefined : array(record.references, 16).map(entry => {
+      const reference = object(entry, ['path', 'quote']), path = text(reference.path, 300), quote = text(reference.quote, 2000)
+      if (!source.remoteCode || snapshots && !snapshots.some(snapshot => snapshot.sourceId === sourceId && codeSnapshotContainsExcerpt(snapshot.text, path, quote))) fail('unverified repository evidence')
+      return { path, quote }
+    })
+    if (source.repositoryRole === 'backend' && !references?.length && !limitations.trim()) fail('backend evidence requires a verified excerpt or a concrete coverage limitation')
+    return { sourceId, summary: source.repositoryRole === 'backend' && !references?.length ? '当前快照未证实相关后端实现' : text(record.summary, 8000), limitations, ...(references?.length ? { references } : {}) }
   })
   unique(result.map(item => item.sourceId))
   if (result.length !== sources.length) fail('missing source evidence')

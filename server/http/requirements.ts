@@ -3,6 +3,8 @@ import multer from 'multer'
 import { readRequirementScreenshot } from '../requirements/artifacts.js'
 import type { RequirementRepository } from '../../shared/requirements.js'
 import { allowedWorkbenchOrigin } from '../security/access.js'
+import type { RequirementCodingHandoff } from '../requirements/coding-handoff.js'
+import type { DesignHandoff } from '../testing/design-handoff.js'
 import { uploadName } from '../tasks/upload-name.js'
 import { SOURCE_MAX_BYTES } from '../requirements/sources.js'
 import { readSourceFile } from '../requirements/sources.js'
@@ -13,9 +15,11 @@ export interface RequirementsRouteOptions {
   root: string
   authenticate(request: Request): Promise<{ ownerId: number; token: string } | undefined>
   service?: RequirementService
+  coding?: RequirementCodingHandoff
+  design?: DesignHandoff
   unavailableReason?: string
 }
-type RequirementRequest = Request<{ id: string; jobId: string; screenId: string }>
+type RequirementRequest = Request<{ id: string; jobId: string; screenId: string; entryId: string }>
 function sendError(response: Response, error: unknown) {
   if (error instanceof RequirementServiceError) return response.status(error.statusCode).json({ error: error.message })
   if (error instanceof RequirementConflictError) return response.status(409).json({ error: 'Project changed; refresh and retry' })
@@ -51,6 +55,30 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
   route('get', '', async (_request, response, user) => response.json(await service!.list(user.ownerId)))
   route('post', '', async (request, response, user) => response.status(201).json(await service!.create(user.ownerId, request.body, user.token)))
   route('get', '/:id', async (request, response, user) => response.json(await service!.detailWithSourceProvenance(user.ownerId, request.params.id)))
+  route('patch', '/:id/repository', async (request, response, user) => response.json(await service!.configureRepository(user.ownerId, request.params.id, mutation(request.body, ['repository', 'branch', 'directory', 'role']))))
+  route('get', '/:id/coding', async (request, response, user) => {
+    const { revision } = requirementObject(request.query, ['revision'])
+    if (typeof revision !== 'string') throw new RequirementServiceError(400, '请选择设计修订')
+    if (!options.coding) throw new RequirementServiceError(503, '编码工作台不可用')
+    return response.json({ task: await options.coding.lookup(service!, user.ownerId, request.params.id, revision) })
+  })
+  route('post', '/:id/planning', async (request, response, user) => {
+    const body = mutation(request.body, ['revisionId']), revisionId = request.body.revisionId
+    if (typeof revisionId !== 'string') throw new RequirementServiceError(400, '请选择需求修订')
+    if (!options.design) throw new RequirementServiceError(503, '用例设计存储不可用')
+    const current = await service!.detail(user.ownerId, request.params.id)
+    const linked = current.planningHandoffs?.find(link => link.revisionId === revisionId)
+    if (linked) return response.json({ id: linked.planningId })
+    const { project, revision } = await service!.planningInput(user.ownerId, current.id, revisionId, body.expectedVersion)
+    const draft = await options.design.fromRequirement(project, revision)
+    await service!.linkPlanning(user.ownerId, current.id, revisionId, project.version, draft.id)
+    return response.status(201).json({ id: draft.id })
+  })
+  route('post', '/:id/coding', async (request, response, user) => {
+    if (!options.coding) throw new RequirementServiceError(503, '编码工作台不可用')
+    const result = await options.coding.start(service!, user.ownerId, request.params.id, mutation(request.body, ['revisionId', 'repository', 'branch', 'directory', 'modelId', 'baseCommit', 'reviewedHead', 'repositories']), user.token)
+    return response.status(result.kind === 'task' && result.created ? 201 : 200).json(result)
+  })
   route('patch', '/:id/preview', async (request, response, user) => response.json(await service!.configurePreview(user.ownerId, request.params.id, mutation(request.body, ['origin', 'entryPaths']), user.token)))
   route('get', '/:id/existing-pages/:screenId', async (request, response, user) => {
     const query = requirementObject(request.query, ['revision'])
@@ -81,7 +109,7 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
     const controller = new AbortController()
     const disconnect = () => { if (!response.writableEnded) controller.abort() }
     response.once('close', disconnect)
-    try { return response.json(await service!.addRemoteCodeSnapshot(user.ownerId, request.params.id, mutation(request.body, ['repository', 'branch', 'directory']), controller.signal)) }
+    try { return response.json(await service!.addRemoteCodeSnapshot(user.ownerId, request.params.id, mutation(request.body, ['repository', 'branch', 'directory', 'role']), controller.signal)) }
     finally { response.removeListener('close', disconnect) }
   })
   route('post', '/:id/answers', async (request, response, user) => response.json(await service!.answers(user.ownerId, request.params.id, mutation(request.body, ['answers']))))
@@ -90,6 +118,16 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
   route('post', '/:id/revisions', async (request, response, user) => response.json(await service!.revise(user.ownerId, request.params.id, mutation(request.body, ['instruction']))))
   route('post', '/:id/confirm', async (request, response, user) => response.json(await service!.confirm(user.ownerId, request.params.id, mutation(request.body, ['target']))))
   route('post', '/:id/jobs', async (request, response, user) => response.status(202).json(await service!.launch(user.ownerId, request.params.id, mutation(request.body, ['stage', 'instruction', 'screenId', 'revisionId', 'restartPrd']), user.token)))
+  route('get', '/:id/jobs/:jobId/trace', async (request, response, user) => {
+    const { after } = requirementObject(request.query, ['after'])
+    if (after !== undefined && (typeof after !== 'string' || after.length > 96)) throw new RequirementServiceError(400, '执行记录游标无效')
+    return response.json(await service!.jobTrace(user.ownerId, request.params.id, request.params.jobId, after))
+  })
+  route('get', '/:id/jobs/:jobId/trace/:entryId', async (request, response, user) => {
+    const { offset } = requirementObject(request.query, ['offset'])
+    if (typeof offset !== 'string' || !/^\d{1,8}$/.test(offset)) throw new RequirementServiceError(400, '回复位置无效')
+    return response.json(await service!.jobReply(user.ownerId, request.params.id, request.params.jobId, request.params.entryId, Number(offset)))
+  })
   route('post', '/:id/jobs/:jobId/cancel', async (request, response, user) => response.json(await service!.cancel(user.ownerId, request.params.id, request.params.jobId, mutation(request.body, []))))
   route('post', '/:id/jobs/:jobId/login', async (request, response, user) => response.json(await service!.login(user.ownerId, request.params.id, request.params.jobId, mutation(request.body, ['action']))))
   route('get', '/:id/exports', async (request, response, user) => {

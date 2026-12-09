@@ -11,9 +11,120 @@ import type { CodingTask } from '../../../shared/task.js'
 import { createExecutionPlan } from '../../../shared/test-policy.js'
 import { taskSummary } from '../../tasks/task-summary.js'
 
+test('coding details end at delivery while legacy test events remain in the archive', async () => {
+  const screenshots = mkdtempSync(join(tmpdir(), 'codeflow-coding-delivery-ui-'))
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(screenshots, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  try {
+    await server.listen()
+    const address = server.httpServer?.address()
+    if (!address || typeof address === 'string') throw new Error('Missing coding UI test port')
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    const now = new Date().toISOString()
+    const task: CodingTask = {
+      id: 'legacy-delivery-ui', repository: 'https://github.com/example/demo', instruction: 'Verify delivery', prdName: 'prd.md', designNames: [],
+      status: 'PUBLISH_PENDING', createdAt: now, updatedAt: now, createdBranch: 'copilot/task-legacy', changes: ['src/demo.ts'],
+      publication: { files: ['src/demo.ts'], snapshot: 'a'.repeat(64) },
+      entries: [{ at: now, kind: 'warning', stage: 'CODING', text: 'Coding checkpoint fixture' }],
+    }
+    const mutations: string[] = []
+    await page.route('**/api/**', async (route) => {
+      const { pathname } = new URL(route.request().url())
+      if (route.request().method() !== 'GET') mutations.push(pathname)
+      let payload: unknown = {}
+      if (pathname === '/api/auth/status') payload = { configured: true, authenticated: true, login: 'preview' }
+      else if (pathname === '/api/copilot/models') payload = { defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] }
+      else if (pathname === '/api/tasks') payload = { items: [taskSummary(task)], busy: false }
+      else if (pathname === `/api/tasks/${task.id}`) payload = task
+      else if (pathname.endsWith('/events')) payload = { items: task.entries }
+      await route.fulfill({ json: payload })
+    })
+    const phases = ['拉取代码', 'Copilot 编码', '确认推送', '编码交付']
+    const detailUrl = `http://127.0.0.1:${address.port}/?task=${task.id}`
+    const stage = page.locator('.stage-bar')
+    await page.goto(detailUrl)
+    await stage.waitFor()
+    assert.deepEqual(await stage.locator('small').allTextContents(), phases)
+    assert.equal(await stage.locator('.current small').textContent(), '确认推送')
+    assert.equal(await page.getByRole('button', { name: '仅保留本地并完成', exact: true }).count(), 1)
+
+    task.status = 'SELF_TEST'
+    task.publication = { ...task.publication!, commit: 'b'.repeat(40), pushedAt: now }
+    task.entries.push(
+      { at: now, kind: 'info', stage: 'PUBLISH_PENDING', text: '已推送任务分支' },
+      { at: now, kind: 'warning', stage: 'SELF_TEST', text: 'Legacy planning event' },
+      { at: now, kind: 'warning', stage: 'TEST_EXECUTION', text: 'Legacy execution event' },
+      { at: now, kind: 'warning', stage: 'SUCCESS', text: 'Legacy acceptance event' },
+    )
+    await page.reload()
+    await page.getByText('编码已完成 · 已推送', { exact: true }).waitFor()
+    await page.getByRole('button', { name: /执行过程与对话/ }).click()
+    const activity = page.locator('.activity-section')
+    await activity.locator('.phase-group > summary').filter({ hasText: 'Copilot 编码' }).click()
+    await page.getByText('Coding checkpoint fixture', { exact: true }).waitFor()
+    assert.deepEqual(await activity.locator('.phase-group > summary > strong').allTextContents(), phases)
+    assert.equal(await page.getByText(/Legacy (planning|execution|acceptance) event/).count(), 0)
+    assert.equal(await activity.getByText(/自测产物历史|用例执行历史|验收快照历史/).count(), 0)
+    for (const [width, height] of [[1440, 1000], [1367, 768], [390, 844], [320, 760]]) {
+      await page.setViewportSize({ width, height })
+      assert.equal(await stage.locator('.done').count(), 4)
+      assert.equal(await stage.locator('small').evaluateAll(labels => labels.every(label => label.scrollWidth <= label.clientWidth + 1)), true, `${width}: stage labels fit`)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width}: no horizontal overflow`)
+      await page.screenshot({ path: join(screenshots, `coding-delivery-${width}.png`) })
+    }
+    await page.getByRole('link', { name: '查看历史编码自测', exact: true }).click()
+    await page.getByRole('heading', { name: '历史编码自测', exact: true }).waitFor()
+    await page.getByText('Legacy planning event', { exact: true }).waitFor({ state: 'attached' })
+    assert.deepEqual(await page.locator('.activity-section .phase-group > summary > strong').allTextContents(), [...phases.slice(0, 3), '用例规划', '自动执行', '验收结果', '自测产物历史', '用例执行历史', '验收快照历史'])
+    assert.equal(await page.getByText('Legacy planning event', { exact: true }).count(), 1)
+    assert.equal(await page.getByText('Legacy execution event', { exact: true }).count(), 1)
+    assert.deepEqual(mutations, [])
+  } finally {
+    await browser?.close()
+    await server.close()
+    if (process.env.KEEP_UI_SCREENSHOTS === '1') console.log(`UI screenshots: ${screenshots}`)
+    else rmSync(screenshots, { recursive: true, force: true })
+  }
+})
+
 test('split generation and execution results preserve saved scope, independent controls and responsive dropdowns', async () => {
   const screenshots = mkdtempSync(join(tmpdir(), 'codeflow-policy-ui-'))
-  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(screenshots, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  const fixture = '/__legacy-policy'
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module">
+    import { createElement, useEffect, useState } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { ActivitySection } from '/src/features/coding/ActivitySection.tsx';
+    import { SelfTestResults, selfTestStageLabel } from '/src/features/testing/execution/SelfTestResults.tsx';
+    import '/src/styles/index.css'; import '/src/styles/App.css'; import '/src/styles/testing.css';
+    const request = async (path, options) => (await fetch(path, options)).json();
+    function Fixture() {
+      const [id, setId] = useState(new URLSearchParams(location.search).get('task'));
+      const [tasks, setTasks] = useState([]);
+      const [task, setTask] = useState(null);
+      const [previewUrl, setPreviewUrl] = useState('');
+      const [starting, setStarting] = useState(false);
+      useEffect(() => { request('/api/tasks').then(value => setTasks(value.items)); }, []);
+      useEffect(() => { const controller = new AbortController(); request('/api/tasks/' + id, { signal: controller.signal }).then(setTask).catch(error => { if (!controller.signal.aborted) throw error; }); return () => controller.abort(); }, [id]);
+      async function start(selectedCaseIds, options) {
+        setStarting(true);
+        try { const updated = await request('/api/tasks/' + id + '/self-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selectedCaseIds, previewUrl, ...options }) }); setTask(updated); }
+        finally { setStarting(false); }
+      }
+      return task?.id === id && createElement('main', { className: 'page-wrap', style: { paddingInline: 12 } },
+        createElement('nav', {}, tasks.map(item => createElement('button', { key: item.id, type: 'button', className: 'task-nav-item', onClick: () => setId(item.id) }, item.repository.split('/').at(-1)))),
+        createElement('div', { className: 'page-heading' }, createElement('span', { className: 'status-pill' }, task.status === 'SELF_TEST' ? selfTestStageLabel(task) : task.status)),
+        createElement(SelfTestResults, { task, previewUrl, onPreviewUrlChange: setPreviewUrl, onAccept() {}, accepting: false, onStart: start, starting }),
+        createElement(ActivitySection, { task, archived: true }));
+    }
+    createRoot(document.getElementById('root')).render(createElement(Fixture));
+  </script></body></html>`
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(screenshots, '.vite'), plugins: [react(), {
+    name: 'legacy-policy-fixture', configureServer(vite) { vite.middlewares.use(fixture, async (_request, response) => {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.end(await vite.transformIndexHtml(fixture, html))
+    }) },
+  }], server: { host: '127.0.0.1', port: 0, watch: null } })
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
   try {
     await server.listen()
@@ -62,7 +173,7 @@ test('split generation and execution results preserve saved scope, independent c
       else if (url.pathname === '/api/tasks/other-ui') payload = other
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify(payload) })
     })
-    await page.goto(`http://127.0.0.1:${address.port}/?task=policy-ui`, { waitUntil: 'networkidle' })
+    await page.goto(`http://127.0.0.1:${address.port}${fixture}?task=policy-ui`, { waitUntil: 'networkidle' })
     await generation.getByRole('heading', { name: '生成用例', exact: true }).waitFor()
     await execution.getByRole('heading', { name: '用例执行', exact: true }).waitFor()
     assert.equal(await generation.evaluate(element => element.nextElementSibling?.getAttribute('aria-label')), '用例执行')

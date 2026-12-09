@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import type { CopilotSession, SessionConfig, SessionEvent } from '@github/copilot-sdk'
 import type { RequirementConversationEntry } from '../../shared/requirements.js'
 import { RequirementConversationAudit } from './conversation.js'
+import { projectTraceEntry } from './job-trace.js'
 import { MysqlRequirementRepository, type RequirementSqlPool } from './repository.js'
 
 test('conversation records persist exact content separately from project bodies and enforce owner/job boundaries', async () => {
@@ -50,6 +51,23 @@ test('PRD recovery reads only the previous owned job checkpoint, never attachmen
   assert.equal(await repository.readPrdAudit(7, projectId, randomUUID()), undefined)
 })
 
+test('MySQL job trace projects only display fields within the requested job and pages timestamp ties by sequence', async () => {
+  const projectId = randomUUID(), jobId = randomUUID(), conversation = randomUUID(), at = new Date().toISOString()
+  const repository = new MysqlRequirementRepository({ async query(options, values = []) {
+    assert.match(options.sql, /WHERE owner_id = \? AND project_id = \? AND job_id = \? AND kind IN/)
+    assert.match(options.sql, /ORDER BY created_at, conversation_id, sequence LIMIT 81/)
+    assert.doesNotMatch(options.sql, /\$\.(prompt|arguments|result|systemMessage|reasoning)|SELECT \*/)
+    assert.deepEqual(values.slice(0, 3), [7, projectId, jobId]); assert.ok(!values.includes('attachment.chunk'))
+    const after = options.sql.includes('> (?, ?, ?)')
+    if (after) assert.deepEqual(values.slice(-3), [at, conversation, 80])
+    return [Array.from({ length: after ? 1 : 81 }, (_, index) => ({ created_at: at, conversation_id: conversation, request_index: 1, sequence: after ? 81 : index + 1, kind: 'assistant.message', display_fields: JSON.stringify({ content: 'Visible reply' }) })), []]
+  } })
+  const first = await repository.readJobTrace(7, projectId, jobId), last = await repository.readJobTrace(7, projectId, jobId, first.cursor)
+  assert.equal(first.entries.length, 80); assert.equal(first.hasMore, true); assert.equal(last.hasMore, false)
+  assert.equal(last.entries[0].id, `${conversation}:81`); assert.equal(last.entries[0].detail, 'Visible reply')
+  await assert.rejects(repository.readJobTrace(7, projectId, jobId, 'invalid'), { statusCode: 400 })
+})
+
 function session() {
   const listeners = new Set<(event: SessionEvent) => void>()
   const sent: Parameters<CopilotSession['send']>[0][] = []
@@ -89,6 +107,14 @@ test('audit captures ordered requests, tool I/O, assistant output and context ev
   assert.ok(entries.some(entry => entry.kind === 'session.compaction_complete'))
   assert.doesNotMatch(JSON.stringify(entries), /transport-secret|private-cookie|hidden reasoning|gitHubToken/)
   assert.equal(entries.at(-1)?.body.status, 'succeeded')
+  const trace = entries.map(projectTraceEntry).filter(entry => entry !== undefined)
+  assert.deepEqual(trace.filter(entry => entry.kind === 'request').map(entry => entry.requestIndex), [1, 2])
+  assert.deepEqual(trace.filter(entry => entry.toolCallId === 'read').map(entry => entry.title), ['调用工具：workspace_read', '工具执行成功'])
+  assert.equal(trace.find(entry => entry.kind === 'assistant.message')?.detail, 'complete output [REDACTED]')
+  assert.doesNotMatch(JSON.stringify(trace), /actual system instructions|Full first input|Correction with|sources\/snapshot|exact code excerpt|transport-secret|hidden reasoning/)
+  for (const kind of ['prd.checkpoint', 'attachment.chunk', 'tool.execution_partial_result', 'assistant.reasoning_delta', 'unknown']) assert.equal(projectTraceEntry({ ...entries[0], kind }), undefined)
+  const long = projectTraceEntry({ ...entries[0], kind: 'assistant.message', body: { content: 'x'.repeat(5000) } })
+  assert.equal(long?.truncated, true); assert.equal(long?.detail?.length, 4000)
 })
 test('audit failures stop sends and are surfaced; cancellation retains partial assistant content', async () => {
   const broken = new RequirementConversationAudit(async () => { throw new Error('private database details') })

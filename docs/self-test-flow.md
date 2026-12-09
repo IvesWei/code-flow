@@ -1,15 +1,15 @@
-# 当前自测实现链路
+# 历史编码自测链路
 
 执行视角的逐步输入/输出、失败分支、精确 runner 配置、协议数值和能力对照见 [测试执行全流程与约束](test-execution-process.md)。本文侧重生成、评审、短会话和阶段产物。
 
-本文描述已实施的代码：基线提取、用例生成、质量评审与浏览器规划使用独立短会话，阶段输出保存为版本化产物，评审支持逐批检查点恢复。保持超时不自动重发，不改变用户确认的验收范围。
+本文归档旧编码自测的实现。现在新旧编码任务都在代码交付结束，原有用例和执行证据只读保留；新任务请使用[独立用例规划与执行](testing-workspaces.md)。下文的旧入口、状态和模型流程用于解读历史记录，不代表仍可发起。
 
 ## 入口与会话
 
-- HTTP 入口：`server/index.ts` 的 `POST /api/tasks/:id/self-test`。省略 `intent` 默认 `execute`；`repair` 必须明确提交。
+- 原 HTTP 入口为 `POST /api/tasks/:id/self-test`，现在返回归档提示。原流程省略 `intent` 时默认 `execute`；`repair` 须明确提交。
 - `execute`：执行已有用例，不生成、补齐或修正用例。默认门禁未通过或还有草稿时，接口直接拒绝；用户明确确认自定义集合时走范围评审。
 - `repair`：生成缺失场景、修正明确问题用例，评审合格后执行。仅已结束、可继续处理且工作目录和分支一致的任务可以进入。
-- 工作者入口：`server/execution/worker.ts` 的 `execute`。其内部默认意图仍为 `repair`，HTTP 会显式传入意图。发布流程也可调用此入口。
+- 旧流程由 `server/execution/worker.ts` 的 `execute` 编排；其历史默认意图为 `repair`。交付路由已移除自动调用。
 - `server/execution/copilot-session.ts` 的 `openTaskSession` 仅用于编码会话恢复，保留原 ID、`continuePendingWork:false` 和明确授权备用会话保护。
 - 自测不恢复、不替换编码会话，也不要求编码会话可用。基线、每次生成批次尝试、每个评审批次、每次浏览器规划分别新建会话，完成或失败均清理连接。生成内容修正重试也使用新会话，完整反馈通过输入传递。
 - 每个短会话的 ID、模型、输入指纹及输出保存到 `selfTestArtifacts`，会话目录为 `sessions/<taskId>/self-test/<artifactId>`。恢复依赖持久化产物，而不是 SDK 对话记忆。

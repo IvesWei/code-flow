@@ -10,7 +10,7 @@ export class CodingAgent extends AgentExecution {
     super({
       schemaVersion: 1, runId: randomUUID(), role: 'coding',
       resourceHash: jsonDigest(`coding:${task.ownerId ?? 'legacy'}:${task.id}`),
-      revision: jsonDigest({ instruction: task.instruction, repository: task.repository, branch: task.branch, decisions: task.confirmedDecisions }),
+      revision: jsonDigest({ instruction: task.instruction, repository: task.repository, branch: task.branch, repositoryTargets: task.repositoryTargets, decisions: task.confirmedDecisions }),
       inputFingerprint: jsonDigest({ task, operation }),
     }, { resource: task.id, revision: 1, signal: new AbortController().signal, onEvent })
   }

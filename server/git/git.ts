@@ -39,3 +39,15 @@ export function run(command: string, args: string[], cwd: string, timeoutMs: num
     })
   })
 }
+
+export async function createCodingBranch(workspace: string, branch: string, pinned?: string) {
+  if (pinned) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pinned)) throw new Error('无效的开发基线提交')
+    if (await run('git', ['rev-parse', 'HEAD'], workspace, 15000) !== pinned) {
+      try { await run('git', ['fetch', '--depth=1', 'origin', pinned], workspace, 120000) }
+      catch { throw new Error('无法获取已确认的基线提交，未改用其他版本或启动编码') }
+    }
+  }
+  await run('git', ['switch', '-c', branch, ...(pinned ? [pinned] : [])], workspace, 15000)
+  if (pinned && await run('git', ['rev-parse', 'HEAD'], workspace, 15000) !== pinned) throw new Error('开发基线校验失败，未启动编码')
+}

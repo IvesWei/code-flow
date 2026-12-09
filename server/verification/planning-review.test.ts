@@ -19,3 +19,17 @@ test('planning review rejects invalid contracts and out of scope details, not va
   }
   assert.equal(applyPlanningReview(assessment, '{"qualified":true,"issues":[],"caseIssues":[]}', ['TC-29']).assessment.status, 'qualified')
 })
+
+test('mixed review credits only explicit verdicts and rejects incomplete or conflicting verdicts', () => {
+  const ids = ['TC-29', 'TC-30', 'TC-31']
+  const initial: AcceptanceAssessment = { ...assessment, caseReviews: ids.map(caseId => ({ caseId, status: 'unreviewed' })) }
+  const legacy = { qualified: false, issues: ['Missing persistence check'], caseIssues: [{ caseId: ids[0], message: 'Check the stored value after reload' }] }
+  const verdicts = ids.map((caseId, index) => ({ caseId, status: ['rejected', 'qualified', 'unknown'][index] }))
+  assert.deepEqual(applyPlanningReview(initial, JSON.stringify(legacy), ids).assessment.caseReviews?.map(item => item.status), ['rejected', 'unknown', 'unknown'])
+  const explicit = applyPlanningReview(initial, JSON.stringify({ ...legacy, caseVerdicts: verdicts }), ids)
+  assert.deepEqual(explicit.assessment.caseReviews, verdicts)
+  assert.deepEqual(explicit.result.caseVerdicts, verdicts)
+  for (const invalid of [verdicts.slice(1), [...verdicts.slice(1), verdicts[1]], verdicts.map(item => ({ ...item, status: 'qualified' }))]) {
+    assert.throws(() => applyPlanningReview(initial, JSON.stringify({ ...legacy, caseVerdicts: invalid }), ids))
+  }
+})

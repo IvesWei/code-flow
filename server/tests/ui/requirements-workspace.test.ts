@@ -12,6 +12,8 @@ import type { RequirementProject, StructuredPrd } from '../../../shared/requirem
 import { requirementPrdClarification } from '../../../shared/requirement-progress.js'
 import { dualPrdFixture } from '../fixtures/dual-prd.js'
 import { zipSync, strToU8 } from 'fflate'
+import type { CodingTask } from '../../../shared/task.js'
+import { resolveRepositoryPlan } from '../../git/repository-plan.js'
 
 const at = '2026-10-29T10:00:00.000Z'
 const projectId = '11111111-1111-4111-8111-111111111111'
@@ -31,6 +33,137 @@ const screens = [
   { id: 'screen1', title: '订单保存页面最长中文标签用于验证窄屏展开菜单边界', state: '默认', requirementIds: ['REQ1'], acceptanceIds: ['AC1'], html: '<meta http-equiv="refresh" content="0;url=https://forbidden.invalid"><base href="https://forbidden.invalid"><style>@import "https://forbidden.invalid/import";body{background-image:url(https://forbidden.invalid/css)}</style><button data-requirement-id="REQ1">保存订单</button><a href="https://forbidden.invalid/link">外部链接</a><img src="https://forbidden.invalid/tracker"><input type="file"><input type="password">' },
   { id: 'screen2', title: '检索订单', state: '结果', requirementIds: ['REQ2'], acceptanceIds: ['AC2'], html: '<button data-requirement-id="REQ2">检索订单</button>' },
 ]
+
+test('optional coding handoff never starts on confirm or reload, supports missing settings and returns to the exact historical revision', { timeout: 120000 }, async () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'codeflow-handoff-ui-'))
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(temporary, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  const revisionId = '11111111-2222-4333-8444-555555555555', taskId = '22222222-2222-4222-8222-222222222222'
+  const repo = 'https://github.com/example/orders', old = 'a'.repeat(40), head = 'b'.repeat(40)
+  const proposal = structuredClone(prd); proposal.requirements.forEach(item => { item.nonVisualReason = '后台审计，不涉及界面' })
+  const project: RequirementProject = { schemaVersion: 1, id: projectId, ownerId: 7, version: 3, title: '订单审计', description: '后台审计', modelId: 'auto', createdAt: at, updatedAt: at, status: 'prd_review', sources: [], evidence: [], questions: [], decisions: [], jobs: [{ id: 'analysis', stage: 'analyze', status: 'succeeded', startedAt: at }], events: [{ id: 'analysis', at, text: 'analysis:analysis' }, { id: 'prd', at, text: `prd:${revisionId}` }], revisions: [{ id: revisionId, createdAt: at, confirmedAt: at, prd: proposal, screens: [] }] }
+  const task = { id: taskId, repository: repo, instruction: '实现订单审计', status: 'CODING', createdAt: at, updatedAt: at, entries: [], prdName: 'prd.md', designNames: [], requirementOrigin: { projectId, revisionId, projectTitle: project.title, revisionNumber: 1, baseCommit: old } }
+  const starts: Record<string, unknown>[] = [], violations: string[] = []
+  try {
+    await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string')
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    const origin = `http://127.0.0.1:${address.port}`
+    page.on('pageerror', error => violations.push(error.message))
+    await page.route('**/api/**', async route => {
+      const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method()
+      const reply = (json: unknown, status = 200) => route.fulfill({ json, status })
+      if (method === 'GET') {
+        if (path === '/api/auth/status') return reply({ configured: true, authenticated: true, login: 'fixture', userId: 7 })
+        if (path === '/api/copilot/models') return reply({ defaultModelId: 'auto', models: [{ id: 'dev', name: '开发模型', vision: true }] })
+        if (path === root) return reply([project]); if (path === `${root}/${projectId}`) return reply(project)
+        if (path === `${root}/${projectId}/coding` && url.searchParams.get('revision') === revisionId) return reply({ task: project.codingHandoffs?.length ? { id: taskId, status: task.status, baseCommit: old } : null })
+        if (path === '/api/tasks') return reply({ busy: true, items: [] }); if (path === `/api/tasks/${taskId}`) return reply(task)
+        if (path.startsWith(`/api/tasks/${taskId}/`) && path.endsWith('/events')) return reply({ items: [] })
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/confirm`) {
+        assert.deepEqual(request.postDataJSON(), { version: 3, target: 'no-design' }); project.version++; project.status = 'completed'; project.revisions[0].noDesignConfirmedAt = at; return reply(project)
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/coding`) {
+        const body = request.postDataJSON(); starts.push(body)
+        if (!body.baseCommit) return reply({ kind: 'choose-base', head, designCommits: [old] })
+        project.remoteCodeConfig = { repository: repo, branch: 'release' }; project.codingHandoffs = [{ revisionId, taskId }]; project.version++
+        return reply({ kind: 'task', created: true, task: { id: taskId, status: task.status, baseCommit: old } }, 201)
+      }
+      violations.push(`${method} ${path}`); return reply({ error: 'Unexpected fixture route' }, 404)
+    })
+    await page.goto(`${origin}/requirements/${projectId}`, { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: '确认无需界面设计', exact: true }).click()
+    const panel = page.getByRole('region', { name: '开发交接' })
+    await expect(panel.getByRole('status')).toHaveText('未启动开发'); await page.reload({ waitUntil: 'networkidle' }); assert.equal(starts.length, 0)
+    await panel.getByRole('button', { name: '补充仓库并启动' }).click(); assert.equal(starts.length, 0)
+    await panel.getByRole('textbox', { name: '开发仓库' }).fill(repo); await panel.getByRole('textbox', { name: '本次源分支' }).fill('release')
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 1000 })
+      const picker = panel.locator('summary[aria-label="本次开发模型"]'); await picker.click()
+      const bounds = await panel.getByRole('group', { name: '本次开发模型' }).boundingBox()
+      assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= width + 1, `Model menu at ${width}`)
+      await page.screenshot({ path: join(temporary, `handoff-expanded-${width}.png`) }); await page.keyboard.press('Escape'); await expect(picker).toBeFocused()
+    }
+    await panel.getByRole('button', { name: '启动开发', exact: true }).click()
+    await expect(panel.getByRole('button', { name: '确认基线并启动开发' })).toBeDisabled()
+    assert.deepEqual(starts, [{ version: 4, revisionId, repository: repo, branch: 'release' }])
+    await panel.getByRole('radio', { name: /沿用设计快照/ }).check()
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await panel.getByRole('button', { name: '确认基线并启动开发' }).click()
+    assert.deepEqual(starts[1], { ...starts[0], reviewedHead: head, baseCommit: old })
+    await expect(panel.getByRole('status')).toHaveText('正在编码'); await panel.getByRole('link', { name: '查看开发任务' }).click()
+    await expect(page).toHaveURL(`${origin}/?task=${taskId}`)
+    project.revisions.push({ ...project.revisions[0], id: 'new-revision', noDesignConfirmedAt: undefined }); project.version++
+    await page.getByRole('link', { name: /查看设计修订 R1/ }).click(); await expect(page).toHaveURL(`${origin}/requirements/${projectId}?revision=${revisionId}`)
+    await page.reload({ waitUntil: 'networkidle' }); await expect(panel).toContainText('开发交接 · R1'); await expect(panel.getByRole('link', { name: '查看开发任务' })).toBeVisible()
+    assert.equal(starts.length, 2); assert.deepEqual(violations, [])
+  } finally { await browser?.close(); await server.close(); rmSync(temporary, { recursive: true, force: true }) }
+})
+
+test('dual repository handoff, separate approvals and direct backend creation keep explicit scopes', { timeout: 120000 }, async () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'codeflow-repos-ui-'))
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(temporary, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  const frontend = { repository: 'https://github.com/example/orders-web', directory: 'client' }, backend = { repository: 'https://github.com/example/orders-server', directory: 'api' }
+  const roles = ['frontend', 'backend'] as const, revisionId = 'reviewed', old = 'a'.repeat(40), head = 'b'.repeat(40), taskId = '12345678-2222-4333-8444-555555555555'
+  const project: RequirementProject = { schemaVersion: 1, id: projectId, ownerId: 7, version: 1, title: '订单', description: '订单审计', modelId: 'auto', createdAt: at, updatedAt: at, status: 'completed', repositories: { frontend, backend }, sources: roles.map(role => ({ id: role, kind: 'file', name: 'existing-project-code.md', sizeBytes: 10, sha256: '1'.repeat(64), repositoryRole: role, remoteCode: { ...({ frontend, backend }[role]), commit: old } })), evidence: [], questions: [], decisions: [], jobs: [{ id: 'analysis', stage: 'analyze', status: 'succeeded', startedAt: at }], events: [{ id: 'analysis', at, text: 'analysis:analysis' }, { id: 'prd', at, text: `prd:${revisionId}` }], revisions: [{ id: revisionId, createdAt: at, confirmedAt: at, noDesignConfirmedAt: at, prd, screens: [] }] }
+  const task: CodingTask = { id: taskId, ownerId: 7, repository: frontend.repository, instruction: 'Update rules', prdName: 'prd.md', designNames: [], workflow: 'coding-delivery-v1', status: 'PUBLISH_PENDING', createdAt: at, updatedAt: at, entries: [], changes: ['frontend/client/form.ts', 'backend/api/Order.java'], publications: { frontend: { files: ['client/form.ts'], snapshot: '1'.repeat(64) }, backend: { files: ['api/Order.java'], snapshot: '2'.repeat(64) } } }
+  const calls: string[] = [], unexpected: string[] = []; let direct = false, retry = false
+  try {
+    await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string'); const origin = `http://127.0.0.1:${address.port}`
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() }); const page = await browser.newPage(); page.setDefaultTimeout(8000)
+    page.on('pageerror', error => unexpected.push(error.message)); page.on('dialog', dialog => dialog.accept())
+    await page.route('**/api/**', async route => {
+      const request = route.request(), url = new URL(request.url()), path = url.pathname, reply = (json: unknown, status = 200) => route.fulfill({ json, status })
+      if (request.method() === 'GET') {
+        if (path === '/api/auth/status') return reply({ authenticated: true, configured: true, login: 'fixture', userId: 7 })
+        if (path === '/api/copilot/models') return reply({ defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] })
+        if (path === root) return reply([project]); if (path === `${root}/${project.id}`) return reply(project)
+        if (path === `${root}/${project.id}/coding`) return reply({ task: { id: task.id, status: task.status, baseCommit: old } })
+        if (path === '/api/tasks') return reply({ items: [], busy: false }); if (path === `/api/tasks/${taskId}`) return reply(task)
+        if (path.endsWith('/events')) return reply({ items: [] })
+        if (path.endsWith('/diff') && url.searchParams.get('path') === 'backend/api/Order.java') return reply({ diff: '+String reference;' })
+      } else if (request.method() === 'POST') {
+        if (path === `${root}/${project.id}/coding`) {
+          const body = request.postDataJSON(); assert.equal(body.version, 1); assert.equal(body.revisionId, revisionId); assert.ok(body.repositories.every((item: { writable: boolean }) => item.writable))
+          const plan = await resolveRepositoryPlan(body.repositories, project.sources, async () => head, project.repositories); calls.push('start')
+          if ('kind' in plan) return reply(plan); assert.deepEqual(plan.targets.map(item => item.baseCommit), [old, head]); task.repositoryTargets = plan.targets; project.codingHandoffs = [{ taskId, revisionId }]
+          return reply({ kind: 'task', created: true, task: { id: taskId, status: task.status, baseCommit: old } }, 201)
+        }
+        if (path === `/api/tasks/${taskId}/publication/confirm`) {
+          const { role, snapshot } = request.postDataJSON(); assert.ok(role === 'frontend' || role === 'backend'); const publication = task.publications![role as 'frontend' | 'backend']!; assert.equal(publication.snapshot, snapshot); calls.push(role)
+          publication.commit = (role === 'frontend' ? 'c' : 'd').repeat(40)
+          if (role === 'backend' && !retry) { retry = true; publication.error = '暂时不能推送'; return reply({ error: publication.error }, 409) }
+          publication.pushedAt = at; delete publication.error; if (role === 'backend') task.status = 'SUCCESS'; return reply(task)
+        }
+        if (path === '/api/tasks') {
+          const form = await new Response(request.postDataBuffer(), { headers: { 'Content-Type': request.headers()['content-type'] } }).formData()
+          assert.equal(form.has('repository'), false); assert.deepEqual(JSON.parse(String(form.get('repositories'))), [{ role: 'backend', ...backend, writable: true }]); direct = true; return reply(task, 201)
+        }
+      }
+      unexpected.push(`${request.method()} ${path}`); return reply({ error: 'Unexpected request' }, 404)
+    })
+    await page.goto(`${origin}/requirements/${projectId}`, { waitUntil: 'networkidle' })
+    const panel = page.getByRole('region', { name: '开发交接' }), start = panel.getByRole('button', { name: '启动开发', exact: true })
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 1000 }); await expect(start).toBeDisabled()
+      const group = panel.getByRole('group', { name: '本次修改范围' }), bounds = await group.boundingBox(); assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width + 1)
+      await page.screenshot({ path: join(temporary, `scope-${width}.png`) })
+    }
+    await panel.getByRole('radio', { name: '前后端联动' }).focus(); await page.keyboard.press('Space'); await start.click()
+    const confirm = panel.getByRole('button', { name: '确认基线并启动开发' }); await expect(panel.getByText('前端代码起点与设计快照不一致')).toBeVisible(); await panel.getByRole('radio', { name: /沿用设计快照/ }).check(); await confirm.click()
+    await expect(panel.getByText('后端代码起点与设计快照不一致')).toBeVisible(); await panel.getByRole('radio', { name: /已复核当前分支提交/ }).check(); await confirm.click()
+    await panel.getByRole('link', { name: '查看开发任务' }).click(); const delivery = page.getByRole('region', { name: '分仓交付' }), web = delivery.getByRole('group', { name: '前端仓库' }), api = delivery.getByRole('group', { name: '后端仓库' })
+    await page.getByRole('button', { name: 'backend/api/Order.java' }).click(); await expect(page.getByRole('region', { name: 'backend/api/Order.java 的变更内容' })).toContainText('+String reference;')
+    await web.getByRole('button', { name: '确认提交并推送' }).click(); await expect(web).toContainText('已推送'); await expect(web.getByRole('button')).toHaveCount(0)
+    await api.getByRole('button', { name: '确认提交并推送' }).click(); await api.getByRole('button', { name: '重试推送' }).click(); await expect(api).toContainText('已推送'); await expect(page.getByRole('link', { name: '发起送测' })).toHaveCount(0)
+    assert.deepEqual(calls, ['start', 'start', 'start', 'frontend', 'backend', 'backend']); await page.getByRole('button', { name: '新建任务' }).click()
+    await page.getByLabel('后端仓库地址').fill(backend.repository); await page.getByLabel('后端模块目录').fill(backend.directory); await expect(page.getByText('修改范围：仅改后端')).toBeVisible()
+    await page.locator('#instruction').fill('更新订单服务中的业务规则'); await page.locator('input[type=file]').first().setInputFiles({ name: 'prd.md', mimeType: 'text/markdown', buffer: Buffer.from('Order reference') }); await page.getByRole('button', { name: '拉取并开始编码' }).click()
+    await expect.poll(() => direct).toBe(true); assert.deepEqual(unexpected, [])
+  } finally { await browser?.close(); await server.close(); rmSync(temporary, { recursive: true, force: true }) }
+})
 
 test('capture entry settings retain query context, save by keyboard and fit four widths with explicit errors', { timeout: 120000 }, async () => {
   const temporary = mkdtempSync(join(tmpdir(), 'requirements-capture-entries-ui-'))
@@ -437,6 +570,7 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
       if (request.method() === 'GET') {
         if (path === root) return reply(created ? [project] : [])
         if (path === `${root}/${projectId}`) return reply(project)
+        if (project.jobs.some(job => path === `${root}/${projectId}/jobs/${job.id}/trace`)) return reply({ entries: [], hasMore: false })
         violations.push(`Unexpected GET ${path}`); return reply({ error: 'Unexpected endpoint' }, 404)
       }
       if (request.headers()['content-type']?.startsWith('multipart/form-data')) {
@@ -541,39 +675,48 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
     await expect(page.getByText('http://localhost:5173 · 取证版本 2', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: '停用取证', exact: true }).click()
     await expect(page.getByRole('textbox', { name: '现有系统地址', exact: true })).toHaveValue('')
-    const historyTrigger = page.getByRole('button', { name: '项目记录', exact: true })
-    const historyPanel = page.locator('#requirements-project-history')
+    const historyPanel = page.getByRole('complementary', { name: '需求项目', exact: true })
     for (const width of [1440, 1367, 390, 320]) {
       await page.setViewportSize({ width, height: 1000 })
-      await page.mouse.move(width - 1, 0)
-      await expect(historyTrigger).toHaveAttribute('aria-expanded', 'false')
-      await expect(historyPanel).toBeHidden()
-      const before = await page.locator('.requirements-body').boundingBox()
-      const rail = await page.locator('.requirements-history-rail').boundingBox()
-      assert.ok(rail && rail.width <= 30)
-      await historyTrigger.hover()
-      await expect(historyPanel).toBeVisible()
-      const panel = await historyPanel.boundingBox()
-      const trigger = await historyTrigger.boundingBox()
-      const after = await page.locator('.requirements-body').boundingBox()
-      assert.ok(panel && trigger && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y >= 0 && panel.y + panel.height <= 1001)
-      assert.ok(panel.y >= trigger.y + trigger.height - 1)
-      assert.equal(before?.width, after?.width)
-      assert.equal(before?.x, after?.x)
-      await page.screenshot({ path: join(temporary, `requirements-history-expanded-${width}.png`) })
-      await page.mouse.move(width - 1, 0)
-      await expect(historyPanel).toBeHidden()
-      await historyTrigger.focus()
-      await historyTrigger.press('Enter')
-      await expect(historyPanel).toBeVisible()
-      await historyTrigger.press('Tab')
-      await expect(page.getByRole('button', { name: '刷新项目列表', exact: true })).toBeFocused()
-      await page.keyboard.press('Escape')
-      await expect(historyPanel).toBeHidden()
-      await expect(historyTrigger).toBeFocused()
-      await historyTrigger.press('Enter')
-      await page.getByRole('heading', { name: '订单需求项目', exact: true }).click()
-      await expect(historyPanel).toBeHidden()
+      if (width > 768) {
+        await expect(historyPanel).toBeVisible()
+        const statusCombo = historyPanel.getByRole('combobox', { name: '需求状态筛选', exact: true })
+        await statusCombo.click()
+        const statusMenu = page.getByRole('listbox', { name: '需求状态筛选', exact: true })
+        await expect(statusMenu).toBeVisible()
+        const menuBox = await statusMenu.boundingBox(), triggerBox = await statusCombo.boundingBox()
+        assert.ok(menuBox && triggerBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= width + 1 && menuBox.y >= 0 && menuBox.y + menuBox.height <= 1001)
+        assert.ok(menuBox.y >= triggerBox.y + triggerBox.height - 1 || menuBox.y + menuBox.height <= triggerBox.y + 1)
+        await page.screenshot({ path: join(temporary, `requirements-history-expanded-${width}.png`) })
+        await statusMenu.press('Escape')
+        await expect(statusCombo).toBeFocused()
+        await page.getByRole('button', { name: '收起记录列表', exact: true }).click()
+        await expect(historyPanel).toBeHidden()
+        await page.getByRole('button', { name: '展开记录列表', exact: true }).click()
+        await expect(historyPanel).toBeVisible()
+      } else {
+        await expect(historyPanel).toBeHidden()
+        const openToggle = page.getByRole('button', { name: '展开记录列表', exact: true })
+        await openToggle.focus()
+        await openToggle.press('Enter')
+        await expect(historyPanel).toBeVisible()
+        const panel = await historyPanel.boundingBox()
+        assert.ok(panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y >= 0 && panel.y + panel.height <= 1001)
+        const statusCombo = historyPanel.getByRole('combobox', { name: '需求状态筛选', exact: true })
+        await statusCombo.click()
+        const statusMenu = page.getByRole('listbox', { name: '需求状态筛选', exact: true })
+        const menuBox = await statusMenu.boundingBox(), triggerBox = await statusCombo.boundingBox()
+        assert.ok(menuBox && triggerBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= width + 1)
+        assert.ok(menuBox.y >= triggerBox.y + triggerBox.height - 1 || menuBox.y + menuBox.height <= triggerBox.y + 1)
+        await page.screenshot({ path: join(temporary, `requirements-history-expanded-${width}.png`) })
+        await statusMenu.press('Escape')
+        await page.keyboard.press('Escape')
+        await expect(historyPanel).toBeHidden()
+        await expect(openToggle).toBeFocused()
+        await openToggle.press('Enter')
+        await page.locator('.record-sidebar-backdrop').click({ position: { x: width - 4, y: 20 } })
+        await expect(historyPanel).toBeHidden()
+      }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
     }
     await page.setViewportSize({ width: 1440, height: 1000 })
@@ -1155,18 +1298,14 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
       { id: 'failed-design', stage: 'design', status: 'failed', startedAt: at, error: jobErrors[2] },
     )
     project.status = 'failed'; project.version++
-    await historyTrigger.focus(); await historyTrigger.press('Enter')
     await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
-    await page.keyboard.press('Escape')
     const overview = page.getByRole('region', { name: '项目概况', exact: true })
     await expect(overview.getByRole('alert')).toHaveCount(1)
     await expect(overview.getByRole('alert')).toHaveText(`生成设计 · ${jobErrors[2]}`)
     for (const message of jobErrors.slice(0, -1)) await expect(overview).not.toContainText(message)
     project.jobs.at(-1)!.error = '[PAGE_MAPPING_SCHEMA] 取证范围必须仅返回 pages 页面列表，不是 PRD 正文'
     project.version++
-    await historyTrigger.focus(); await historyTrigger.press('Enter')
     await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
-    await page.keyboard.press('Escape')
     const supplement = page.getByRole('region', { name: '取证待补充', exact: true })
     await expect(supplement).toBeVisible()
     await expect(supplement.getByRole('button', { name: '重新取证并生成 PRD', exact: true })).toBeVisible()
@@ -1186,18 +1325,14 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
     }
     project.jobs.at(-1)!.error = jobErrors[2]; project.version++
     await page.setViewportSize({ width: 1440, height: 1000 })
-    await historyTrigger.focus(); await historyTrigger.press('Enter')
     await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
-    await page.keyboard.press('Escape')
     await expect(supplement).toHaveCount(0)
     await page.getByRole('tab', { name: /^任务记录/ }).click()
     const jobHistory = page.getByRole('region', { name: '阶段任务', exact: true })
     for (const message of jobErrors) await expect(jobHistory.getByText(message, { exact: true })).toBeVisible()
     for (const status of ['failed', 'cancelled', 'interrupted'] as const) {
       project.status = status; project.version++
-      await historyTrigger.focus(); await historyTrigger.press('Enter')
       await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
-      await page.keyboard.press('Escape')
       await expect(page.getByRole('status').filter({ hasText: `v${project.version}` })).toBeVisible()
       await expect(page.getByRole('button', { name: '分析需求', exact: true })).toBeEnabled()
     }
@@ -1207,7 +1342,6 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
     project.jobs.at(-1)!.stage = 'design'
     project.jobs.at(-1)!.interaction = { kind: 'browser_login', phase: 'ready', origin: 'https://tmp.test.sunmi.com', expiresAt: new Date(Date.now() + 300000).toISOString() }
     project.version++
-    await historyTrigger.focus(); await historyTrigger.press('Enter')
     await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
     const loginDialog = page.getByRole('dialog', { name: '需要你完成系统登录', exact: true })
     await expect(loginDialog).toBeVisible()
@@ -1231,7 +1365,6 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
     project.jobs.at(-1)!.interaction = { kind: 'browser_login', phase: 'ready', origin: 'https://tmp.test.sunmi.com', expiresAt: new Date(Date.now() + 299000).toISOString() }
     project.version++
     await page.setViewportSize({ width: 1440, height: 1000 })
-    await historyTrigger.focus(); await historyTrigger.press('Enter')
     await page.getByRole('button', { name: '刷新项目列表', exact: true }).click()
     await expect(loginDialog).toBeVisible()
     await loginDialog.getByRole('button', { name: '取消取证', exact: true }).click()
@@ -1256,8 +1389,6 @@ test('requirements real router: strict mocked contracts, revisions, safe preview
     }
     await menuLink.click()
     await expect(page.getByRole('heading', { name: '新建需求项目', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: '项目记录', exact: true }).focus()
-    await page.getByRole('button', { name: '项目记录', exact: true }).press('Enter')
     await page.getByRole('link', { name: /订单需求项目/ }).click()
     await page.goBack()
     await expect(page.getByRole('heading', { name: '新建需求项目', exact: true })).toBeVisible()

@@ -54,7 +54,7 @@ test('results distinguish blocking progress, advisory failures and unselected pe
   const now = new Date().toISOString()
   Object.assign(task, { createdAt: now, updatedAt: now, instruction: 'Verify policy', prdName: 'prd.md', designNames: [] })
   task.entries = [{ at: now, kind: 'info', stage: 'TEST_EXECUTION', text: '执行完成' }, { at: now, kind: 'info', stage: 'SUCCESS', text: '验收完成' }]
-  const activity = renderToStaticMarkup(createElement(ActivitySection, { task }))
+  const activity = renderToStaticMarkup(createElement(ActivitySection, { task, archived: true }))
   assert.match(activity, /必验 1\/1 条通过 · 补充失败 1 条 · 未选中 1 条/)
   assert.match(activity, /必验及工程检查通过/)
   assert.doesNotMatch(activity, /全部通过/)
@@ -111,12 +111,12 @@ test('custom success remains scoped while default rejection and accepted risks r
   assert.match(html, /本次范围 · 设计审查完成/)
   assert.match(html, /未通过，拒绝默认执行/)
   assert.match(html, /Only order smoke coverage/)
-  const activity = renderToStaticMarkup(createElement(ActivitySection, { task }))
+  const activity = renderToStaticMarkup(createElement(ActivitySection, { task, archived: true }))
   assert.match(activity, /本次必验 1\/1 条通过/)
   assert.match(activity, /自定义范围及工程检查通过，不代表全部需求通过/)
   task.status = 'ACCEPTED'
   assert.match(render(task), /已接受当前风险/)
-  assert.match(renderToStaticMarkup(createElement(ActivitySection, { task })), /已接受风险/)
+  assert.match(renderToStaticMarkup(createElement(ActivitySection, { task, archived: true })), /已接受风险/)
 })
 
 test('planning defaults to unknown for legacy and missing individual reviews, never aggregate qualification or runtime state', () => {
@@ -213,7 +213,7 @@ test('planning stage labels distinguish generation, review, custom checks and un
   task.modelTurn.label = '自定义必验集合核对'
   assert.equal(selfTestStageLabel(task), '正在核对自定义范围')
   task.entries = [{ at: task.createdAt, kind: 'info', stage: 'SELF_TEST', text: 'Review started' }]
-  assert.match(renderToStaticMarkup(createElement(ActivitySection, { task })), /正在核对自定义范围 · 125 条用例/)
+  assert.match(renderToStaticMarkup(createElement(ActivitySection, { task, archived: true })), /正在核对自定义范围 · 125 条用例/)
 })
 
 test('execution shows every runtime status while planning never substitutes runtime badges or progress', () => {

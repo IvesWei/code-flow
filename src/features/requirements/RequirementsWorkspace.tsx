@@ -1,28 +1,33 @@
 import * as React from 'react'
-import { useLocation, useNavigate, useParams } from 'react-router-dom'
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Download, FileText, FolderOpen, GitBranch, Globe, Info, Layers, Maximize2, MessageSquare, PanelLeft, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
-import type { RequirementProject, RequirementJobStage, StructuredPrd } from '../../../shared/requirements'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Download, FileText, FolderOpen, GitBranch, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
+import type { RequirementCodingResult, RequirementProject, RequirementJobStage, StructuredPrd } from '../../../shared/requirements'
 import { businessReviewSections, type BusinessNote } from '../../../shared/business-review'
 import type { PrdEdition } from '../../../shared/prd-template'
 import { requirementAnalysisCurrent, requirementPrdClarification, requirementPrdCurrent, requirementPrdResumeReady } from '../../../shared/requirement-progress'
 import { ModelPicker } from '../../components/ModelPicker'
 import type { ModelOption } from '../../components/ModelPicker'
 import { FilterSelect } from '../../components/FilterSelect'
+import { WorkbenchHeader } from '../../components/WorkbenchHeader'
+import { RecordSidebar, useRecordSidebar } from '../../components/RecordSidebar'
 import { useNavigation } from '../../app/navigation'
-import { invalidateAuth, useAuth } from '../auth/auth-session'
+import { invalidateAuth } from '../auth/auth-session'
 import { PrdReview } from './PrdReview'
 import { DesignReview } from './DesignReview'
 import { BusinessPreview } from './BusinessReview'
 import { CodeDirectoryInput } from './CodeDirectoryInput.tsx'
 import { RemoteCodeInput } from './RemoteCodeInput'
+import { configuredRepositories, RepositoryFields, repositoryFieldsValid } from '../../components/RepositoryFields'
+import { currentRepositorySources, repositoryLabels, repositoryRoles, sameSource, type RepositoryConfigs } from '../../../shared/code-repositories'
+import { CodingHandoff } from './CodingHandoff'
 import { readCodeSnapshot } from './code-directory'
 import { ExecutionFeedback } from './ExecutionFeedback'
+import { RequirementActivity, jobStages as stages, jobStatuses } from './RequirementActivity'
 import { SystemPageEvidence } from './SystemPageEvidence'
 
 const root = '/api/requirements/projects'
-const stages: Record<RequirementJobStage, string> = { analyze: '分析需求', prd: '生成 PRD', design: '生成设计', validate: '验证设计', reconstruct: '生成现状复刻图', 'business-review': '整理业务变更' }
 const statuses: Record<RequirementProject['status'], string> = { draft: '草稿', running: '运行中', needs_input: '待补充', prd_review: 'PRD 待审核', design_review: '设计待审核', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
-const jobStatuses = { running: '运行中', succeeded: '成功', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
+const statusTone = (status: RequirementProject['status']) => status === 'completed' ? 'success' : status === 'running' ? 'running' : ['needs_input', 'prd_review', 'design_review'].includes(status) ? 'warning' : ['failed', 'interrupted'].includes(status) ? 'danger' : 'neutral'
 const detailSections = [
   { id: 'sources', title: '用户输入与证据', icon: FolderOpen },
   { id: 'artifacts', title: '系统产物', icon: Layers },
@@ -30,7 +35,7 @@ const detailSections = [
   { id: 'activity', title: '任务记录', icon: Clock3 },
 ] as const
 type DetailSection = typeof detailSections[number]['id']
-type StageActionId = RequirementJobStage | 'confirm-prd' | 'confirm-design' | 'restart-prd'
+type StageActionId = RequirementJobStage | 'confirm-prd' | 'confirm-design' | 'confirm-no-design' | 'restart-prd'
 const feedbackActions = {
   history: { area: 'history', pending: '正在刷新项目列表…', success: '项目列表已更新' },
   refresh: { area: 'overview', pending: '正在重新读取任务状态…', success: '任务状态已更新' },
@@ -44,6 +49,7 @@ const feedbackActions = {
   'business-review': { area: 'business-review', pending: '正在提交业务整理任务…', success: '业务整理请求已提交' },
   'confirm-prd': { area: 'overview', pending: '正在确认 PRD…', success: 'PRD 已确认' },
   'confirm-design': { area: 'overview', pending: '正在确认设计…', success: '设计已确认 · 交互未验证' },
+  'confirm-no-design': { area: 'overview', pending: '正在确认无需界面设计…', success: '已确认无需界面设计，未启动开发' },
   cancel: { area: 'overview', pending: '正在取消任务…', success: '取消请求已处理，请查看任务状态' },
   login: { area: 'login', pending: '正在处理取证登录请求…', success: '登录请求已处理，请查看取证任务状态' },
   'capture-preview': { area: 'capture', pending: '正在保存修正后的取证地址…', success: '取证地址已保存' },
@@ -87,10 +93,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const navigate = useNavigation()
   const navigateWithState = useNavigate()
   const { state: routeState } = useLocation()
-  const { auth } = useAuth()
-  const [historyOpen, setHistoryOpen] = React.useState(false)
-  const historyRail = React.useRef<HTMLElement>(null)
-  const historyTrigger = React.useRef<HTMLButtonElement>(null)
+  const sidebar = useRecordSidebar()
+  const [historySearch, setHistorySearch] = React.useState('')
+  const [historyStatus, setHistoryStatus] = React.useState('all')
   const [projects, setProjects] = React.useState<RequirementProject[]>([])
   const [project, setProject] = React.useState<RequirementProject>()
   const [catalog, setCatalog] = React.useState<{ defaultModelId: string; models: ModelOption[] }>()
@@ -100,9 +105,8 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [description, setDescription] = React.useState('')
   const [initialFiles, setInitialFiles] = React.useState<File[]>([])
   const [initialUrl, setInitialUrl] = React.useState('')
-  const [initialRepository, setInitialRepository] = React.useState('')
-  const [initialBranch, setInitialBranch] = React.useState('')
-  const [initialDirectory, setInitialDirectory] = React.useState('')
+  const [initialRepositories, setInitialRepositories] = React.useState<RepositoryConfigs>({})
+  const [readOnCreate, setReadOnCreate] = React.useState(false)
   const [initialPreviewOrigin, setInitialPreviewOrigin] = React.useState('')
   const initialFileInput = React.useRef<HTMLInputElement>(null)
   const [files, setFiles] = React.useState<File[]>([])
@@ -119,7 +123,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const questionHeading = React.useRef<HTMLLegendElement>(null)
   const focusQuestion = React.useRef<'pointer' | 'keyboard' | undefined>(undefined)
   const [storageError, setStorageError] = React.useState('')
-  const [revisionId, setRevisionId] = React.useState('')
+  const [query, setQuery] = useSearchParams()
+  const revisionId = query.get('revision') || ''
+  const setRevisionId = (value: string) => setQuery(previous => { const next = new URLSearchParams(previous); if (value) next.set('revision', value); else next.delete('revision'); return next }, { replace: true })
   const [selectedId, setSelectedId] = React.useState('')
   const [adjustedPage, setAdjustedPage] = React.useState<{ title: string; state: string }>()
   const [reading, setReading] = React.useState({ revisionId: '', requirementId: '' })
@@ -146,14 +152,14 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const fileInput = React.useRef<HTMLInputElement>(null)
   const exportTrigger = React.useRef<HTMLButtonElement>(null)
   const savedAnswers = React.useRef(false)
-  const revision = project?.revisions.find(item => item.id === revisionId) || project?.revisions.at(-1)
+  const revision = revisionId ? project?.revisions.find(item => item.id === revisionId) : project?.revisions.at(-1)
   const latest = project?.revisions.at(-1)
   const validation = revision?.validation as (NonNullable<typeof revision>['validation'] & {
     artifactVersion?: number; allScreensValidated?: boolean; interactionVerified?: boolean; mode?: string
     screens?: { screenId: string; visual: string; interaction: string }[]; limitations?: unknown
   }) | undefined
   const staticValidated = !!revision?.screens.length && !!validation && !validation.errors.length && validation.artifactVersion === 1 && validation.allScreensValidated === true && validation.interactionVerified === false && validation.mode === 'static-script-disabled' && validation.screens?.length === revision.screens.length && revision.screens.every(screen => validation.screens?.some(check => check.screenId === screen.id && check.visual === 'passed' && check.interaction === 'not_verified'))
-  const historical = !!revision && revision.id !== latest?.id
+  const historical = !!revisionId && revisionId !== latest?.id
   const business = revision?.prd.templateVersion === 2 && edition === 'business'
   const focusedBusiness = business && wideReview
   const businessNotes: BusinessNote[] = business && revision ? businessReviewSections(revision).flatMap(module => module.functions.flatMap(item => [...item.changes, ...item.pending])) : []
@@ -232,24 +238,14 @@ function RequirementsPage({ projectId }: { projectId: string }) {
     return () => document.removeEventListener('click', clearSelection)
   }, [selectedId])
 
-  React.useEffect(() => {
-    if (!historyOpen) return
-    const dismiss = (event: PointerEvent) => {
-      if (event.target instanceof Node && !historyRail.current?.contains(event.target)) setHistoryOpen(false)
-    }
-    document.addEventListener('pointerdown', dismiss)
-    return () => document.removeEventListener('pointerdown', dismiss)
-  }, [historyOpen])
-
   const acceptProject = React.useCallback((value: RequirementProject) => {
     if (value.id !== projectId) throw new Error('服务端项目与当前地址不匹配')
     if (project && value.version < project.version) return
-    if (revisionId === project?.revisions.at(-1)?.id && value.revisions.at(-1)?.id !== revisionId) setRevisionId('')
     setProject(previous => previous && previous.version > value.version ? previous : value)
     setProjects(previous => previous.map(item => item.id === value.id ? value : item))
     setSynced(true)
     if (!savedAnswers.current) { setAnswers(readAnswers(value)); savedAnswers.current = true }
-  }, [projectId, project, revisionId])
+  }, [projectId, project])
   const refresh = React.useCallback(async (signal: AbortSignal) => {
     try { acceptProject(await request<RequirementProject>(endpoint, signal)) }
     catch (caught) { if (!signal.aborted) setSynced(false); throw caught }
@@ -360,32 +356,36 @@ function RequirementsPage({ projectId }: { projectId: string }) {
     { id: 'design', label: '生成设计', icon: Play, disabled: disabled || !analyzed || !currentPrd || unresolved.length > 0 || !latest?.confirmedAt },
     { id: 'validate', label: '检查静态设计', icon: Check, disabled: disabled || !analyzed || !currentPrd || unresolved.length > 0 || !latest?.confirmedAt || !latest.screens.length },
     { id: 'confirm-design', label: '确认设计', icon: Check, disabled: disabled || !analyzed || !currentPrd || unresolved.length > 0 || !latest?.confirmedAt || !staticValidated || !!latest.designConfirmedAt },
+    ...(latest?.confirmedAt && !latest.screens.length && latest.prd.requirements.length && latest.prd.requirements.every(item => item.nonVisualReason?.trim()) ? [{ id: 'confirm-no-design' as const, label: '确认无需界面设计', icon: Check, disabled: disabled || !analyzed || !currentPrd || !!unresolved.length || !!latest.noDesignConfirmedAt }] : []),
   ] : []
   function performStageAction(id: StageActionId) {
     if (id === 'restart-prd') job('prd', true)
+    else if (id === 'confirm-no-design') run(id, signal => mutate('/confirm', { target: 'no-design' }, signal))
     else if (id === 'confirm-prd' || id === 'confirm-design') run(id, signal => mutate('/confirm', { target: id === 'confirm-prd' ? 'prd' : 'design' }, signal))
     else job(id)
   }
-  const nextActionId = !analyzed ? 'analyze' : !currentPrd ? 'prd' : !latest?.confirmedAt ? 'confirm-prd' : !latest.screens.length ? 'design' : !staticValidated ? 'validate' : !latest.designConfirmedAt ? 'confirm-design' : undefined
+  const nextActionId = !analyzed ? 'analyze' : !currentPrd ? 'prd' : !latest?.confirmedAt ? 'confirm-prd' : latest.noDesignConfirmedAt ? undefined : !latest.screens.length ? stageActions.some(item => item.id === 'confirm-no-design') ? 'confirm-no-design' : 'design' : !staticValidated ? 'validate' : !latest.designConfirmedAt ? 'confirm-design' : undefined
   const primaryAction = !running && !unresolved.length ? stageActions.find(item => item.id === nextActionId) : undefined
   const progressSteps = [
     { title: '需求分析', done: analyzed, note: analyzed ? '分析完成' : '待分析' },
     { title: 'PRD 评审', done: currentPrd && !!latest?.confirmedAt, note: currentPrd ? latest?.confirmedAt ? '已确认' : '待确认' : '待生成' },
-    { title: '设计与静态检查', done: !!latest?.screens.length && staticValidated, note: latest?.screens.length ? staticValidated ? '静态检查通过 · 交互未验证' : '待检查 · 交互未验证' : '待生成设计' },
-    { title: '确认设计', done: !!latest?.designConfirmedAt, note: latest?.designConfirmedAt ? '已确认 · 交互未验证' : '待确认' },
+    { title: '设计与静态检查', done: !!latest?.noDesignConfirmedAt || !!latest?.screens.length && staticValidated, note: latest?.noDesignConfirmedAt ? '无需界面设计' : latest?.screens.length ? staticValidated ? '静态检查通过 · 交互未验证' : '待检查 · 交互未验证' : '待生成设计' },
+    { title: '确认设计', done: !!(latest?.designConfirmedAt || latest?.noDesignConfirmedAt), note: latest?.noDesignConfirmedAt ? '已确认无需界面' : latest?.designConfirmedAt ? '已确认 · 交互未验证' : '待确认' },
   ]
   const currentStep = progressSteps.findIndex(item => !item.done)
   const currentProgress = project?.events.filter(event => !runningJob || event.at >= runningJob.startedAt).at(-1)
   const taskFeedback = running && <ExecutionFeedback state={loginInteraction ? 'waiting' : 'pending'} title={loginInteraction ? '页面取证等待人工登录' : runningJob ? `${stages[runningJob.stage]}进行中…` : '任务正在执行…'} detail={loginInteraction ? '请处理登录请求，后台任务尚未完成。' : `${currentProgress?.text || '任务已接收，等待后台进度更新。'}${runningJob ? `\n开始于 ${new Date(runningJob.startedAt).toLocaleString()}` : ''}\n耗时操作仍在后台执行，可切换分区查看，请勿重复提交。`} />
-  const createRepoInvalid = !!initialRepository.trim() && !/^(?:https:\/\/github\.com|https?:\/\/code\.sunmi\.com)\/[\w.-]+\/[\w.-]+(?:\.git)?\/?$/i.test(initialRepository.trim())
+  const createRepoInvalid = !repositoryFieldsValid(initialRepositories)
+  const visualPreview = !!initialPreviewOrigin.trim() && (!initialRepositories.backend?.repository.trim() || !!initialRepositories.frontend?.repository.trim())
+  const currentSources = project ? currentRepositorySources(project.sources, project.repositories) : []
+  const roleForms = (settings: boolean) => project && repositoryRoles.map(role => {
+    const saved = project.repositories?.[role], source = project.sources.findLast(source => source.repositoryRole === role && source.remoteCode && saved && sameSource(saved, source.remoteCode))
+    return <RemoteCodeInput key={role} settings={settings} role={role} commit={source?.remoteCode?.commit} saved={saved} disabled={disabled} onAdd={selection => action(signal => mutate(settings ? '/repository' : '/remote-code-snapshot', { ...selection, role }, signal, settings ? 'PATCH' : 'POST'))} />
+  })
   const formatTime = (value: string) => new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
   async function createProjectWithContext(signal: AbortSignal) {
-    const remoteCodeConfig = initialRepository.trim() ? {
-      repository: initialRepository.trim(),
-      ...(initialBranch.trim() ? { branch: initialBranch.trim() } : {}),
-      ...(initialDirectory.trim() ? { directory: initialDirectory.trim() } : {}),
-    } : undefined
-    let current = await request<RequirementProject>(root, signal, { title: title.trim(), description: description.trim(), modelId: selectedModel, remoteCodeConfig })
+    const repositories = configuredRepositories(initialRepositories)
+    let current = await request<RequirementProject>(root, signal, { title: title.trim(), description: description.trim(), modelId: selectedModel, ...(Object.keys(repositories).length ? { repositories } : {}) })
     const targetEndpoint = `${root}/${encodeURIComponent(current.id)}`
     const failures: string[] = []
     async function saveContext(label: string, save: () => Promise<RequirementProject>) {
@@ -405,49 +405,80 @@ function RequirementsPage({ projectId }: { projectId: string }) {
         return request(`${targetEndpoint}/sources`, signal, form)
       })
       if (initialUrl.trim()) await saveContext('参考文档链接', () => request(`${targetEndpoint}/sources`, signal, { version: current.version, url: initialUrl.trim() }))
-      if (remoteCodeConfig) await saveContext('远程仓库代码快照', () => request(`${targetEndpoint}/remote-code-snapshot`, signal, {
-        version: current.version,
-        ...remoteCodeConfig,
-      }))
+      if (readOnCreate) for (const role of repositoryRoles) if (repositories[role]) await saveContext(`${repositoryLabels[role]}代码快照`, () => request(`${targetEndpoint}/remote-code-snapshot`, signal, { version: current.version, role, ...repositories[role] }))
     } finally {
       if (!signal.aborted) navigateWithState(`/requirements/${encodeURIComponent(current.id)}`, {
-        state: failures.length ? { creationWarning: `项目已创建，部分配置未保存。请在「用户输入与证据」中补充：${failures.join('；')}` } : undefined,
+        state: failures.length ? { creationWarning: `项目已创建，以下资料未完成。请在「用户输入与证据」中重试：${failures.join('；')}` } : undefined,
       })
     }
   }
-  return <main className="requirements-workspace">
-    <div className="requirements-topbar">
-      <div className="requirements-breadcrumb">
-        <h1>需求工作区</h1>
-        <span className="requirements-crumb" aria-hidden="true">/</span>
-        <span className="requirements-crumb-current">{project ? project.title : projectId ? '加载项目中…' : '新建需求项目'}</span>
-      </div>
-      <div className="requirements-topbar-actions">
-        {auth?.authenticated && <span className="requirements-auth-pill"><span className="requirements-status-dot" data-status="completed" aria-hidden="true" />{auth.login || '已登录'}</span>}
-        <a className="requirements-new-link" href="/requirements" onClick={event => go(event, '/requirements')}><Plus size={15} />新建项目</a>
-      </div>
-    </div>
-    <div className="requirements-layout" data-history-open={historyOpen}>
-      <aside ref={historyRail} className="requirements-history-rail" aria-label="需求项目" onPointerLeave={() => { if (!historyRail.current?.contains(document.activeElement)) setHistoryOpen(false) }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setHistoryOpen(false) }} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); historyTrigger.current?.focus(); setHistoryOpen(false) } }}>
-        <button ref={historyTrigger} className="requirements-history-trigger" aria-label="项目记录" title="项目记录" aria-expanded={historyOpen} aria-controls="requirements-project-history" onPointerEnter={event => { if (event.pointerType === 'mouse') setHistoryOpen(true) }} onClick={() => setHistoryOpen(value => !value)}><PanelLeft size={16} /></button>
-        <div id="requirements-project-history" className="requirements-history" hidden={!historyOpen}>
-          <div className="requirements-history-header"><h2>项目列表</h2><span className="requirements-badge">{projects.length}</span><button disabled={busy} aria-label="刷新项目列表" title="刷新项目列表" onClick={() => run('history', async signal => { setProjects(await request<RequirementProject[]>(root, signal)); if (projectId) await refresh(signal) })}><RefreshCw size={15} /></button></div>
-          {feedback('history')}
-          {!projects.length && <p className="requirements-history-empty">暂无需求项目</p>}
-          {projects.map(item => <a key={item.id} href={`/requirements/${encodeURIComponent(item.id)}`} aria-current={projectId === item.id ? 'page' : undefined} onClick={event => go(event, `/requirements/${encodeURIComponent(item.id)}`)}>
-            <span className="requirements-status-dot" data-status={item.status} aria-hidden="true" />
-            <div><strong>{item.title}</strong><span>{statuses[item.status]} · {formatTime(item.updatedAt)}</span></div>
-          </a>)}
-        </div>
-      </aside>
-      <div className="requirements-body" aria-busy={loading}>
+  const filteredProjects = projects.filter(item => {
+    if (historyStatus !== 'all' && item.status !== historyStatus) return false
+    const keyword = historySearch.trim().toLowerCase()
+    return !keyword || item.title.toLowerCase().includes(keyword) || item.id.toLowerCase().includes(keyword)
+  })
+  const codingLink = revision ? project?.codingHandoffs?.find(link => link.revisionId === revision.id) : undefined
+  const planningLink = revision ? project?.planningHandoffs?.find(link => link.revisionId === revision.id) : undefined
+  const showDownstream = !!revision && (!!revision.confirmedAt || !!revision.designConfirmedAt || !!revision.noDesignConfirmedAt || !!codingLink || !!planningLink)
+  return <div className="workbench-shell">
+    <RecordSidebar
+      ariaLabel="需求项目"
+      heading="需求项目"
+      count={projects.length}
+      desktopCollapsed={sidebar.desktopCollapsed}
+      mobileOpen={sidebar.mobileOpen}
+      onCloseMobile={sidebar.closeMobile}
+      triggerRef={sidebar.triggerRef}
+      headerAction={<button type="button" className="record-sidebar-icon-btn" disabled={busy} aria-label="刷新项目列表" title="刷新项目列表" onClick={() => run('history', async signal => { setProjects(await request<RequirementProject[]>(root, signal)); if (projectId) await refresh(signal) })}><RefreshCw size={14} aria-hidden="true" /></button>}
+      primaryAction={<a className={!projectId ? 'is-active' : undefined} href="/requirements" onClick={event => { sidebar.closeMobile(); go(event, '/requirements') }}><Plus size={15} aria-hidden="true" />新建需求项目</a>}
+      search={historySearch}
+      onSearchChange={setHistorySearch}
+      searchLabel="搜索需求项目"
+      searchPlaceholder="搜索项目标题或编号…"
+      statusFilter={{
+        label: '需求状态筛选',
+        value: historyStatus,
+        options: [{ value: 'all', label: '全部状态' }, ...Object.entries(statuses).map(([value, label]) => ({ value, label }))],
+        onChange: setHistoryStatus,
+      }}
+      feedback={feedback('history')}
+      emptyText={projects.length ? '没有匹配的需求项目' : '暂无需求项目'}
+      hasItems={filteredProjects.length > 0}
+    >
+      {filteredProjects.map(item => <a key={item.id} className="record-card" href={`/requirements/${encodeURIComponent(item.id)}`} aria-current={projectId === item.id ? 'page' : undefined} onClick={event => { sidebar.closeMobile(); go(event, `/requirements/${encodeURIComponent(item.id)}`) }}>
+        <span className="record-card-dot" data-tone={statusTone(item.status)} aria-hidden="true" />
+        <span className="record-card-body">
+          <span className="record-card-top"><strong>{item.title}</strong><span className="record-card-id">#{item.id.slice(0, 6)}</span></span>
+          <span className="record-card-meta">{statuses[item.status]} · {formatTime(item.updatedAt)}</span>
+        </span>
+      </a>)}
+    </RecordSidebar>
+    <div className="workbench-main">
+      <WorkbenchHeader
+        moduleName="需求与设计"
+        moduleHref="/requirements"
+        onFollowHref={go}
+        currentTitle={project ? project.title : projectId ? '加载项目中…' : '新建需求项目'}
+        sidebarOpen={sidebar.isOpen}
+        onToggleSidebar={sidebar.toggleSidebar}
+        sidebarToggleRef={sidebar.triggerRef}
+        sidebarCount={projects.length}
+        relations={(codingLink || planningLink) ? <>
+          {codingLink && <a className="workbench-relation-pill" href={`/?task=${encodeURIComponent(codingLink.taskId)}`} onClick={event => go(event, `/?task=${encodeURIComponent(codingLink.taskId)}`)} title="查看此修订交接的开发任务"><Code2 size={13} aria-hidden="true" /><span>已交接开发 #{codingLink.taskId.slice(0, 6)}</span></a>}
+          {planningLink && <a className="workbench-relation-pill" href={`/planning?planning=${encodeURIComponent(planningLink.planningId)}`} onClick={event => go(event, `/planning?planning=${encodeURIComponent(planningLink.planningId)}`)} title="查看此修订派生的用例规划"><ClipboardList size={13} aria-hidden="true" /><span>已关联规划 #{planningLink.planningId.slice(0, 6)}</span></a>}
+        </> : undefined}
+        actions={projectId ? <a className="workbench-quick-action" href="/requirements" onClick={event => go(event, '/requirements')}><Plus size={14} aria-hidden="true" />新建项目</a> : undefined}
+        onError={setError}
+      />
+      <main className="requirements-workspace" aria-busy={loading || undefined}>
+        <div className="requirements-canvas">
         {error && <div className="requirements-error" role="alert"><span>{error}</span><button disabled={busy} onClick={() => run('refresh', async signal => { if (projectId) await refresh(signal); else setProjects(await request<RequirementProject[]>(root, signal)) })}><RefreshCw size={15} />重新读取</button></div>}
         {!project && feedback('overview')}
         {loading && <p className="requirements-loading-note" role="status">正在读取项目…</p>}
         {!projectId && <div className="requirements-create-shell">
           <div className="requirements-create-hero">
             <div>
-              <p className="requirements-eyebrow">REQUIREMENTS &amp; UI DESIGN</p>
+              <p className="requirements-eyebrow">STEP 01 · REQUIREMENTS &amp; UI DESIGN</p>
               <h2>新建需求项目</h2>
               <p className="requirements-card-description">基于需求原文、存量代码回溯与用户澄清，收敛业务评审版与开发规格版 PRD，并生成多状态桌面静态原型。</p>
             </div>
@@ -459,7 +490,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                 <label>项目名称<input required maxLength={200} placeholder="例如：测试计划模块支持自定义审批人与状态筛选" value={title} onChange={event => setTitle(event.target.value)} /></label>
                 <label>需求描述<textarea required rows={7} placeholder="请描述业务背景、核心用户场景、预期变更的功能点、角色权限要求及明确不做的事项…" value={description} onChange={event => setDescription(event.target.value)} /></label>
                 <div className="requirements-model-row">
-                  <div className="requirements-model"><span>Copilot 模型</span><ModelPicker label="需求项目模型" value={selectedModel} models={catalog?.models} hasImages={initialFiles.some(file => /\.(png|jpe?g|webp)$/i.test(file.name)) || !!initialPreviewOrigin.trim()} loading={!catalog && !modelError} disabled={busy || !catalog} onSelect={setModelId} /></div>
+                  <div className="requirements-model"><span>Copilot 模型</span><ModelPicker label="需求项目模型" value={selectedModel} models={catalog?.models} hasImages={initialFiles.some(file => /\.(png|jpe?g|webp)$/i.test(file.name)) || visualPreview} loading={!catalog && !modelError} disabled={busy || !catalog} onSelect={setModelId} /></div>
                   <small className="requirements-field-hint">涉及图片资料或现有系统页面截图取证时，请选择支持视觉能力的模型。</small>
                 </div>
                 {modelError && <p className="requirements-error" role="alert"><span>{modelError}</span><button type="button" onClick={() => run('models', async signal => { setCatalog(await request('/api/copilot/models', signal)); setModelError('') })}><RefreshCw size={15} />重试模型目录</button></p>}
@@ -488,13 +519,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                     </div>
                   </div>
                   <div className="requirements-subcard">
-                    <h4><GitBranch size={15} aria-hidden="true" />关联远程仓库代码快照（可选）</h4>
-                    <label>远程仓库地址<input type="url" placeholder="https://github.com/owner/repo 或 http://code.sunmi.com/team/repo.git" aria-invalid={createRepoInvalid} value={initialRepository} onChange={event => setInitialRepository(event.target.value)} /></label>
-                    {createRepoInvalid && <p className="requirements-error" role="alert">请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址</p>}
-                    <div className="requirements-inline-fields">
-                      <label>分支（可选）<input placeholder="默认分支" value={initialBranch} onChange={event => setInitialBranch(event.target.value)} /></label>
-                      <label>相关模块目录（建议较大仓库填写）<input placeholder="如 src/pages/TestPlan" value={initialDirectory} onChange={event => setInitialDirectory(event.target.value)} /></label>
-                    </div>
+                    <h4><GitBranch size={15} aria-hidden="true" />代码仓库（可选）</h4>
+                    {repositoryRoles.map(role => <RepositoryFields key={role} role={role} config={initialRepositories[role]} onChange={config => setInitialRepositories(previous => ({ ...previous, [role]: config }))} />)}
+                    <label className="repository-read-option"><input type="checkbox" checked={readOnCreate} onChange={event => setReadOnCreate(event.target.checked)} />创建时同时读取已填写仓库的快照</label>
                   </div>
                 </div>
               </details>
@@ -531,6 +558,21 @@ function RequirementsPage({ projectId }: { projectId: string }) {
             {unresolved.length > 0 && <div className="requirements-attention" role="status"><Info size={16} aria-hidden="true" /><div><strong>需要你补充 {unresolved.length} 个问题</strong><p>填写答案后，继续按现有流程分析或生成 PRD。</p></div><button type="button" onClick={() => changeSection('decisions', true)}>去填写答案</button></div>}
             {prdResumeReady && <p className="requirements-resume-banner" role="status"><Check size={15} aria-hidden="true" /><span>PRD 澄清答案已保存，可继续生成 PRD，无需重新分析。</span></p>}
             {feedback('overview')}{taskFeedback}
+            {revisionId && !revision && <p role="alert">指定的设计修订不存在。<button onClick={() => setRevisionId('')}>查看当前修订</button></p>}
+            {showDownstream && revision && <div className="requirements-downstream-bar">
+              <CodingHandoff key={JSON.stringify([revision.id, project.remoteCodeConfig, project.repositories])} project={project} revision={revision} models={catalog?.models} disabled={disabled || !analyzed || !currentPrd || !!unresolved.length} load={signal => request(`${endpoint}/coding?revision=${encodeURIComponent(revision.id)}`, signal)} start={async fields => {
+                const signal = scope.current!.signal
+                try { return await request<RequirementCodingResult>(`${endpoint}/coding`, signal, { version: project.version, ...fields }) }
+                finally { if (!signal.aborted) await refresh(signal).catch(() => {}) }
+              }} />
+              {revision.confirmedAt && <div className="requirements-testing-handoff">
+                <div><strong><ClipboardList size={15} aria-hidden="true" />测试规划交接</strong><small>基于已确认 PRD 生成或查看独立测试用例规划</small></div>
+                {planningLink ? <a href={`/planning?planning=${encodeURIComponent(planningLink.planningId)}`}>继续用例设计</a> : <button type="button" disabled={disabled || historical || !analyzed || !currentPrd || !!unresolved.length} onClick={() => void action(async signal => {
+                  const draft = await request<{ id: string }>(`${endpoint}/planning`, signal, { version: project.version, revisionId: revision.id })
+                  if (!signal.aborted) navigate(`/planning?planning=${encodeURIComponent(draft.id)}`)
+                })}><FileText size={16} />设计测试用例</button>}
+              </div>}
+            </div>}
             {loginInteraction && <div className="requirements-login-banner">
               <p role="status">等待人工登录 · {loginInteraction.origin} · 截止 {new Date(loginInteraction.expiresAt).toLocaleTimeString()}</p>
               <button ref={loginTrigger} type="button" onClick={() => setLoginPromptOpen(true)}><Play size={15} />处理登录请求</button>
@@ -583,17 +625,20 @@ function RequirementsPage({ projectId }: { projectId: string }) {
             <div className="requirements-input-grid"><div>
           <section className="requirements-card" aria-label="需求资料"><div className="requirements-card-heading"><h3><FolderOpen size={16} aria-hidden="true" />原始资料</h3><span className="requirements-badge">用户输入 · {project.sources.length}</span></div>
             {!project.sources.length && <p className="requirements-empty">暂无补充资料，可添加文件、链接或已有项目代码。</p>}
-            {project.sources.length > 0 && <ul className="requirements-source-list" aria-label="原始资料列表" tabIndex={0}>{project.sources.map(source => <li key={source.id}>{source.kind === 'url' ? <Globe size={17} aria-hidden="true" /> : <FileText size={17} aria-hidden="true" />}<div><strong>{source.name}</strong><p>{source.kind === 'file' && source.name === 'existing-project-code.md' ? '代码快照（只读） · ' : ''}{source.kind === 'file' ? `${source.sizeBytes} B` : source.url}</p>{source.remoteCode && <><p>仓库地址：{source.remoteCode.repository}</p><p>分支：{source.remoteCode.branch || '默认分支'} · 模块目录：{source.remoteCode.directory || '仓库根目录'}</p></>}<details><summary>来源标识</summary><small>{source.id}</small>{source.remoteCode && <p>提交：{source.remoteCode.commit}</p>}</details></div><span className="requirements-badge">{source.kind === 'file' ? '文件' : '链接'}</span></li>)}</ul>}
+            {project.sources.length > 0 && <ul className="requirements-source-list" aria-label="原始资料列表" tabIndex={0}>{project.sources.map(source => <li key={source.id}>{source.kind === 'url' ? <Globe size={17} aria-hidden="true" /> : <FileText size={17} aria-hidden="true" />}<div><strong>{source.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码快照 · ${currentSources.includes(source) ? '当前' : '历史'}` : source.name}</strong><p>{source.kind === 'file' && source.name === 'existing-project-code.md' ? '代码快照（只读） · ' : ''}{source.kind === 'file' ? `${source.sizeBytes} B` : source.url}</p>{source.remoteCode && <><p>仓库地址：{source.remoteCode.repository}</p><p>分支：{source.remoteCode.branch || '默认分支'} · 模块目录：{source.remoteCode.directory || '仓库根目录'}</p></>}<details><summary>来源标识</summary><small>{source.id}</small>{source.remoteCode && <p>提交：{source.remoteCode.commit}</p>}</details></div><span className="requirements-badge">{source.kind === 'file' ? '文件' : '链接'}</span></li>)}</ul>}
             <details className="requirements-source-additions"><summary><Upload size={15} aria-hidden="true" />补充文件与链接<ChevronDown size={14} aria-hidden="true" /></summary>
             <form onSubmit={event => { event.preventDefault(); run('upload', async signal => { const form = new FormData(); form.set('version', String(project.version)); files.forEach(file => form.append('files', file)); try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught } await refresh(signal); setFiles([]); if (fileInput.current) fileInput.current.value = '' }) }}><fieldset disabled={disabled}><label className={`requirements-upload-drop${files.length ? ' has-file' : ''}`}><span>补充文件</span><input ref={fileInput} type="file" multiple aria-label="补充文件" onChange={event => setFiles(Array.from(event.target.files || []))} /><strong aria-hidden="true">{files.length ? `已选 ${files.length} 个文件` : '选择要上传的资料文件'}</strong><small aria-hidden="true">单次最多 7 个文件 · 累计上限 30 MiB</small></label>{files.length > 0 && <ul className="requirements-file-pills">{files.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span></li>)}</ul>}<button disabled={!files.length}><Upload size={15} />上传资料</button></fieldset></form>
             <form onSubmit={event => { event.preventDefault(); run('link', async signal => { await mutate('/sources', { url: url.trim() }, signal); setUrl('') }) }}><fieldset disabled={disabled}><label>补充链接<input type="url" placeholder="https://example.com/requirement" required value={url} onChange={event => setUrl(event.target.value)} /></label><button disabled={!/^https?:\/\//i.test(url.trim())}><Plus size={15} />添加链接</button></fieldset></form>
             </details>
             {feedback('sources')}
             {project.remoteCodeConfig && <p className="requirements-prewrap" style={{ overflowWrap: 'anywhere' }}>已保存的仓库配置：{project.remoteCodeConfig.repository} · {project.remoteCodeConfig.branch || '默认分支'} · {project.remoteCodeConfig.directory || '仓库根目录'}</p>}
+            {repositoryRoles.map(role => { const config = project.repositories?.[role]; return config && <p key={role} className="repo-access-note">{repositoryLabels[role]}仓库：{config.repository} · {config.branch || '默认分支'} · {config.directory || '仓库根目录'}</p> })}
             <details className="requirements-source-additions"><summary><FolderOpen size={15} aria-hidden="true" />添加已有项目代码<ChevronDown size={14} aria-hidden="true" /></summary>
               <div className="requirements-code-stack">
                 <CodeDirectoryInput disabled={disabled} onAdd={selection => action(async signal => { const snapshot = await readCodeSnapshot(selection, signal); await mutate('/code-snapshot', { files: snapshot }, signal); await refresh(signal) })} />
-                <RemoteCodeInput saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/remote-code-snapshot', { ...selection }, signal))} />
+                {roleForms(false)}
+                {!project.repositories && <RemoteCodeInput saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/remote-code-snapshot', { ...selection }, signal))} />}
+                <details className="requirements-repo-settings"><summary><GitBranch size={14} aria-hidden="true" />仅保存项目仓库默认配置（不拉取快照）<ChevronDown size={14} aria-hidden="true" /></summary><div className="requirements-code-stack">{roleForms(true)}{project.remoteCodeConfig && <RemoteCodeInput settings saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/repository', { ...selection }, signal, 'PATCH'))} />}</div></details>
               </div>
             </details>
           </section>
@@ -612,7 +657,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
           </div><section className="requirements-card requirements-evidence" aria-label="资料证据"><div className="requirements-card-heading"><h3><FileText size={16} aria-hidden="true" />系统提取证据</h3><span className="requirements-badge">只读依据</span></div><p className="requirements-card-description">系统整理的摘要与局限，不等同于用户原始输入或运行验证。</p>
             {runningJob?.stage === 'analyze' && taskFeedback}
             {!project.evidence.length && <p className="requirements-empty">{runningJob?.stage === 'analyze' ? '资料分析完成后，证据摘要会更新在此处。' : '分析需求后，在此查看资料摘要及其局限。'}</p>}
-            {project.evidence.map((item, index) => <article className="requirements-evidence-item" key={`${item.sourceId}:${index}`}><h4>{project.sources.find(source => source.id === item.sourceId)?.name || item.sourceId}</h4><p className="requirements-prewrap">{item.summary}</p><p className="requirements-limitations">局限：{item.limitations || '未记录'}</p></article>)}
+            {project.evidence.map(item => { const source = project.sources.find(source => source.id === item.sourceId); return <article className="requirements-evidence-item" key={item.sourceId}><h4>{source?.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码证据` : source?.name || item.sourceId}</h4>{source?.repositoryRole && <small className="repo-access-note">{source.remoteCode?.repository} · {source.remoteCode?.commit}</small>}<p className="requirements-prewrap">{item.summary}</p>{item.references?.map((reference, index) => <details key={index}><summary>{reference.path}</summary><pre className="requirements-prewrap">{reference.quote}</pre></details>)}<p className="requirements-limitations">局限：{item.limitations || '未记录'}</p></article> })}
             <SystemPageEvidence anchors={project.sourceAnchors ?? []} revision={revision} revisionNumber={revision ? project.revisions.indexOf(revision) + 1 : 0} historical={historical} endpoint={endpoint}>
               {!historical && !revision?.capturePlan?.sourceFallback?.images?.length && <button type="button" disabled={disabled || !analyzed || !currentPrd || !!unresolved.length || !project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md')} onClick={() => job('reconstruct')}><Layers size={15} aria-hidden="true" />生成现状复刻图</button>}
               {(!evidenceJob || operation?.state === 'pending' || operation?.state === 'error') && !historical && feedback('reconstruction')}
@@ -664,7 +709,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                 {historical && <span className="requirements-badge" data-tone="amber" role="status">历史修订 · 只读</span>}
                 {revision.capturePlan?.sourceFallback && <span className="requirements-badge" data-tone="amber">基于源码复刻 · 真实运行态未验证</span>}
                 <span className="requirements-badge" data-confirmed={!!revision.confirmedAt || undefined}>PRD：{revision.confirmedAt ? '已确认' : '未确认'}</span>
-                <span className="requirements-badge" data-confirmed={!!revision.designConfirmedAt || undefined}>设计：{revision.designConfirmedAt ? '已确认' : '未确认'}</span>
+                <span className="requirements-badge" data-confirmed={!!(revision.designConfirmedAt || revision.noDesignConfirmedAt) || undefined}>设计：{revision.noDesignConfirmedAt ? '已确认无需界面' : revision.designConfirmedAt ? '已确认' : '未确认'}</span>
                 <details className="requirements-scope-disclosure"><summary>验证边界说明</summary><p className="requirements-limitations">验证范围：仅静态页面、映射与截图检查；未验证业务交互、接口或端到端流程。确认设计不代表交互验收通过，HTML 导出也是静态截图原型。</p></details>
                 <button ref={reviewTrigger} data-review-toggle type="button" disabled={editing} onClick={() => setWideReview(true)}><Maximize2 size={15} />宽屏评审</button>
               </div>
@@ -697,13 +742,12 @@ function RequirementsPage({ projectId }: { projectId: string }) {
           </section>}
           </section>
           <section id="requirements-panel-activity" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-activity" hidden={activeSection !== 'activity'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>任务记录</h2><p>阶段执行结果与过程日志分开查看；运行进度、错误及登录请求仍在顶部提示。</p></header>
-            {taskFeedback}
-            <div className="requirements-activity-grid"><section className="requirements-card" aria-label="阶段任务"><div className="requirements-card-heading"><h3>阶段任务 · {project.jobs.length}</h3><span className="requirements-badge">执行历史</span></div>{!project.jobs.length && <p className="requirements-empty">暂无执行任务。</p>}<ul className="requirements-job-list">{project.jobs.map(item => <li key={item.id}><div><strong>{stages[item.stage]}</strong><time dateTime={item.startedAt}>{new Date(item.startedAt).toLocaleString()}{item.endedAt ? ` → ${formatTime(item.endedAt)}` : ''}</time>{item.error && <p className="requirements-error">{item.error}</p>}</div><span className="requirements-status-pill" data-status={item.status === 'succeeded' ? 'completed' : item.status}>{jobStatuses[item.status]}</span></li>)}</ul></section>
-            <section className="requirements-card" aria-label="进度时间线"><div className="requirements-card-heading"><h3>进度时间线</h3><span className="requirements-badge">{project.events.length} 条</span></div>{!project.events.length && <p className="requirements-empty">暂无进度记录。</p>}<ol className="requirements-event-list">{project.events.map(item => <li key={item.id}><time dateTime={item.at}>{new Date(item.at).toLocaleString()}</time><p>{item.text}</p></li>)}</ol></section></div>
+            <header className="requirements-zone-heading"><h2>任务记录</h2></header>
+            <RequirementActivity project={project} active={activeSection === 'activity'} load={(jobId, after, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace${after ? `?after=${encodeURIComponent(after)}` : ''}`, signal)} loadReply={(jobId, entryId, offset, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace/${encodeURIComponent(entryId)}?offset=${offset}`, signal)} />
           </section>
         </>}
-      </div>
+        </div>
+      </main>
     </div>
-  </main>
+  </div>
 }

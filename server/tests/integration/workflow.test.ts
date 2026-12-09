@@ -8,6 +8,30 @@ import type { CodingTask } from '../../../shared/task.js'
 import { changedFiles, fileDiff } from '../../git/changes.js'
 import { run, validateRepository } from '../../git/git.js'
 import { TaskStore, TaskStorageError } from '../../tasks/store.js'
+import { finishCodingPublication } from '../../tasks/delivery.js'
+
+test('coding delivery completes with a pushed or local result for new and legacy tasks', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'code-flow-delivery-'))
+  try {
+    const store = new TaskStore(join(directory, 'tasks.json'))
+    const at = new Date().toISOString()
+    for (const workflow of ['coding-delivery-v1', undefined] as const) {
+      for (const mode of ['push', 'local']) {
+        const id = `${workflow ?? 'legacy'}-${mode}`
+        const task: CodingTask = { id, workflow, repository: 'https://github.com/owner/repo', instruction: 'Deliver', prdName: 'prd.md', designNames: [], status: 'PUBLISH_PENDING', createdAt: at, updatedAt: at, entries: [] }
+        store.create(task)
+        const publication = { files: [], snapshot: '', ...(mode === 'push' ? { pushedAt: at, commit: 'a'.repeat(40) } : { skipped: true }) }
+        await finishCodingPublication(store, task, publication)
+        const saved = store.committed(id)
+        assert.equal(saved?.status, 'SUCCESS')
+        assert.equal(saved?.workflow, workflow)
+        assert.deepEqual(saved?.publication, publication)
+        assert.match(saved?.entries.at(-1)?.text ?? '', /^编码已完成/)
+        assert.equal(saved?.testExecutionPlan, undefined)
+      }
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
 
 test('only approved GitHub and internal Git repository URLs are accepted', () => {
   assert.equal(validateRepository('https://github.com/owner/repo.git'), 'https://github.com/owner/repo.git')

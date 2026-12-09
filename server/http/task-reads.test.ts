@@ -3,6 +3,41 @@ import { test } from 'node:test'
 import express from 'express'
 import type { CodingTask } from '../../shared/task.js'
 import { registerTaskReads } from './task-reads.js'
+import { registerTaskCreation } from './task-creation.js'
+import { TaskStore } from '../tasks/store.js'
+import { CodingLaunchGate } from '../requirements/coding-handoff.js'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('direct multipart coding accepts backend-only, dual and legacy inputs; no unauthorized or mixed plan gets dispatched', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'coding-upload-')), store = new TaskStore(join(root, 'tasks.json')), app = express()
+  const backend = { role: 'backend', repository: 'https://github.com/example/api', directory: 'service', writable: true }, frontend = { role: 'frontend', repository: 'https://github.com/example/web', directory: 'client', writable: false }
+  const dispatches: { task: CodingTask; prd: string }[] = [], lookedUp: string[] = []
+  registerTaskCreation(app, { root, store, gate: new CodingLaunchGate(), configured: () => true, authenticate: async request => request.get('owner') ? { ownerId: 7, token: 'fixture' } : undefined,
+    head: async input => { lookedUp.push(input.repository); return (input.directory === 'service' ? 'b' : 'a').repeat(40) }, dispatch: (task, prd) => { dispatches.push({ task, prd }) },
+  })
+  const server = app.listen(0, '127.0.0.1')
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve)); const address = server.address(); assert.ok(address && typeof address !== 'string')
+    const submit = (fields: Record<string, unknown>, authenticated = true) => {
+      const form = new FormData(); form.set('prd', new Blob(['Implement order rules']), 'order.md'); form.set('instruction', 'Update order rules'); form.set('modelId', 'auto')
+      for (const [key, value] of Object.entries(fields)) form.set(key, typeof value === 'string' ? value : JSON.stringify(value))
+      return fetch(`http://127.0.0.1:${address.port}/api/tasks`, { method: 'POST', body: form, headers: authenticated ? { owner: '7' } : {} })
+    }
+    assert.equal((await submit({ repositories: [backend] }, false)).status, 401)
+    for (const invalid of [{ repositories: [backend], branch: '' }, { repositories: [frontend] }, { repositories: [backend, backend] }, { repositories: [{ ...backend, role: 'other' }] }, { repositories: [{ ...backend, directory: '../service' }] }]) assert.equal((await submit(invalid)).status, 400)
+    assert.deepEqual(dispatches, []); assert.deepEqual(lookedUp, [])
+    for (const fields of [{ repositories: [backend] }, { repositories: [frontend, backend] }, { repository: backend.repository }]) {
+      const response = await submit(fields); assert.equal(response.status, 201); const task: CodingTask = await response.json()
+      assert.equal(task.repository, backend.repository); assert.equal(task.workflow, 'coding-delivery-v1'); assert.equal(task.ownerId, 7)
+      const expected = fields.repositories?.map(item => ({ ...item, baseCommit: (item.role === 'backend' ? 'b' : 'a').repeat(40), designCommits: [] }))
+      assert.deepEqual(task.repositoryTargets, expected); assert.deepEqual(dispatches.at(-1)!.task.repositoryTargets, expected); assert.equal(await readFile(dispatches.at(-1)!.prd, 'utf8'), 'Implement order rules')
+      assert.equal((await submit(fields)).status, 409); store.update(task.id, { status: 'SUCCESS' }); await store.flush()
+    }
+    assert.equal(dispatches.length, 3); assert.deepEqual(lookedUp, [backend.repository, frontend.repository, backend.repository])
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }) }
+})
 
 test('paged task reads authorize detail/history without loading full worker state', async () => {
   const task: CodingTask = { id: 'cold', ownerId: 7, repository: 'repo', instruction: 'goal', prdName: 'prd', designNames: [], status: 'REVIEW', createdAt: '', updatedAt: '', entries: [{ at: '', kind: 'info', text: 'secret history' }] }

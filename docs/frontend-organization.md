@@ -10,11 +10,12 @@ src/
   app/
     AppRouter.tsx             # 页面路由、懒加载与加载状态
     navigation.ts             # 供业务操作使用的导航上下文
-  components/                 # 共享筛选器、模型选择器、FeatureMenu 功能菜单
+  components/                 # 共享筛选器、模型选择、FeatureMenu、WorkbenchHeader、RecordSidebar
   features/
     auth/                     # 登录界面、认证上下文与会话状态
-    coding/                   # 编码工作区、任务历史、对话、文件与发布
-    automation/               # 自动化任务看板及执行详情
+    requirements/             # 需求与设计工作区、取证、澄清、PRD/原型审阅与下游交接
+    coding/                   # 代码开发工作区、任务历史、宽幅差异、逐仓发布与对话
+    automation/               # 归档的历史编码自测看板及只读执行详情
     testing/
       TestingWorkspace.tsx    # 独立规划与执行工作区
       planning/               # 规划用例、编辑、审查范围、进度及问答
@@ -36,7 +37,7 @@ src/
 - 使用明确的相对导入，兼容 Vite、TypeScript 和现有 Node/tsx 测试；不增加只有浏览器打包器认识的路径别名，也不增加无必要的桶导出文件。
 - 共享样式从浏览器入口导入，保持当前层叠顺序。可被 Node 渲染测试导入的组件不直接导入 CSS。此次不重写 CSS 选择器或改变既有视觉语言。
 - 路由保持按工作区懒加载。新增页面应在 `app/AppRouter.tsx` 注册，认证状态保持在路由页面之外。
-- `FeatureMenu` 由路由外层共享布局持有，统一提供编码工作流、用例规划、用例执行和自动化任务入口。模块页面保留自己的记录列表与操作，不再重复放置功能菜单；窄屏收为带悬停及键盘焦点提示的图标栏。布局样式集中在 `styles/layout.css`。
+- `FeatureMenu` 由路由外层共享布局持有，按研发闭环顺序提供「需求与设计、代码开发、用例规划、用例执行」及底部归档「历史自测」入口；窄屏收为带悬停及键盘焦点提示的图标栏。四个核心工作区统一复用 `WorkbenchHeader`（面包屑、上下游关联徽章、服务连接状态及 GitHub 直接退出登录）和 `RecordSidebar`（搜索、`FilterSelect` 状态筛选、桌面端默认展开可折叠、移动端抽屉）。布局样式集中在 `styles/layout.css`。
 
 现有大型工作区组件暂时保留，以便本次迁移可独立验证；后续拆分表单、数据请求或执行逻辑时，应按具体行为逐步进行，不把文件移动与业务重构混在一起。
 

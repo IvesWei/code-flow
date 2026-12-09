@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,9 +8,56 @@ import { test } from 'node:test'
 import express from 'express'
 import { JsonRequirementRepository } from '../requirements/repository.js'
 import { RequirementService } from '../requirements/service.js'
+import { CodingLaunchGate, RequirementCodingHandoff } from '../requirements/coding-handoff.js'
+import { TaskStore } from '../tasks/store.js'
 import { registerRequirementsRoutes } from './requirements.js'
+import { registerTaskReads } from './task-reads.js'
+import { DesignHandoff } from '../testing/design-handoff.js'
+import { JsonTestingRepository } from '../testing/repository.js'
 import { dualPrdFixture } from '../tests/fixtures/dual-prd.js'
 import { unzipSync } from 'fflate'
+
+test('job trace HTTP isolates repeated attempts, pages visible audit records and binds platform progress without exposing private inputs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'requirements-job-trace-')), repository = new JsonRequirementRepository(root)
+  await repository.verify()
+  let attempt = 0
+  const service = new RequirementService(repository, root, { model: { generate: async (_stage, _project, context) => {
+    const run = ++attempt, conversationId = randomUUID(), createdAt = new Date().toISOString()
+    const record = (kind: string, body: Record<string, unknown>) => context.recordConversation({ kind, body, conversationId, createdAt, sequence: 1, requestIndex: 1 })
+    await context.onProgress(`Progress ${run}`)
+    await record('request', { prompt: 'PRIVATE_PROMPT' }); await record('attachment.chunk', { content: 'PRIVATE_ATTACHMENT' })
+    for (let index = 0; index < (run === 1 ? 81 : 1); index++) await record('assistant.message', { content: run === 1 && index === 0 ? '\u{20000}'.repeat(4000) + '历史回复末尾' : `Answer ${run}:${index}`, reasoningText: 'PRIVATE_REASONING' })
+    return { evidence: [], questions: [] }
+  } } })
+  const app = express()
+  registerRequirementsRoutes(app, repository, { root, service, authenticate: async request => ({ ownerId: Number(request.get('x-owner') ?? 7), token: 'fake' }) })
+  const server = app.listen(0, '127.0.0.1')
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve))
+    let project = await service.create(7, { title: 'Trace', description: 'Two attempts', modelId: 'auto' }, 'fake')
+    for (let run = 0; run < 2; run++) {
+      await service.launch(7, project.id, { expectedVersion: project.version, stage: 'analyze' }, 'fake'); await service.wait(project.id)
+      project = await service.detail(7, project.id)
+    }
+    const [first, second] = project.jobs, base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/requirements/projects/${project.id}/jobs`
+    const read = (id: string, query = '', owner = 7) => fetch(`${base}/${id}/trace${query}`, { headers: { 'x-owner': String(owner) } })
+    assert.deepEqual(project.events.filter(event => event.text.startsWith('Progress')).map(event => event.jobId), [first.id, second.id])
+    const response = await read(first.id); assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store')
+    const start = await response.json(); assert.equal(start.entries.length, 80); assert.equal(start.hasMore, true)
+    const message = start.entries[1]; assert.equal(message.truncated, true); assert.equal([...message.detail].length, 4000)
+    const replyUrl = (job: string, entry: string, offset = '4000') => `${base}/${job}/trace/${encodeURIComponent(entry)}?offset=${offset}`
+    assert.deepEqual(await (await fetch(replyUrl(first.id, message.id))).json(), { text: '历史回复末尾' })
+    assert.equal((await fetch(replyUrl(second.id, message.id))).status, 404); assert.equal((await fetch(replyUrl(first.id, start.entries[0].id))).status, 404)
+    assert.equal((await fetch(replyUrl(first.id, message.id), { headers: { 'x-owner': '8' } })).status, 404)
+    assert.equal((await fetch(replyUrl(first.id, message.id, '-1'))).status, 400)
+    const end = await (await read(first.id, `?after=${encodeURIComponent(start.cursor)}`)).json()
+    assert.deepEqual(end.entries.map((entry: { detail: string }) => entry.detail), ['Answer 1:79', 'Answer 1:80']); assert.equal(end.hasMore, false)
+    const other = await (await read(second.id)).json(); assert.equal(other.entries.length, 2); assert.equal(other.entries[1].detail, 'Answer 2:0')
+    assert.doesNotMatch(JSON.stringify([start, end, other]), /PRIVATE_/); assert.doesNotMatch(JSON.stringify(project), /Answer [12]:|PRIVATE_/)
+    assert.equal((await read(first.id, '?after=bad')).status, 400); assert.equal((await read(first.id, '?owner=7')).status, 400)
+    assert.equal((await read(first.id, '', 8)).status, 404); assert.equal((await read(first.id, '', 0)).status, 401); assert.equal((await read(randomUUID())).status, 404)
+  } finally { await service.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }) }
+})
 
 test('preview HTTP accepts concrete business entries with CAS and rejects foreign or sensitive contexts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'requirements-entry-http-'))
@@ -45,11 +93,76 @@ test('preview HTTP accepts concrete business entries with CAS and rejects foreig
   } finally { await service.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }) }
 })
 
+const auditPrd = { title: '审计记录', summary: '内部范围', blocks: [{ id: 'B1', title: '审计', content: '内部页面', requirementIds: ['R1'], sourceIds: [] }], requirements: [{ id: 'R1', title: '记录审计', description: '保存审计事件', nonVisualReason: '仅处理后台审计事件，没有交互页面', sourceIds: [], acceptance: [{ id: 'A1', text: '审计事件已记录' }] }] }
+
+test('coding handoff HTTP reuses project settings, reports a reservation without a task and links an explicit retry to the exact revision', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'requirements-handoff-http-'))
+  const repository = new JsonRequirementRepository(root)
+  await repository.verify()
+  const service = new RequirementService(repository, root, { model: { generate: async stage => stage === 'analyze' ? { evidence: [], questions: [] } : { prd: dualPrdFixture(auditPrd) } } })
+  const tasks = new TaskStore(join(root, 'tasks.json'))
+  const commit = 'a'.repeat(40), dispatched: string[] = []
+  const testing = new JsonTestingRepository(root), design = new DesignHandoff(testing, root)
+  const coding = new RequirementCodingHandoff(root, tasks, new CodingLaunchGate(), task => { dispatched.push(task.id) }, async () => commit)
+  const owner = (request: express.Request) => Number(request.get('x-owner') ?? 7)
+  const app = express(); app.use(express.json())
+  registerRequirementsRoutes(app, repository, { root, service, coding, design, authenticate: async request => ({ ownerId: owner(request), token: 'fixture' }) })
+  registerTaskReads(app, tasks, owner)
+  const server = app.listen(0, '127.0.0.1')
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve))
+    const api = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`
+    let project = await service.create(7, { title: 'Audit', description: 'Record changes', modelId: 'auto' }, 'fixture')
+    const url = `${api}/requirements/projects/${project.id}`
+    const send = (path: string, method: string, body: unknown) => fetch(`${url}/${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    const settings = { repository: 'https://github.com/example/audit', branch: 'main', directory: 'src' }
+    const configured = await send('repository', 'PATCH', { version: project.version, ...settings })
+    assert.equal(configured.status, 200); project = await configured.json()
+    assert.deepEqual(project.remoteCodeConfig, settings)
+    for (const stage of ['analyze', 'prd']) {
+      await service.launch(7, project.id, { expectedVersion: project.version, stage }, 'fixture'); await service.wait(project.id)
+      project = await service.detail(7, project.id)
+    }
+    const planningBody = () => ({ version: project.version, revisionId: project.revisions[0].id })
+    assert.equal((await send('planning', 'POST', planningBody())).status, 409)
+    project = await service.confirm(7, project.id, { expectedVersion: project.version, target: 'prd' })
+    const original = planningBody(), draft = await send('planning', 'POST', original)
+    assert.equal(draft.status, 201)
+    const link = await draft.json()
+    assert.deepEqual(await (await send('planning', 'POST', original)).json(), link)
+    const stored = await testing.get('project', link.id, 7)
+    assert.equal(stored?.status, 'draft'); assert.match(stored!.input.requirements, /审计事件已记录/)
+    assert.equal(await testing.get('project', link.id, 8), undefined); assert.deepEqual(dispatched, [])
+    project = await service.detail(7, project.id)
+    project = await service.confirm(7, project.id, { expectedVersion: project.version, target: 'no-design' })
+    const revisionId = project.revisions[0].id, lookup = `${url}/coding?revision=${revisionId}`
+    assert.deepEqual(await (await fetch(lookup)).json(), { task: null })
+    assert.equal((await fetch(lookup, { headers: { 'x-owner': '8' } })).status, 404)
+    context.mock.method(tasks, 'create', () => { throw new Error('interrupted task write') }, { times: 1 })
+    assert.equal((await send('coding', 'POST', { version: project.version, revisionId })).status, 503)
+    project = await (await fetch(url)).json()
+    const reserved = project.codingHandoffs?.[0]; assert.ok(reserved); assert.equal(reserved.revisionId, revisionId)
+    assert.deepEqual(await (await fetch(lookup)).json(), { task: null }); assert.deepEqual(dispatched, [])
+    const body = { version: project.version, revisionId }, task = { id: reserved.taskId, status: 'QUEUED', baseCommit: commit }
+    const created = await send('coding', 'POST', body)
+    assert.equal(created.status, 201); assert.deepEqual(await created.json(), { kind: 'task', task, created: true })
+    const repeated = await send('coding', 'POST', body)
+    assert.equal(repeated.status, 200); assert.deepEqual(await repeated.json(), { kind: 'task', task, created: false })
+    assert.deepEqual(await (await fetch(lookup)).json(), { task }); assert.deepEqual(dispatched, [task.id])
+    const detailUrl = `${api}/tasks/${task.id}`
+    const detail = await (await fetch(detailUrl)).json()
+    assert.equal(detail.repository, settings.repository); assert.equal(detail.branch, settings.branch)
+    assert.equal(detail.requirementOrigin.projectId, project.id); assert.equal(detail.requirementOrigin.revisionId, revisionId)
+    assert.equal(detail.requirementOrigin.baseCommit, commit); assert.equal(detail.requirementOrigin.directory, settings.directory)
+    assert.equal((await fetch(detailUrl, { headers: { 'x-owner': '8' } })).status, 404)
+  } finally { await service.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true, force: true }) }
+})
+
 test('dual PRD HTTP persists both editions, rejects downgrade, and exports an owned two-Word ZIP', async () => {
   const root = await mkdtemp(join(tmpdir(), 'requirements-dual-http-'))
   const repository = new JsonRequirementRepository(root)
   await repository.verify()
-  const legacy = { title: '审计记录', summary: '内部范围', blocks: [{ id: 'B1', title: '审计', content: '内部页面', requirementIds: ['R1'], sourceIds: [] }], requirements: [{ id: 'R1', title: '记录审计', description: '保存审计事件', nonVisualReason: '仅处理后台审计事件，没有交互页面', sourceIds: [], acceptance: [{ id: 'A1', text: '审计事件已记录' }] }] }
+  const legacy = auditPrd
   const prd = dualPrdFixture(legacy)
   const service = new RequirementService(repository, root, { model: { generate: async (stage, project) => stage === 'analyze' ? { evidence: project.sources.map(source => ({ sourceId: source.id, summary: 'Read supplied facts', limitations: 'Isolated fake model' })), questions: [] } : { prd } } })
   const app = express()

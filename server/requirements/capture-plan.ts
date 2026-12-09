@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto'
 import type { RequirementCapturePlan, RequirementProject, RequirementRevision, RequirementScopeBlock, RequirementScopeCheckpoint, StructuredPrd } from '../../shared/requirements.js'
 import { RequirementOutputError, validateCaptureMappingPages, validatePrd } from './validation.js'
 import { jsonDigest } from '../storage/json-digest.js'
+import { currentRepositorySources } from '../../shared/code-repositories.js'
 
 export const sourceFallbackCodes: ReadonlySet<string> = new Set(['PAGE_CAPTURE_TARGET', 'PAGE_CAPTURE_FIELDS', 'PAGE_CAPTURE_NOT_READY', 'PAGE_CAPTURE_HTTP', 'PAGE_CAPTURE_LOGIN', 'PAGE_CAPTURE_RESOURCES', 'PAGE_CAPTURE_BLANK', 'PAGE_CAPTURE_LOAD', 'PAGE_CAPTURE_REDIRECT', 'PAGE_CAPTURE_BROWSER'])
 
 function captureInput(project: RequirementProject, prd: StructuredPrd, blocks: RequirementScopeBlock[] | undefined, policy: string) {
   return {
     policy, preview: project.preview, prd,
-    sources: project.sources.map(source => ({ id: source.id, sha256: source.sha256 })),
+    sources: currentRepositorySources(project.sources, project.repositories).map(source => ({ id: source.id, sha256: source.sha256 })),
     ...(blocks ? { blocks, description: project.description, decisions: project.decisions } : {}),
   }
 }
@@ -100,7 +101,7 @@ export function validateCapturePlan(value: unknown, prd: StructuredPrd, pages: R
 export function scopeFingerprint(project: RequirementProject): string {
   return jsonDigest({
     policy: 'functional-scope-checkpoint-v1', title: project.title, description: project.description,
-    sources: project.sources, evidence: project.evidence,
+    sources: currentRepositorySources(project.sources, project.repositories), evidence: project.evidence,
     decisions: project.decisions.filter(decision => !decision.question.capture),
   })
 }

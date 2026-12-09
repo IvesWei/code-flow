@@ -13,12 +13,12 @@ layout decisions are local engineering/design choices, not claimed dataset recom
 
 ## Layout
 
-- Keep the required leftmost feature menu, separate from each module's record history.
-- Use one Code/Flow brand in the global rail, not repeated in the coding record sidebar.
-- Desktop global rail: 192px; coding record pane: 208px; remaining space belongs to content.
+- Keep the leftmost feature rail ordered along the delivery workflow (`需求与设计 → 代码开发 → 用例规划 → 用例执行`) with archived `历史自测` separated at the bottom.
+- Use one Code/Flow brand in the global rail, paired with a unified `WorkbenchHeader` (breadcrumbs, upstream/downstream badges, service status, direct logout) and `RecordSidebar` (search + `FilterSelect` status filter).
+- Desktop global rail: 196px; secondary record sidebar: 236px (expanded by default, one-click collapsible); remaining space belongs to content.
 - At 1200px and below, the global rail becomes 68px icon navigation; at 700px it becomes 52px.
-- At 700px and below, coding records move above the content. Keep controls at least 44px tall where practical.
-- New task uses an unframed form, maximum 880px wide. Do not restore a promotional workflow guide beside it.
+- At 768px and below, the secondary record sidebar collapses into a header-triggered slide-over drawer so mobile viewports dedicate full height to the active canvas.
+- Coding detail elevates wide-format file diffs and per-repository publication controls to the primary stage when awaiting or completing delivery, while keeping active sessions focused on execution conversation.
 - Preserve existing task-detail panels, evidence, status labels and all business interactions.
 
 ## Tokens

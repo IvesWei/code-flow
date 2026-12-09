@@ -14,6 +14,7 @@ type Approval = { testFile: string; testTitle: string; project: string; assertio
 
 export interface ExecutionBindingOptions {
   root: string
+  readOnly?: boolean
   authenticate: (request: Request) => Promise<{ ownerId: number } | undefined>
   isBusy: (id: string) => boolean
 }
@@ -128,6 +129,7 @@ export function registerExecutionBindings(app: Express, store: Pick<TaskStore, '
         if (!user) throw new BindingError(401, 'Authentication required')
         const task = await store.loadTask(id)
         if (!task || !ownsTask(task, user.ownerId)) throw new BindingError(404, 'Task not found')
+        if (method === 'post' && options.readOnly) throw new BindingError(409, '历史编码自测只读，请在独立执行批次中确认绑定')
         const testCase = task.selfTests?.find(item => item.id === caseId)
         if (!testCase) throw new BindingError(404, 'Test case not found')
         idle(task, options)

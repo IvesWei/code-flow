@@ -81,3 +81,19 @@ test('publication approval and local commit survive restart', async () => {
     assert.equal(new TaskStore(file).get(task.id)?.publication?.commit, 'local-commit')
   } finally { rmSync(directory, { recursive: true, force: true }); rmSync(data, { recursive: true, force: true }) }
 })
+
+test('scoped publication recovers a local commit only when its blobs still match the reviewed files', async () => {
+  for (const content of ['reviewed\n', 'later edit\n']) {
+    const { directory, git, task } = fixture()
+    try {
+      const before = git('rev-parse', 'HEAD'); task.createdBranch += '-backend'; git('switch', '-qc', task.createdBranch!)
+      task.repositoryTargets = [{ role: 'backend', repository: task.repository, baseCommit: before, writable: true, designCommits: [] }]
+      writeFileSync(join(directory, 'code.txt'), 'reviewed\n'); task.publication = await publicationSnapshot(task, directory)
+      writeFileSync(join(directory, 'code.txt'), content); git('add', 'code.txt'); git('commit', '-qm', `chore: save coding task ${task.id.slice(0, 8)}`)
+      let recorded: string | undefined
+      const attempt = publishBranch(task, directory, task.publication.snapshot, commit => { recorded = commit; throw new Error('stop before remote access') })
+      if (content === 'reviewed\n') { await assert.rejects(attempt, /stop before remote access/); assert.equal(recorded, git('rev-parse', 'HEAD')) }
+      else { await assert.rejects(attempt, /已确认内容不一致/); assert.equal(recorded, undefined) }
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+  }
+})

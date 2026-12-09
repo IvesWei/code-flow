@@ -28,12 +28,14 @@ export function displayEntry(entry: TaskEntry): TaskEntry {
 export function taskDetail(task: CodingTask): CodingTask {
   return {
     id: task.id, ownerId: task.ownerId, repository: task.repository, branch: task.branch,
+    workflow: task.workflow, repositoryTargets: task.repositoryTargets, publications: task.publications,
     instruction: task.instruction, prdName: task.prdName, designNames: task.designNames,
     status: task.status, createdAt: task.createdAt, updatedAt: task.updatedAt,
     modelId: task.modelId, activeModelId: task.activeModelId, modelRevision: task.modelRevision,
     appliedModelRevision: task.appliedModelRevision, modelInTurn: task.modelInTurn, modelTurn: task.modelTurn,
     automationUrl: task.automationUrl,
     testingLinks: task.testingLinks,
+    requirementOrigin: task.requirementOrigin,
     automationRuns: task.automationRuns?.map(({ script: _script, ...run }) => run),
     workspace: task.workspace, createdBranch: task.createdBranch, publication: task.publication,
     question: task.question, confirmedDecisions: task.confirmedDecisions, copilotSession: task.copilotSession,

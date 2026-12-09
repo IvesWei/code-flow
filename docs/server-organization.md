@@ -24,15 +24,15 @@ server/
 
 | 位置 | 职责 | 主要文件 |
 | --- | --- | --- |
-| index.ts | 组装服务、注册路由、启动与关闭；本轮不拆分现有路由 | index.ts |
+| index.ts | 组装服务、注册路由、启动与关闭；直接建任务与需求交接共用启动互斥 | index.ts |
 | agents | 跨功能共用的角色配置、交接、执行边界及文件权限；不拥有业务状态或流程审批 | profiles.ts、runtime.ts、workspace.ts |
 | security | OAuth、登录状态、来源与任务归属控制 | auth.ts、oauth-config.ts、access.ts |
 | tasks | 任务状态、变更、重启恢复、展示数据和上传名 | store.ts、task-summary.ts、upload-name.ts |
 | execution | 编排编码流程、SDK 会话恢复、历史兼容修复、模型对话、执行环境和工具记录 | worker.ts、copilot-session.ts、session-history.ts、resume-context.ts、model-turn.ts、models.ts、execution-environment.ts、tool-detail.ts |
 | verification | 需求验收、测试计划、单文件测试、浏览器自动化及证据 | acceptance.ts、self-test.ts、browser-automation.ts |
-| git | 仓库操作、命令保护、文件变更和发布审批执行 | git.ts、git-guard.ts、changes.ts、publish.ts |
+| git | 仓库与分支基线、模块文件权限、文件变更和逐仓发布 | repository-plan.ts、repository-workspace.ts、git.ts、git-guard.ts、changes.ts、publish.ts |
 | storage | JSON/MySQL 存储初始化、MySQL 适配器、配置和检查工具 | storage-runtime.ts、database.ts、database-config.ts、db-check.ts |
-| http | HTTP 专用响应与中间件规则 | storage-response.ts |
+| http | 路由、上传和 HTTP 中间件；直接创建编码任务的 multipart 请求在此解析 | task-creation.ts、task-reads.ts、requirements.ts、storage-response.ts |
 | tests/integration | 跨模块工作流和持久化协作测试 | workflow.test.ts、acceptance-worker.test.ts、storage-persistence.test.ts、conversation.test.ts |
 | tests/ui | 使用服务端测试工具运行的前端组件渲染测试 | acceptance-ui.test.ts、activity-ui.test.ts |
 

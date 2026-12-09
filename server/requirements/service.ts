@@ -19,6 +19,7 @@ import { renderSourceReconstruction, sourceReconstructionInput } from './source-
 import { validatePrototypeDesign } from './prototype-design.js'
 import { requirementAnalysisCurrent, requirementAnalysisSignature, requirementPrdClarification, requirementPrdCurrent, requirementPrdSignature } from '../../shared/requirement-progress.js'
 import { prototypeConversationKey } from './prototype-adjustment.js'
+import { backendOnlyInputs, currentRepositorySources, isRepositoryRole } from '../../shared/code-repositories.js'
 
 export class RequirementServiceError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message) }
@@ -41,6 +42,10 @@ const inputChanged = 'inputs:changed'
 function remoteCodeConfig(value: unknown) {
   try { return validateRemoteCodeInput(value) }
   catch { throw new RequirementServiceError(400, '请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址，以及有效分支和相对模块目录') }
+}
+function roleFor(value: unknown) {
+  if (value !== undefined && !isRepositoryRole(value)) throw new RequirementServiceError(400, '请选择前端或后端仓库')
+  return value
 }
 function staticValidationError(error: string): string {
   if (['Prototype page error', 'Horizontal geometry overflow', 'Broken or blocked image', 'Blank or invisible body', 'Blank screenshot pixels', 'Capture target element missing'].includes(error) || /^(Missing visible mapping|Dangling DOM mapping): [A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(error)) return error
@@ -69,6 +74,22 @@ export class RequirementService {
     const project = await this.repository.get(id, ownerId)
     if (!project || project.ownerId !== ownerId) throw new RequirementServiceError(404, 'Project not found')
     return project
+  }
+  private async ownedJob(ownerId: number, id: string, jobId: string) {
+    const project = await this.detail(ownerId, id)
+    if (!project.jobs.some(job => job.id === jobId)) throw new RequirementServiceError(404, '阶段任务不存在')
+  }
+  async jobTrace(ownerId: number, id: string, jobId: string, after?: string) {
+    await this.ownedJob(ownerId, id, jobId)
+    if (!this.repository.readJobTrace) throw new RequirementServiceError(503, '执行记录暂不可用')
+    return this.repository.readJobTrace(ownerId, id, jobId, after)
+  }
+  async jobReply(ownerId: number, id: string, jobId: string, entryId: string, offset: number) {
+    await this.ownedJob(ownerId, id, jobId)
+    if (!this.repository.readJobReply) throw new RequirementServiceError(503, '回复暂不可用')
+    const page = await this.repository.readJobReply(ownerId, id, jobId, entryId, offset)
+    if (!page) throw new RequirementServiceError(404, '本次任务没有该回复')
+    return page
   }
   async detailWithSourceProvenance(ownerId: number, id: string): Promise<RequirementProject> {
     const project = await this.detail(ownerId, id)
@@ -128,7 +149,7 @@ export class RequirementService {
     catch { throw new RequirementServiceError(400, 'Selected model is unavailable or does not support image sources') }
   }
   async create(ownerId: number, value: unknown, token: string): Promise<RequirementProject> {
-    const body = requirementObject(value, ['title', 'description', 'modelId', 'remoteCodeConfig'])
+    const body = requirementObject(value, ['title', 'description', 'modelId', 'remoteCodeConfig', 'repositories'])
     if (this.closing) throw new RequirementServiceError(503, 'Requirements service is closing')
     if (!Number.isSafeInteger(ownerId) || ownerId < 1) throw new RequirementServiceError(401, 'Authentication required')
     const title = requirementText(body.title, 200), description = requirementText(body.description, 100000)
@@ -136,6 +157,11 @@ export class RequirementService {
     const at = now()
     const project: RequirementProject = { schemaVersion: 1, id: randomUUID(), ownerId, version: 1, title, description, modelId, createdAt: at, updatedAt: at, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], revisions: [], jobs: [], events: [] }
     if (body.remoteCodeConfig !== undefined) project.remoteCodeConfig = remoteCodeConfig(body.remoteCodeConfig)
+    if (body.repositories !== undefined) {
+      const configs = requirementObject(body.repositories, ['frontend', 'backend'])
+      if (project.remoteCodeConfig || !Object.keys(configs).length) throw new RequirementServiceError(400, '仓库配置不明确')
+      project.repositories = Object.fromEntries(Object.entries(configs).map(([role, config]) => [role, remoteCodeConfig(config)]))
+    }
     await this.repository.create(project)
     return project
   }
@@ -164,13 +190,64 @@ export class RequirementService {
     this.invalidate(project)
     return this.save(project)
   }
+  async configureRepository(ownerId: number, id: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'repository', 'branch', 'directory', 'role'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const { expectedVersion: _version, role, ...settings } = body
+    const target = roleFor(role), config = remoteCodeConfig(settings)
+    if (target) {
+      const previous = currentRepositorySources(project.sources, project.repositories)
+      ;(project.repositories ??= {})[target] = config
+      const next = currentRepositorySources(project.sources, project.repositories)
+      if (next.length !== previous.length || next.some((source, index) => source.id !== previous[index].id)) this.invalidate(project)
+    }
+    else project.remoteCodeConfig = config
+    return this.save(project)
+  }
+  async planningInput(ownerId: number, id: string, revisionId: string, expectedVersion: unknown) {
+    const project = await this.detail(ownerId, id), revision = project.revisions.at(-1)
+    if (project.version !== version(expectedVersion)) throw new RequirementConflictError()
+    if (!revision?.confirmedAt || revision.id !== revisionId || !this.analyzed(project) || !this.currentPrd(project) || this.unresolved(project).length) throw new RequirementServiceError(409, '请先确认有效的当前 PRD')
+    return { project, revision }
+  }
+  async linkPlanning(owner: number, id: string, revisionId: string, expected: number, planningId: string) {
+    const current = await this.detail(owner, id)
+    if (current.planningHandoffs?.some(link => link.revisionId === revisionId && link.planningId === planningId)) return
+    const { project } = await this.planningInput(owner, id, revisionId, expected)
+    ;(project.planningHandoffs ??= []).push({ revisionId, planningId })
+    await this.save(project)
+  }
+  async codingInput(ownerId: number, id: string, revisionId: string, expectedVersion: unknown, requestedModel: unknown, token: string) {
+    const project = await this.detailWithSourceProvenance(ownerId, id)
+    if (project.version !== version(expectedVersion)) throw new RequirementConflictError()
+    const revision = project.revisions.at(-1)
+    if (this.closing || project.jobs.some(job => job.status === 'running') || !revision?.confirmedAt || revision.id !== revisionId || !this.analyzed(project) || !this.currentPrd(project) || this.unresolved(project).length) conflict('请选择已完成并且仍有效的当前设计修订')
+    if (revision.noDesignConfirmedAt) {
+      if (revision.screens.length || !revision.prd.requirements.length || !revision.prd.requirements.every(item => item.nonVisualReason?.trim())) conflict('无需界面设计的依据无效')
+    } else {
+      const validation = revision.validation as Awaited<ReturnType<typeof validatePrototypeRevision>>['validation'] | undefined
+      if (!revision.designConfirmedAt || !validation?.allScreensValidated || validation.errors.length || !validationInputMatches(validation.inputSha256, project, revision)) conflict('当前设计缺少有效的人工确认和静态校验')
+    }
+    validatePrd(revision.prd, project.sources.map(source => source.id))
+    return { project, revision, modelId: await this.selectedModel(requestedModel ?? project.modelId, token, !!revision.screens.length) }
+  }
+  async reserveCoding(ownerId: number, id: string, expected: number, revisionId: string, taskId: string, settings?: RequirementProject['remoteCodeConfig']) {
+    const project = await this.editable(ownerId, id, expected)
+    if (project.revisions.at(-1)?.id !== revisionId) conflict('设计修订已变化，未启动开发')
+    const links = project.codingHandoffs ??= []
+    const link = links.find(item => item.revisionId === revisionId)
+    if (link && link.taskId !== taskId) conflict('修订已关联其他任务')
+    if (!link) links.push({ revisionId, taskId })
+    if (!project.remoteCodeConfig && settings) project.remoteCodeConfig = settings
+    return this.save(project)
+  }
   async configurePreview(ownerId: number, id: string, value: unknown, token: string) {
     const body = requirementObject(value, ['expectedVersion', 'origin', 'entryPaths'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
     let origin: string
     try { origin = body.origin === '' ? '' : requirementPreviewOrigin(body.origin) } catch { throw new RequirementServiceError(400, '请输入本机地址或已授权测试环境 https://tmp.test.sunmi.com，不含路径、查询和凭据；其他测试域名需加入白名单') }
     if (origin) {
-      await this.selectedModel(project.modelId, token, true)
+      await this.selectedModel(project.modelId, token, !backendOnlyInputs(project))
       const entries = body.entryPaths ?? (origin === project.preview?.origin ? project.preview.entryPaths ?? [] : [])
       if (!Array.isArray(entries) || entries.length > 12) throw new RequirementServiceError(400, '完整业务入口最多 12 条')
       let entryPaths: string[]
@@ -195,10 +272,11 @@ export class RequirementService {
     return this.save(project)
   }
   async addRemoteCodeSnapshot(ownerId: number, id: string, value: unknown, signal?: AbortSignal) {
-    const body = requirementObject(value, ['expectedVersion', 'repository', 'branch', 'directory'])
+    const body = requirementObject(value, ['expectedVersion', 'repository', 'branch', 'directory', 'role'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
     if (project.sources.length >= 100 || project.events.length >= 10000) throw new RequirementServiceError(400, 'Project source or event limit reached')
-    const { expectedVersion: _expectedVersion, ...reference } = body
+    const { expectedVersion: _expectedVersion, role, ...reference } = body
+    const target = roleFor(role)
     const input = remoteCodeConfig(reference)
     const remote = await (this.options.loadRemoteCode ?? loadRemoteCode)(input, signal)
       .catch(error => { throw new RequirementServiceError(400, error instanceof RemoteCodeError ? error.message : '仓库读取失败，请检查地址、分支、访问权限及代码范围；不会执行仓库代码') })
@@ -211,8 +289,9 @@ export class RequirementService {
     const current = await this.editable(ownerId, id, body.expectedVersion)
     if (current.sources.reduce((total, source) => total + source.sizeBytes, snapshot.length) > 30 * 1024 * 1024) throw new RequirementServiceError(400, 'Source byte limit exceeded')
     const source = await storeSourceFile(this.root, ownerId, id, 'existing-project-code.md', snapshot)
-    current.remoteCodeConfig = input
-    current.sources.push({ ...source, remoteCode: { ...input, commit: remote.commit } })
+    if (target) (current.repositories ??= {})[target] = input
+    else current.remoteCodeConfig = input
+    current.sources.push({ ...source, ...(target ? { repositoryRole: target } : {}), remoteCode: { ...input, commit: remote.commit } })
     this.invalidate(current)
     return this.save(current)
   }
@@ -300,7 +379,7 @@ export class RequirementService {
   }
   async confirm(ownerId: number, id: string, value: unknown) {
     const body = requirementObject(value, ['expectedVersion', 'target'])
-    if (!['prd', 'design'].includes(String(body.target))) throw new RequirementServiceError(400, 'Invalid confirmation target')
+    if (!['prd', 'design', 'no-design'].includes(String(body.target))) throw new RequirementServiceError(400, 'Invalid confirmation target')
     const project = await this.editable(ownerId, id, body.expectedVersion)
     const revision = project.revisions.at(-1)
     if (!revision || !this.analyzed(project) || !this.currentPrd(project) || this.unresolved(project).length) conflict('Analyze current inputs, regenerate the PRD and resolve all questions first')
@@ -309,6 +388,12 @@ export class RequirementService {
       validatePrd(revision.prd, project.sources.map(source => source.id))
       revision.confirmedAt = now()
       project.status = 'prd_review'
+    } else if (body.target === 'no-design') {
+      if (!revision.confirmedAt || revision.designConfirmedAt || revision.noDesignConfirmedAt || revision.screens.length || !revision.prd.requirements.length || !revision.prd.requirements.every(item => item.nonVisualReason?.trim())) conflict('仅已确认且逐项说明无需界面的 PRD 可跳过界面设计')
+      validatePrd(revision.prd, project.sources.map(source => source.id))
+      revision.noDesignConfirmedAt = now()
+      project.status = 'completed'
+      this.event(project, '已人工确认本修订无需界面设计，未启动开发')
     } else {
       const validation = revision.validation as Awaited<ReturnType<typeof validatePrototypeRevision>>['validation'] | undefined
       if (!revision.confirmedAt || revision.designConfirmedAt || !revision.screens.length || !validation || validation.errors.length || !validation.allScreensValidated || validation.artifactVersion !== 1 || validation.mode !== 'static-script-disabled' || validation.interactionVerified !== false || validation.screens.length !== revision.screens.length || !revision.screens.every(screen => validation.screens.some(check => check.screenId === screen.id && check.visual === 'passed' && check.interaction === 'not_verified'))) conflict('Current static visual validation is required; interactions are not verified')
@@ -345,9 +430,10 @@ export class RequirementService {
     }
     if (stage !== 'analyze' && !this.analyzed(project)) conflict('Analyze current inputs first')
     if (stage === 'design' && (!revision?.confirmedAt || !this.currentPrd(project))) conflict('Confirm the current PRD first')
-    if (['prd', 'design'].includes(stage) && project.preview && !project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md')) throw new RequirementServiceError(400, '自动页面取证需要现有代码快照，用于确认 PRD 对应路由')
+    const pagePreview = !!project.preview && !backendOnlyInputs(project)
+    if (['prd', 'design'].includes(stage) && pagePreview && !currentRepositorySources(project.sources, project.repositories).some(source => source.repositoryRole !== 'backend' && source.kind === 'file' && source.name === 'existing-project-code.md')) throw new RequirementServiceError(400, '自动页面取证需要现有前端代码快照，用于确认 PRD 对应路由')
     if (stage === 'validate' && (!revision?.confirmedAt || !revision.screens.length || !this.currentPrd(project))) conflict('Generate a confirmed current PRD design first')
-    if (stage !== 'validate') await this.selectedModel(project.modelId, token, !supplementary && ((['prd', 'design'].includes(stage) && !!project.preview) || project.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name))))
+    if (stage !== 'validate') await this.selectedModel(project.modelId, token, !supplementary && ((['prd', 'design'].includes(stage) && pagePreview) || project.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name))))
     if (project.jobs.length >= 500) conflict('Job limit reached')
     const job = { id: randomUUID(), stage, ...(supplementary ? { revisionId: revision!.id } : {}), status: 'running' as const, startedAt: now() }
     project.jobs.push(job)
@@ -363,7 +449,9 @@ export class RequirementService {
     for (let attempt = 0; attempt < 20; attempt++) {
       const project = await this.detail(ownerId, id)
       if (!project.jobs.some(job => job.id === jobId && job.status === 'running')) return
+      const firstNewEvent = project.events.length
       action(project)
+      for (const event of project.events.slice(firstNewEvent)) event.jobId = jobId
       try { return await this.save(project) }
       catch (error) { if (!(error instanceof RequirementConflictError)) throw error }
     }
@@ -371,6 +459,7 @@ export class RequirementService {
   }
   private async execute(project: RequirementProject, jobId: string, stage: RequirementJobStage, token: string, signal: AbortSignal, designAdjustment?: RequirementDesignAdjustment, restartPrd = false) {
     const inputFingerprint = requirementAgentFingerprint(project)
+    project = { ...project, sources: currentRepositorySources(project.sources, project.repositories) }
     const assertCurrent = async () => {
       signal.throwIfAborted()
       const current = await this.detail(project.ownerId, project.id)
@@ -605,8 +694,8 @@ export class RequirementService {
         } else {
           const result = output as Awaited<ReturnType<RequirementModel['generate']>>
           if (stage === 'analyze') {
-            current.evidence = validateEvidence(result.evidence, current.sources)
-            if (result.sourceAnchors?.length) current.sourceAnchors = validateSourceAnchors(result.sourceAnchors, current.sources)
+            current.evidence = validateEvidence(result.evidence, project.sources)
+            if (result.sourceAnchors?.length) current.sourceAnchors = validateSourceAnchors(result.sourceAnchors, project.sources)
             else delete current.sourceAnchors
             current.questions = validateQuestions(result.questions).map(question => {
               if (question.capture) throw new RequirementDiagnosticError('output_validation', 'PAGE_SCOPE_METADATA', '分析问题不得声明平台取证分类元数据')

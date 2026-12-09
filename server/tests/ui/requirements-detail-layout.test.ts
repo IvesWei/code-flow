@@ -42,6 +42,7 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
   latest.screenshots = [{ screenId: 'new-design', storageKey: 'not-before.png', sha256: 'fixture' }]
   let reconstructionRequests = 0
   const remoteCode = { repository: 'https://github.com/example/detail-layout.git', branch: 'main', directory: 'src/pages/Orders', commit: 'a'.repeat(40) }
+  const frontend = { repository: 'https://github.com/example/web' }, attempts: string[] = []
   let created: RequirementProject | undefined
   let rejectSnapshot = false
   try {
@@ -69,9 +70,9 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
         return route.fulfill({ contentType: 'image/png', body: png })
       }
       if (request.method() === 'POST' && path === '/api/requirements/projects') {
-        const { title, description, modelId, remoteCodeConfig } = request.postDataJSON()
-        assert.deepEqual(remoteCodeConfig, { repository: remoteCode.repository, branch: remoteCode.branch, directory: remoteCode.directory })
-        created = { ...project, id: rejectSnapshot ? 'created-partial' : 'created-complete', title, description, modelId, remoteCodeConfig, version: 1, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], jobs: [], revisions: [], events: [] }
+        const { title, description, modelId, repositories } = request.postDataJSON()
+        assert.deepEqual(repositories, { frontend, backend: { repository: remoteCode.repository, branch: remoteCode.branch, directory: remoteCode.directory } })
+        created = { ...project, id: rejectSnapshot ? 'created-partial' : 'created-complete', title, description, modelId, repositories, version: 1, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], jobs: [], revisions: [], events: [] }
         return route.fulfill({ status: 201, json: created })
       }
       if (created && path === `/api/requirements/projects/${created.id}/preview` && request.method() === 'PATCH') {
@@ -81,10 +82,10 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
         return route.fulfill({ json: created })
       }
       if (created && path === `/api/requirements/projects/${created.id}/remote-code-snapshot` && request.method() === 'POST') {
-        const { commit: _commit, ...input } = remoteCode
-        assert.deepEqual(request.postDataJSON(), { version: created.version, ...input })
-        if (rejectSnapshot) return route.fulfill({ status: 400, json: { error: '隔离测试：仓库读取失败' } })
-        created.sources.push({ id: 'remote-source', name: 'existing-project-code.md', kind: 'file', sha256: 'fixture', sizeBytes: 120, remoteCode })
+        const body = request.postDataJSON(), role = body.role as 'frontend' | 'backend'
+        assert.deepEqual(body, { version: created.version, role, ...created.repositories![role] }); attempts.push(role)
+        if (rejectSnapshot && role === 'backend') return route.fulfill({ status: 400, json: { error: '隔离测试：仓库读取失败' } })
+        created.sources.push({ id: `remote-${role}`, name: 'existing-project-code.md', kind: 'file', sha256: 'fixture', sizeBytes: 120, repositoryRole: role, remoteCode: role === 'frontend' ? { ...frontend, commit: 'b'.repeat(40) } : remoteCode })
         created.version++
         return route.fulfill({ json: created })
       }
@@ -94,6 +95,7 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       if (path === '/api/tasks') return route.fulfill({ json: { items: [], busy: false } })
       if (path === '/api/requirements/projects') return route.fulfill({ json: [project] })
       if (path === '/api/requirements/projects/detail-layout') return route.fulfill({ json: project })
+      if (project.jobs.some(job => path === `/api/requirements/projects/${project.id}/jobs/${job.id}/trace`)) return route.fulfill({ json: { entries: [], hasMore: false } })
       if (created && path === `/api/requirements/projects/${created.id}`) return route.fulfill({ json: created })
       unexpected.push(`${request.method()} ${path}`)
       return route.fulfill({ status: 404, json: { error: 'Unexpected endpoint' } })
@@ -218,37 +220,42 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
     await tab('系统产物').click()
     await expect(page.getByText('尚未生成系统产物', { exact: true })).toBeVisible()
     await page.setViewportSize({ width: 320, height: 1000 })
-    for (const fail of [false, true]) {
-      rejectSnapshot = fail
+    for (const scenario of ['config-only', 'snapshots', 'partial']) {
+      const fail = scenario === 'partial'; rejectSnapshot = fail; attempts.length = 0
       await page.goto(`${origin}/requirements`, { waitUntil: 'networkidle' })
       await page.getByLabel('项目名称', { exact: true }).fill('验证创建时的配置信息')
       await page.getByLabel('需求描述', { exact: true }).fill('保存已填写的系统和仓库信息')
       await page.getByRole('heading', { name: '初始资料与代码上下文（选填）' }).click()
       await page.getByLabel('现有测试系统地址（可选）', { exact: true }).fill(previewOrigin)
-      await page.getByLabel('远程仓库地址', { exact: true }).fill(remoteCode.repository)
-      await page.getByLabel('分支（可选）', { exact: true }).fill(remoteCode.branch)
-      await page.getByLabel('相关模块目录（建议较大仓库填写）', { exact: true }).fill(remoteCode.directory)
+      await page.getByLabel('前端仓库地址', { exact: true }).fill(frontend.repository)
+      await page.getByLabel('后端仓库地址', { exact: true }).fill(remoteCode.repository)
+      await page.getByLabel('后端源分支', { exact: true }).fill(remoteCode.branch)
+      await page.getByLabel('后端模块目录', { exact: true }).fill(remoteCode.directory)
+      const read = page.getByRole('checkbox', { name: '创建时同时读取已填写仓库的快照' }); await expect(read).not.toBeChecked()
+      if (scenario !== 'config-only') { await read.focus(); await page.keyboard.press('Space') }
       await page.getByRole('button', { name: '创建项目', exact: true }).click()
       await expect(page).toHaveURL(new RegExp(`/requirements/created-${fail ? 'partial' : 'complete'}$`))
-      if (fail) await expect(page.getByRole('alert')).toContainText('远程仓库代码快照：隔离测试：仓库读取失败')
+      if (fail) await expect(page.getByRole('alert')).toContainText('后端代码快照：隔离测试：仓库读取失败')
+      assert.deepEqual(attempts, scenario === 'config-only' ? [] : ['frontend', 'backend'])
       await page.reload({ waitUntil: 'networkidle' })
       await expect(page.getByText(`现有系统地址：${previewOrigin}`, { exact: true })).toBeVisible()
       await expect(page.getByLabel('现有系统地址', { exact: true })).toHaveValue(previewOrigin)
-      await expect(page.getByText(`已保存的仓库配置：${remoteCode.repository} · ${remoteCode.branch} · ${remoteCode.directory}`, { exact: true })).toBeVisible()
+      await expect(page.getByText(`后端仓库：${remoteCode.repository} · ${remoteCode.branch} · ${remoteCode.directory}`, { exact: true })).toBeVisible()
       await page.getByText('添加已有项目代码', { exact: true }).click()
-      const remote = page.getByRole('form', { name: '远程仓库代码' })
-      await expect(remote.getByLabel('仓库地址', { exact: true })).toHaveValue(remoteCode.repository)
-      await expect(remote.getByLabel('分支（可选）', { exact: true })).toHaveValue(remoteCode.branch)
-      await expect(remote.getByLabel('模块目录（可选）', { exact: true })).toHaveValue(remoteCode.directory)
-      if (!fail) {
+      const remote = page.getByRole('form', { name: '后端代码快照' })
+      await expect(remote.getByLabel('后端仓库地址', { exact: true })).toHaveValue(remoteCode.repository)
+      await expect(remote.getByLabel('后端源分支', { exact: true })).toHaveValue(remoteCode.branch)
+      await expect(remote.getByLabel('后端模块目录', { exact: true })).toHaveValue(remoteCode.directory)
+      if (scenario === 'snapshots') {
         const sources = page.getByRole('list', { name: '原始资料列表' })
         await expect(sources.getByText(`仓库地址：${remoteCode.repository}`, { exact: true })).toBeVisible()
         await expect(sources.getByText(`分支：${remoteCode.branch} · 模块目录：${remoteCode.directory}`, { exact: true })).toBeVisible()
-      } else {
-        await expect(page.getByRole('list', { name: '原始资料列表' })).toHaveCount(0)
-        await remote.getByRole('button', { name: '拉取代码快照' }).click()
+      } else if (fail) {
+        await expect(page.getByRole('list', { name: '原始资料列表' })).toContainText('前端代码快照 · 当前')
+        await expect(remote).toContainText('已配置，当前配置尚未读取'); await remote.getByRole('button', { name: '读取后端快照' }).click()
         await expect(remote.getByRole('alert')).toContainText('隔离测试：仓库读取失败')
-      }
+        assert.deepEqual(attempts, ['frontend', 'backend', 'backend'])
+      } else await expect(page.getByRole('list', { name: '原始资料列表' })).toHaveCount(0)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
     }
     assert.deepEqual(unexpected, [])

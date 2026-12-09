@@ -4,14 +4,15 @@ The frontend uses React Router with a single HTML entry point. Routes are config
 
 | Path | Page |
 | --- | --- |
-| `/` | Coding workspace; existing task and automation query parameters are supported |
+| `/requirements` | Requirements & design workspace (`/requirements/:projectId` for project detail) |
+| `/` | Code development workspace; existing `task` and archived `automation` query parameters are supported |
 | `/planning` | Planning workspace; optional `planning` record ID |
 | `/execution` | Execution workspace; optional `execution` record ID or `package` ID |
 | Other paths | Not-found page |
 
 Existing `/?view=planning` and `/?view=execution` links remain supported, including record/package query parameters. New primary navigation uses path-based routes.
 
-The authenticated router shell owns a persistent leftmost `FeatureMenu`: coding, planning, execution and automation. Automation retains `/?automation=overview` and its existing detail URLs. The active item follows the route and legacy query parameters. Desktop shows icons and labels; narrower screens show icons with hover/focus tooltips. Workspace-specific history remains beside the main content rather than becoming part of the global menu.
+The authenticated router shell owns a persistent leftmost `FeatureMenu` ordered along the delivery workflow: requirements (`需求与设计`), coding (`代码开发`), planning (`用例规划`), execution (`用例执行`), plus the archived read-only self-test entry (`历史自测`) at the bottom (`/?automation=overview` and detail URLs). The active item follows the route and legacy query parameters. Desktop shows icons and labels; narrower screens show icons with hover/focus tooltips. Each workspace pairs a unified `WorkbenchHeader` (including direct logout) with a collapsible/searchable `RecordSidebar` (drawer on mobile).
 
 `AuthProvider` remains mounted above route content. Internal navigation does not reload the document or repeat authentication checks. A full reload confirms the server session once. OAuth and logout retain the server's HttpOnly cookie mechanism; API restarts still invalidate in-memory sessions.
 

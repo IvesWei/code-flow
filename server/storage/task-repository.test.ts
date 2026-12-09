@@ -153,6 +153,18 @@ test('normalized detail projects case order, executions and original JSON order 
   assert.ok(fake.statements[0].sql.endsWith('LOCK IN SHARE MODE'))
   assert.equal(fake.state().commits, 1)
 })
+test('normalized task detail keeps both repository targets and partial publication state in the existing JSON body', async () => {
+  const task = taskFixture(), baseCommit = 'a'.repeat(40)
+  task.workflow = 'coding-delivery-v1'; task.status = 'PUBLISH_PENDING'
+  task.repositoryTargets = (['frontend', 'backend'] as const).map(role => ({ role, repository: `https://github.com/example/${role}`, writable: true, baseCommit, designCommits: [baseCommit] }))
+  task.publications = { frontend: { files: ['Order.ts'], snapshot: '1'.repeat(64), baseCommit, commit: 'b'.repeat(40), pushedAt: now }, backend: { files: ['Order.java'], snapshot: '2'.repeat(64), baseCommit, commit: 'c'.repeat(40), error: 'Push pending' } }
+  const writer = fakeSql(); await new MysqlTaskRepository(writer.pool).commit(diffTask(undefined, task, 0))
+  const state = writer.statements.find(item => item.sql.startsWith('INSERT INTO codeflow_tasks'))!.values[6]
+  const reader = new MysqlTaskRepository(fakeSql(sql => sql.startsWith('SELECT * FROM codeflow_tasks WHERE') ? [{ id: task.id, owner_id: null, status: task.status, created_at: now, updated_at: now, row_version: 1, body_version: 1, state }] : undefined).pool)
+  const result = (await reader.readTask(task.id))?.task; assert.ok(result)
+  assert.equal(result.workflow, task.workflow); assert.equal(result.status, 'PUBLISH_PENDING'); assert.deepEqual(result.repositoryTargets, task.repositoryTargets); assert.deepEqual(result.publications, task.publications); assert.equal(result.publication, undefined)
+})
+
 test('title-first cases roundtrip exact repair JSON and caseInputs fingerprints without storage metadata', async () => {
   const task = taskFixture()
   task.selfTests = [{

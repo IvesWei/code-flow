@@ -1,31 +1,28 @@
 import * as React from 'react'
-import { Activity, ArrowRight, LoaderCircle } from 'lucide-react'
+import { Archive, ArrowRight } from 'lucide-react'
 import type { TaskSummary } from '../../../shared/task-summary'
 import { executionEngine, structuredExecutionState, type ExecutionEvidenceSource } from '../testing/execution/TestExecutionResults'
 
-export function AutomationDashboard({ tasks, onStart, onOpenRun, startingId, busy, authenticated }: {
+export function AutomationDashboard({ tasks, onOpenRun }: {
   tasks: TaskSummary[]
-  onStart: (task: TaskSummary, url: string) => void
   onOpenRun: (taskId: string, caseId: string) => void
-  startingId: string | null
-  busy: boolean
-  authenticated: boolean
 }) {
-  const [previewUrls, setPreviewUrls] = React.useState<Record<string, string>>({})
-  return <div className="page-wrap automation-dashboard">
-    <div className="page-heading"><div><p className="eyebrow">AUTOMATION</p><h1>自动化执行任务</h1></div><span className="heading-glyph"><Activity size={25} /></span></div>
-    {tasks.length === 0 && <section className="self-test-section"><p className="self-test-notice">暂无编码任务。创建编码任务后可在此执行已生成的用例。</p></section>}
-    {tasks.map((task) => {
-      const url = previewUrls[task.id] ?? task.automationUrl ?? ''
-      const eligible = ['REVIEW', 'SUCCESS', 'ACCEPTED'].includes(task.status) && task.hasWorkspace
+  const archived = tasks.filter(task => task.caseCount || task.automationCount)
+  return <React.Fragment><div className="page-wrap automation-dashboard">
+    <div className="page-heading">
+      <div>
+        <p className="eyebrow">ARCHIVE <span>/ 归档只读</span></p>
+        <h1>历史编码自测</h1>
+        <p className="heading-note">仅供查阅早期编码任务附带的历史自测证据；新测试用例生成与执行已独立拆分为专用工作区。<a className="inline-action-link" href="/execution">前往用例执行工作区 <ArrowRight size={13} aria-hidden="true" /></a></p>
+      </div>
+      <span className="heading-glyph" aria-hidden="true"><Archive size={22} /></span>
+    </div>
+    {!archived.length && <div className="empty-state-card"><Archive size={20} aria-hidden="true" /><strong>当前已加载的任务没有历史自测记录</strong><p>新建编码任务仅负责代码实现与分支交付；如需规划或运行自动化测试，请使用左侧「用例规划」与「用例执行」。</p></div>}
+    {archived.map((task) => {
       const runs = task.runs
-      const runnable = task.runnable
       return <section className="self-test-section" key={task.id}>
-        <div className="content-header"><div><h2>{task.repository.split('/').at(-1)?.replace(/\.git$/, '')}</h2><p>{task.caseCount} 条用例 · {task.automationCount} 条自动化记录</p></div><span>{task.status}</span></div>
-        <div className="automation-launch"><label htmlFor={`automation-url-${task.id}`}>本机预览地址</label><input id={`automation-url-${task.id}`} type="url" placeholder="http://127.0.0.1:4173" value={url} onChange={(event) => setPreviewUrls((previous) => ({ ...previous, [task.id]: event.target.value }))} disabled={!eligible} />
-          <button type="button" className="primary-button" disabled={!eligible || !authenticated || !url.trim() || !runnable || busy || !!startingId} onClick={() => onStart(task, url.trim())}>{startingId === task.id ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}执行用例</button>
-        </div>
-        <p className="automation-hint">{!task.hasWorkspace ? '任务没有可用的工作目录，无法执行用例。' : !eligible ? '编码任务尚未结束，请等待完成后执行用例。' : !authenticated ? '请先登录 Copilot，才能启动自动化执行。' : !url.trim() ? '请填写已启动应用的本机预览地址。' : !runnable ? '当前用例已有执行记录，无待执行项。' : busy ? '请等待当前任务完成。' : '将逐条执行可运行用例并保存执行结果。'}</p>
+        <div className="content-header"><div><h2>{task.repository.split('/').at(-1)?.replace(/\.git$/, '')} <small className="record-card-id">#{task.id.slice(0, 8)}</small></h2><p>{task.caseCount} 条用例 · {task.automationCount} 条自动化记录</p></div><span>{task.status}</span></div>
+        <div className="archived-card-links"><a href={`/?task=${encodeURIComponent(task.id)}&automation=history`}>查看历史用例和快照</a><a href={`/?task=${encodeURIComponent(task.id)}`}>打开原编码任务</a></div>
         {runs.map((run) => {
           const source = run as typeof run & ExecutionEvidenceSource
           const result = source.executionResult
@@ -33,5 +30,5 @@ export function AutomationDashboard({ tasks, onStart, onOpenRun, startingId, bus
         })}
       </section>
     })}
-  </div>
+  </div></React.Fragment>
 }

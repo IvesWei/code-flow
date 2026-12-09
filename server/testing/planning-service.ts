@@ -27,12 +27,12 @@ export class CasePlanningService {
 
   constructor(private readonly repository: TestingRepository, private readonly root: string, private readonly model: PlanningModel = new TestPlanningAgent()) {}
 
-  async create(ownerId: number, input: PlanningInput): Promise<PlanningProject> {
+  async create(ownerId: number, input: PlanningInput, handoff?: { id: string; origin: NonNullable<PlanningProject['origin']> }): Promise<PlanningProject> {
     if (!Number.isSafeInteger(ownerId) || ownerId <= 0) throw new PlanningError('NOT_FOUND')
     const normalized = this.input(input)
     await this.sources(normalized)
     const at = now()
-    const project: PlanningProject = { id: randomUUID(), ownerId, version: 1, createdAt: at, updatedAt: at, input: normalized, status: 'draft', events: [], caseSetIds: [] }
+    const project: PlanningProject = { id: handoff?.id ?? randomUUID(), ...(handoff ? { origin: handoff.origin } : {}), ownerId, version: 1, createdAt: at, updatedAt: at, input: normalized, status: 'draft', events: [], caseSetIds: [] }
     try { await this.repository.create('project', project, ownerId) } catch { throw new PlanningError('STORAGE_FAILED') }
     return structuredClone(project)
   }
@@ -45,6 +45,7 @@ export class CasePlanningService {
       if (!['continue', 'review', 'optimize'].includes(operation.mode) || !Number.isSafeInteger(operation.version) || operation.version !== project.version) throw new PlanningError('CONFLICT')
       if (!previous?.baseline.length || operation.mode === 'review' && !previous.cases.length) throw new PlanningError('INVALID_INPUT')
       if (operation.mode === 'optimize' && (!Array.isArray(operation.caseIds) || operation.caseIds.length !== 1 || operation.regenerate !== undefined && typeof operation.regenerate !== 'boolean')) throw new PlanningError('INVALID_INPUT')
+      if (operation.fullAudit !== undefined && (operation.mode !== 'review' || operation.fullAudit !== true || operation.caseIds !== undefined || operation.reason !== undefined)) throw new PlanningError('INVALID_INPUT')
       if (operation.caseIds !== undefined) {
         if (!['review', 'optimize'].includes(operation.mode) || !Array.isArray(operation.caseIds) || !operation.caseIds.length || operation.caseIds.length > 1000 || new Set(operation.caseIds).size !== operation.caseIds.length || operation.caseIds.some(id => !previous.cases.some(item => item.id === id)) || typeof operation.reason !== 'string' || !operation.reason.trim() || operation.reason.length > 2000) throw new PlanningError('INVALID_INPUT')
         operation = { ...operation, caseIds: previous.cases.filter(item => operation!.caseIds!.includes(item.id)).map(item => item.id), reason: operation.reason.trim() }
@@ -58,7 +59,9 @@ export class CasePlanningService {
       if (previous.definitionFingerprint && previous.definitionFingerprint !== planningDigest({ baseline: previous.baseline, cases: previous.cases })) throw new PlanningError('SOURCE_CHANGED')
       if (!previous.sourceFingerprint) {
         previous.reviewBatches = []
+        previous.caseReviewRecords = undefined
         previous.customReview = undefined
+        previous.repairFlow = undefined
       }
     }
     const activeId = this.activeId(id)
@@ -93,7 +96,7 @@ export class CasePlanningService {
       const referenceSnapshot = operation ? await this.referenceFingerprint(workspace, !!input.referenceRepository) : await this.reference(input, workspace, controller.signal)
       const sourceFingerprint = this.sourceFingerprint(input, referenceSnapshot)
       const result = await this.model.generate(input, {
-        workspace, token, signal: controller.signal, previous, operation,
+        workspace, token, signal: controller.signal, previous, operation, sourceFingerprint,
         assertCurrent: async () => {
           controller.signal.throwIfAborted()
           const current = await this.project(ownerId, id)
@@ -113,7 +116,7 @@ export class CasePlanningService {
       const saved = operation?.mode === 'optimize' ? this.optimizedDraft(previous!, result, operation, sourceFingerprint) : this.safeDraft(result, sourceFingerprint, token)
       await save(() => ({ draft: saved }))
       if (operation?.mode === 'optimize') {
-        await save(current => ({ status: 'draft', error: undefined, events: [...current.events, { at: now(), kind: 'info', text: 'Single case definition saved; all prior design reviews invalidated. Review again before publication.' }] }))
+        await save(current => ({ status: 'draft', error: undefined, events: [...current.events, { at: now(), kind: 'info', text: 'Single case definition saved; the publication review is no longer current. Review changed and affected cases before publication.' }] }))
         return
       }
       if (operation?.caseIds) {
@@ -129,7 +132,7 @@ export class CasePlanningService {
       const safe = controller.signal.aborted ? new PlanningError('CANCELLED') : error instanceof PlanningError ? error : new PlanningError('MODEL_FAILED')
       const current = await this.project(ownerId, id)
       if (current.status === 'running' && marker(current)?.text === marker(project)?.text) {
-        const question = safe.question ? { id: randomUUID(), createdAt: now(), text: this.sanitize(safe.question.text, token, 6000), choices: safe.question.choices.map(choice => this.sanitize(choice, token, 3000)), allowFreeform: safe.question.allowFreeform || !safe.question.choices.length } : undefined
+        const question = safe.question ? { id: randomUUID(), createdAt: now(), text: this.sanitize(safe.question.text, token, 6000), choices: safe.question.choices.map(choice => this.sanitize(choice, token, 3000)), allowFreeform: safe.question.allowFreeform || !safe.question.choices.length, ...((!operation || operation.mode === 'continue') && current.draft?.repairFlow ? { reviewLoop: true } : {}) } : undefined
         await this.replace(current, { status: safe.code === 'CANCELLED' ? 'cancelled' : safe.code === 'NEEDS_INPUT' ? 'needs_input' : 'failed', question, error: safe.message, events: [...current.events, { at: now(), kind: safe.code === 'NEEDS_INPUT' ? 'warning' : 'error', text: safe.message }] })
       }
       throw safe
@@ -156,7 +159,7 @@ export class CasePlanningService {
     const sourceFingerprint = this.sourceFingerprint(project.input, snapshot)
     if (!!project.draft.sourceFingerprint !== !!project.draft.definitionFingerprint || (project.draft.sourceFingerprint ? project.draft.sourceFingerprint !== sourceFingerprint : !!project.input.referenceRepository) || project.draft.definitionFingerprint && project.draft.definitionFingerprint !== planningDigest({ baseline: project.draft.baseline, cases: project.draft.cases })) throw new PlanningError('SOURCE_CHANGED')
     if (planningDigest(project.draft.cases) === planningDigest(draft.cases)) return project
-    return this.replace(project, { status: 'draft', draft: { ...draft, sourceFingerprint }, error: undefined, events: [...project.events, { at: now(), kind: 'info', text: `planning:generation:${randomUUID()}` }, { at: now(), kind: 'info', text: `Manually edited ${caseId}; all prior design reviews invalidated. Review again before publication.` }] })
+    return this.replace(project, { status: 'draft', draft: { ...draft, sourceFingerprint }, error: undefined, events: [...project.events, { at: now(), kind: 'info', text: `planning:generation:${randomUUID()}` }, { at: now(), kind: 'info', text: `Manually edited ${caseId}; the publication review is no longer current. Review changed and affected cases before publication.` }] })
   }
 
   private optimizedDraft(previous: PlanningDraft, draft: PlanningDraft, operation: PlanningOperation, sourceFingerprint: string): PlanningDraft {
@@ -172,9 +175,22 @@ export class CasePlanningService {
     if (typeof answer !== 'string' || !answer.trim() || answer.length > 3000 || !project.question.allowFreeform && !project.question.choices.includes(answer.trim())) throw new PlanningError('INVALID_INPUT', 'instruction')
     if ((project.clarifications?.length || 0) >= 20) throw new PlanningError('INVALID_INPUT', 'instruction')
     const value = this.sanitize(answer.trim(), '', 3000)
+    const clarifications = [...project.clarifications || [], { question: project.question, answer: value, answeredAt: now() }]
+    const draft = project.draft
+    if (draft?.repairFlow && project.question.reviewLoop) {
+      const workspace = join(await this.storageRoot(), 'testing', 'planning', id, 'workspace')
+      await this.sources(project.input); await this.verifyWorkspace(project.input, workspace)
+      const reference = await this.referenceFingerprint(workspace, !!project.input.referenceRepository)
+      if (draft.sourceFingerprint !== this.sourceFingerprint(project.input, reference) || draft.definitionFingerprint !== planningDigest({ baseline: draft.baseline, cases: draft.cases })) throw new PlanningError('SOURCE_CHANGED')
+      const input = { ...project.input, reviewClarification: JSON.stringify(clarifications.filter(item => item.question.reviewLoop).map(item => ({ question: item.question.text, answer: item.answer }))) }
+      const flow = structuredClone(draft.repairFlow)
+      if (draft.reviewBatches?.length && flow.phase === 'review') flow.history.push({ round: flow.round, definitionFingerprint: draft.definitionFingerprint!, batches: structuredClone(draft.reviewBatches) })
+      flow.round++; flow.phase = 'review'; flow.pending = []; delete flow.stopReason
+      return this.replace(project, { status: 'draft', input, question: undefined, error: undefined, clarifications, draft: { ...draft, sourceFingerprint: this.sourceFingerprint(input, reference), assessment: undefined, customReview: undefined, reviewBatches: [], repairFlow: flow }, events: [...project.events, { at: now(), kind: 'info', text: 'Planning review clarification saved; re-reviewing the saved definitions.' }] })
+    }
     const instruction = `${project.input.instruction}\n\nUser-confirmed planning clarification:\n${JSON.stringify({ question: project.question.text, answer: value })}`
     const input = this.input({ ...project.input, instruction })
-    return this.replace(project, { status: 'draft', input, question: undefined, error: undefined, draft: undefined, clarifications: [...project.clarifications || [], { question: project.question, answer: value, answeredAt: now() }], events: [...project.events, { at: now(), kind: 'info', text: 'Planning clarification answered; a fresh generation is required.' }] })
+    return this.replace(project, { status: 'draft', input, question: undefined, error: undefined, draft: undefined, clarifications, events: [...project.events, { at: now(), kind: 'info', text: 'Planning clarification answered; a fresh generation is required.' }] })
   }
 
   async publish(ownerId: number, id: string): Promise<CasePackage> {
@@ -438,7 +454,7 @@ export class CasePlanningService {
   }
 
   private sourceFingerprint(input: PlanningInput, referenceSnapshot: string): string {
-    return planningDigest({ requirements: input.requirements, instruction: input.instruction, sources: input.sources.map(({ id, kind, name, sha256, sizeBytes }) => ({ id, kind, name, sha256, sizeBytes })), referenceRepository: input.referenceRepository, referenceBranch: input.referenceBranch, referenceSnapshot, modelId: input.modelId, rulesVersion: planningRulesVersion })
+    return planningDigest({ requirements: input.requirements, instruction: input.instruction, ...(input.reviewClarification ? { reviewClarification: input.reviewClarification } : {}), sources: input.sources.map(({ id, kind, name, sha256, sizeBytes }) => ({ id, kind, name, sha256, sizeBytes })), referenceRepository: input.referenceRepository, referenceBranch: input.referenceBranch, referenceSnapshot, modelId: input.modelId, rulesVersion: planningRulesVersion })
   }
 
   private async ensurePublication(project: PlanningProject): Promise<void> {
@@ -491,15 +507,32 @@ export class CasePlanningService {
 
   private safeAssessment(assessment: NonNullable<NonNullable<PlanningProject['draft']>['assessment']>, token: string) {
     const safe = structuredClone(assessment)
-    safe.issues = safe.issues.map(text => this.sanitize(text, token))
-    safe.caseIssues = safe.caseIssues?.map(item => ({ ...item, message: this.sanitize(item.message, token) }))
-    safe.findings = safe.findings?.map(item => ({ ...item, message: this.sanitize(item.message, token) }))
+    safe.issues = safe.issues.map(text => this.sanitize(text, token, 2000))
+    safe.caseIssues = safe.caseIssues?.map(item => ({ ...item, message: this.sanitize(item.message, token, 2000) }))
+    safe.findings = safe.findings?.map(item => ({ ...item, message: this.sanitize(item.message, token, 2000) }))
     return safe
   }
 
   private safeDraft(draft: PlanningDraft, sourceFingerprint: string, token: string): PlanningDraft {
-    const cleanBatches = (items: NonNullable<PlanningDraft['reviewBatches']>) => items.map(item => ({ caseIds: [...item.caseIds], result: { qualified: item.result.qualified, issues: item.result.issues.map(text => this.sanitize(text, token)), caseIssues: item.result.caseIssues.map(issue => ({ caseId: issue.caseId, message: this.sanitize(issue.message, token) })) } }))
+    const cleanBatches = (items: NonNullable<PlanningDraft['reviewBatches']>) => items.map(item => ({ caseIds: [...item.caseIds], ...(item.reused ? { reused: true as const } : {}), result: { qualified: item.result.qualified, issues: item.result.issues.map(text => this.sanitize(text, token, 2000)), caseIssues: item.result.caseIssues.map(issue => ({ caseId: issue.caseId, message: this.sanitize(issue.message, token, 2000) })), ...(item.result.caseVerdicts ? { caseVerdicts: structuredClone(item.result.caseVerdicts) } : {}) } }))
     const cases = planningDefinitions(draft.cases)
-    return { baseline: structuredClone(draft.baseline), cases, sourceFingerprint, definitionFingerprint: planningDigest({ baseline: draft.baseline, cases }), ...(draft.assessment ? { assessment: this.safeAssessment(draft.assessment, token) } : {}), reviewBatches: cleanBatches(draft.reviewBatches || []), ...(draft.customReview ? { customReview: { ...structuredClone(draft.customReview), reason: this.sanitize(draft.customReview.reason, token, 2000), batches: cleanBatches(draft.customReview.batches), ...(draft.customReview.assessment ? { assessment: this.safeAssessment(draft.customReview.assessment, token) } : {}) } } : {}) }
+    const records = draft.caseReviewRecords?.filter(item => cases.some(reviewed => reviewed.id === item.caseId)).map(item => {
+      const { reversal, messages, ...record } = item
+      return { ...record, ...(messages?.length ? { messages: messages.map(text => this.sanitize(text, token, 2000)) } : {}), ...(reversal ? { reversal: {
+        previousCheckedAt: reversal.previousCheckedAt, reportedAt: reversal.reportedAt, finding: this.sanitize(reversal.finding, token, 2000), ...(reversal.evidence ? { evidence: {
+          ...reversal.evidence,
+          requirementQuote: this.sanitize(reversal.evidence.requirementQuote, token, 800), caseQuote: this.sanitize(reversal.evidence.caseQuote, token, 800), consequence: this.sanitize(reversal.evidence.consequence, token, 1000),
+        } } : {}),
+      } } : {}) }
+    })
+    const flow = draft.repairFlow
+    const repairFlow = flow && {
+      ...structuredClone(flow), history: flow.history.map(entry => ({ ...entry, batches: cleanBatches(entry.batches) })),
+      changes: flow.changes.map(change => ({ ...change, priorAssertions: change.priorAssertions.map(text => this.sanitize(text, token, 2000)) })),
+      discarded: flow.discarded?.map(item => ({ ...item, reason: this.sanitize(item.reason, token), diagnostics: item.diagnostics?.map(({ field, message }) => ({ field: this.sanitize(field, token, 80), message: this.sanitize(message, token) })) })),
+      manual: flow.manual?.map(item => ({ ...item, reason: this.sanitize(item.reason, token) })),
+      ...(flow.stopReason ? { stopReason: this.sanitize(flow.stopReason, token) } : {}),
+    }
+    return { baseline: structuredClone(draft.baseline), cases, sourceFingerprint, definitionFingerprint: planningDigest({ baseline: draft.baseline, cases }), ...(draft.generationRequests !== undefined ? { generationRequests: draft.generationRequests } : {}), ...(draft.assessment ? { assessment: this.safeAssessment(draft.assessment, token) } : {}), reviewBatches: cleanBatches(draft.reviewBatches || []), ...(records?.length ? { caseReviewRecords: structuredClone(records) } : {}), ...(repairFlow ? { repairFlow } : {}), ...(draft.customReview ? { customReview: { ...structuredClone(draft.customReview), reason: this.sanitize(draft.customReview.reason, token, 2000), batches: cleanBatches(draft.customReview.batches), ...(draft.customReview.assessment ? { assessment: this.safeAssessment(draft.customReview.assessment, token) } : {}) } } : {}) }
   }
 }
