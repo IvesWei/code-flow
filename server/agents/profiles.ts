@@ -1,4 +1,4 @@
-export type AgentRole = 'requirements' | 'design' | 'coding' | 'test-planning' | 'test-review' | 'test-authoring' | 'test-implementation' | 'browser-planning'
+export type AgentRole = 'requirements' | 'design' | 'ui-design' | 'coding' | 'test-planning' | 'test-review' | 'test-authoring' | 'test-implementation' | 'browser-planning'
 
 interface AgentProfile {
   purpose: string
@@ -19,6 +19,10 @@ export const agentProfiles: Readonly<Record<AgentRole, AgentProfile>> = {
   design: {
     purpose: 'Design or adjust only the supplied confirmed requirement scope. Preserve requirement IDs and decisions. Do not redefine requirements, edit application code or approve work.',
     tools: [...workspaceTools, 'ui_ux_search'], permissions: [], children: [], maxRequests: 12, maxTools: 128,
+  },
+  'ui-design': {
+    purpose: 'Generate structured UI design artboard proposals or safe vector/component asset candidates using only the supplied style version and asset catalog. Return strict JSON matching the contract. Do not emit arbitrary HTML/JS/CSS, execute commands, modify code or approve assets.',
+    tools: [], permissions: [], children: [], maxRequests: 4, maxTools: 0,
   },
   coding: {
     purpose: 'Implement the supplied task in its assigned workspace. Business decisions, publication, workflow transitions and approvals belong to the platform.',

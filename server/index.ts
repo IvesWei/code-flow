@@ -27,6 +27,8 @@ import { registerTestingLinks } from './http/testing-links.js'
 import { initializeRequirementsStorage } from './requirements/runtime.js'
 import { registerRequirementsRoutes } from './http/requirements.js'
 import { CodingLaunchGate, RequirementCodingHandoff } from './requirements/coding-handoff.js'
+import { initializeUiDesignStorage } from './ui-design/runtime.js'
+import { registerUiDesignRoutes } from './http/ui-design.js'
 
 console.log(`[startup] API 入口开始，PID ${process.pid}，Node ${process.version}`)
 const startup = new StartupDiagnostics()
@@ -38,6 +40,8 @@ const testingStorage = await initializeTestingStorage(root, storage.backend)
 if (testingStorage.error) console.error(`[startup] ${testingStorage.error}`)
 const requirementsStorage = await initializeRequirementsStorage(root, storage.backend)
 if (requirementsStorage.error) console.error(`[startup] ${requirementsStorage.error}`)
+const uiDesignStorage = await initializeUiDesignStorage(root, storage.backend)
+if (uiDesignStorage.error) console.error(`[startup] ${uiDesignStorage.error}`)
 const store = storage.store
 const worker = new CodingWorker(store, root)
 const publishing = new Set<string>()
@@ -46,6 +50,7 @@ const app = express()
 app.disable('x-powered-by')
 app.use('/api/testing', express.json({ limit: '4mb' }))
 app.use('/api/requirements', express.json({ limit: '4mb' }))
+app.use('/api/ui-design', express.json({ limit: '4mb' }))
 app.use(express.json({ limit: '32kb' }))
 app.use('/api', (request, response, next) => {
   const origin = request.get('origin')
@@ -76,6 +81,7 @@ registerTestingRoutes(app, testingStorage.repository, { root, authenticate: auth
 const launchGate = new CodingLaunchGate()
 const coding = new RequirementCodingHandoff(root, store, launchGate, (...args) => { void worker.execute(...args) })
 const requirementsService = registerRequirementsRoutes(app, requirementsStorage.repository, { root, coding, design: designHandoff, authenticate: authenticatedUser, unavailableReason: requirementsStorage.error })
+const uiDesignService = registerUiDesignRoutes(app, uiDesignStorage.repository, { root, authenticate: authenticatedUser, requirements: requirementsStorage.repository, unavailableReason: uiDesignStorage.error })
 app.use('/api', storageResponse(store))
 app.get('/api/copilot/models', async (request, response) => {
   response.set('Cache-Control', 'no-store')
@@ -295,10 +301,16 @@ app.use((error: Error, _request: express.Request, response: express.Response, _n
 
 const port = Number(process.env.PORT || 3001)
 async function closeStorage(): Promise<void> {
-  try { await requirementsService?.close() }
+  try { await uiDesignService?.close() }
   finally {
-    try { await requirementsStorage.close() }
-    finally { try { await testingStorage.close() } finally { await storage.close() } }
+    try { await uiDesignStorage.close() }
+    finally {
+      try { await requirementsService?.close() }
+      finally {
+        try { await requirementsStorage.close() }
+        finally { try { await testingStorage.close() } finally { await storage.close() } }
+      }
+    }
   }
 }
 const listening = startup.begin('API 端口监听')

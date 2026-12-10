@@ -173,7 +173,7 @@
         <h1>当前系统架构</h1>
         <p class="lead">按业务模块组织的全栈模块化单体。平台掌握流程与审批，专业 Agent 负责阶段任务，确定性服务负责实际执行。不是自治 Agent 网络，也不是微服务部署图。</p>
       </div>
-      <div class="stamp"><strong>源码核对日期</strong><time datetime="2026-12-04">2026-12-04</time><br>已核对：测试环境的源码候选、批量审查与登录核验<br><span class="pill">离线可读 · 非运行监控</span></div>
+      <div class="stamp"><strong>源码核对日期</strong><time datetime="2026-12-10">2026-12-10</time><br>已核对：UI 设计工作室、风格/资产版本库与受控 ui-design Agent<br><span class="pill">离线可读 · 非运行监控</span></div>
     </div>
 
     <section id="overview" aria-labelledby="overview-title">
@@ -182,9 +182,10 @@
         <div class="layer-title">浏览器 / React 19 + React Router 7 <span>共享闭环导航、顶栏与记录栏；前端与 API 独立启动</span></div>
         <div class="grid four">
           <article class="node"><span class="kind">WORKSPACE 01</span><h3>需求与设计</h3><code>/requirements<br>/requirements/:projectId</code><p>材料、澄清、PRD、原型与导出；确认后交接开发或测试规划</p></article>
-          <article class="node"><span class="kind">WORKSPACE 02</span><h3>代码开发</h3><code>/</code><p>按仓授权编码、差异审阅、人工审批与分支交付；详情只显示编码阶段</p></article>
-          <article class="node"><span class="kind">WORKSPACE 03</span><h3>用例规划</h3><code>/planning</code><p>基线与澄清、增量与全量复审、不可变用例包发布</p></article>
-          <article class="node"><span class="kind">WORKSPACE 04</span><h3>用例执行</h3><code>/execution</code><p>仓库与 QA 版本核验，或手动登录测试站点后执行页面用例</p></article>
+          <article class="node"><span class="kind">WORKSPACE 02</span><h3>UI 设计工作室</h3><code>/ui-design<br>/ui-design/:documentId</code><p>多画板结构化画布、风格与资产版本库、AI 候选生成对比与规范导出</p></article>
+          <article class="node"><span class="kind">WORKSPACE 03</span><h3>代码开发</h3><code>/</code><p>按仓授权编码、差异审阅、人工审批与分支交付；详情只显示编码阶段</p></article>
+          <article class="node"><span class="kind">WORKSPACE 04</span><h3>用例规划</h3><code>/planning</code><p>基线与澄清、增量与全量复审、不可变用例包发布</p></article>
+          <article class="node"><span class="kind">WORKSPACE 05</span><h3>用例执行</h3><code>/execution</code><p>仓库与 QA 版本核验，或手动登录测试站点后执行页面用例</p></article>
         </div>
         <div class="arrow">HTTP JSON 请求 / 轮询读取进度与产物</div>
         <article class="node soft"><span class="kind">API ENTRY / EXPRESS 5</span><h3>server/index.ts + server/http</h3><p>GitHub OAuth、HttpOnly 会话、用户归属、Origin 校验、上传与 API 路由；开发时由 Vite 代理 /api。</p><a data-source href="../server/index.ts">查看 API 组装入口</a></article>
@@ -193,6 +194,7 @@
           <div class="layer-title">业务编排模块 <span>共享 Node.js 服务进程；业务状态仍由 Service / Worker 持有</span></div>
           <div class="grid four">
             <article class="node"><h3>RequirementService</h3><p>编排取证、澄清、PRD 与设计；按修订补充产物。阶段任务 → 平台进度与会话审计 → 属主只读执行记录。</p><a data-source href="../server/requirements/service.ts">requirements/service.ts</a></article>
+            <article class="node"><h3>UiDesignService</h3><p>管理设计稿、不可变风格与资产版本、AI 候选校验与人工采纳、快照确认及规范导出。</p><a data-source href="../server/ui-design/service.ts">ui-design/service.ts</a></article>
             <article class="node"><h3>CodingWorker</h3><p>按仓冻结基线、受限编码、范围复核和发布等待；保留旧单仓的交付前工程检查</p><a data-source href="../server/execution/worker.ts">execution/worker.ts</a></article>
             <article class="node"><h3>CasePlanningService</h3><p>来源版本与逐条审查证据、生成和修订、不可变用例包</p><a data-source href="../server/testing/planning-service.ts">testing/planning-service.ts</a></article>
             <article class="node"><h3>TestExecutionService</h3><p>工作区、提案校验、安装与绑定审批、实际执行</p><a data-source href="../server/testing/execution-service.ts">testing/execution-service.ts</a></article>
@@ -201,7 +203,7 @@
         <div class="grid three">
           <div class="branch">
             <div class="arrow">调用指定角色</div>
-            <article class="node agent"><span class="kind">CONTROLLED AGENTS</span><h3>角色与执行边界</h3><p>profiles / runtime / workspace：不可变交接、权限交集、指纹校验、互斥、预算和生命周期审计。</p><a href="#agents">查看 8 个角色及调用边界</a></article>
+            <article class="node agent"><span class="kind">CONTROLLED AGENTS</span><h3>角色与执行边界</h3><p>profiles / runtime / workspace：不可变交接、权限交集、指纹校验、互斥、预算和生命周期审计。</p><a href="#agents">查看 9 个角色及调用边界</a></article>
             <div class="arrow">创建 / 恢复会话，提交 send</div>
             <article class="node"><h3>GitHub Copilot SDK → CLI → 模型服务</h3><p>专业任务通过 SDK 会话执行。SDK 事件由服务端消费并存储，再由页面读取；不是浏览器 SSE。</p><a data-source href="../server/execution/copilot-session.ts">查看编码会话封装</a></article>
           </div>
@@ -234,6 +236,7 @@
             <tr><td>前端工作区</td><td>AppRouter → 各业务工作区 → /api</td><td>入口、懒加载与导航；非浏览器直连模型。编码表单经 multipart 建立任务，与需求交接共用启动互斥和仓库计划。<br><a data-source href="../src/app/AppRouter.tsx">src/app/AppRouter.tsx</a> · <a data-source href="../server/http/task-creation.ts">上传与建任务</a></td></tr>
             <tr><td>认证与访问控制</td><td>HTTP → 认证 / 来源 / 用户归属 → 业务模块</td><td>不是交给 Agent 决定谁能访问。<br><a data-source href="../server/security/auth.ts">security/auth.ts</a> · <a data-source href="../server/security/access.ts">security/access.ts</a></td></tr>
             <tr><td>需求与设计</td><td>HTTP → RequirementService → RequirementAgent / DesignAgent</td><td>证据、澄清、PRD、原型及调整；保留专属原型会话。创建时将仓库、分支和目录作为项目配置保存，不依赖快照成功；只有成功快照才进入原始资料。详情分别回显配置和快照来源，旧快照只读校验后解析记录。PRD 重试由平台验证取证和候选，模型仅提议字段补丁。<br><a data-source href="../server/http/requirements.ts">http/requirements.ts</a> · <a data-source href="../server/requirements/model.ts">requirements/model.ts</a> · <a data-source href="../server/requirements/prd-authoring.ts">prd-authoring.ts</a> · <a data-source href="../server/requirements/prd-repair.ts">prd-repair.ts</a> · <a data-source href="../server/requirements/prototype-adjustment.ts">prototype-adjustment.ts</a></td></tr>
+            <tr><td>UI 设计工作室</td><td>HTTP → UiDesignService → CopilotUiDesignModel (ui-design) → JSON / MySQL 存储</td><td>独立多画板结构化画布（React DOM/CSS + SVG 选框）、不可变风格版本库与资产库（图标/Logo 安全 SVG、图片、结构化组件）。模型仅返回受限 JSON 提案，平台核验节点结构、SVG 白名单与必用资产合规，不覆盖编辑中草稿，资产与设计稿均经人工确认后入库或采纳。<br><a data-source href="../server/http/ui-design.ts">http/ui-design.ts</a> · <a data-source href="../server/ui-design/service.ts">ui-design/service.ts</a> · <a data-source href="../server/ui-design/model.ts">ui-design/model.ts</a> · <a data-source href="../server/ui-design/validation.ts">ui-design/validation.ts</a> · <a data-source href="../server/ui-design/repository.ts">ui-design/repository.ts</a> · <a data-source href="../shared/ui-design.ts">shared/ui-design.ts</a></td></tr>
             <tr><td>编码与交付</td><td>CodingWorker → CodingAgent → 仓库工具 → 人工交付 → TaskStore</td><td>分仓只写授权模块。平台复核差异、冻结清单，人决定是否推送；新旧任务均在代码交付处完成，历史自测只读，不触发独立测试。<br><a data-source href="../server/execution/coding-agent.ts">CodingAgent</a> · <a data-source href="../server/git/repository-workspace.ts">签出与文件边界</a> · <a data-source href="../server/tasks/delivery.ts">交付状态</a> · <a data-source href="../src/features/coding/CodingWorkspace.tsx">编码详情与归档</a></td></tr>
             <tr><td>设计交接开发（可选）</td><td>RequirementCodingHandoff → RequirementService / TaskStore → CodingWorker</td><td>从当前已确认修订制作开发材料，核对基线，登记关联并持久化任务，再派发给既有 worker。两侧状态独立；不经过发布审批，也不代替它。<br><a data-source href="../src/features/requirements/CodingHandoff.tsx">需求侧入口</a> · <a data-source href="../server/requirements/coding-handoff.ts">交接服务</a> · <a data-source href="../server/requirements/coding-materials.ts">材料与哈希</a></td></tr>
             <tr><td>阶段任务执行记录</td><td>任务记录 → 需求 HTTP → RequirementService → JSON / MySQL 审计投影</td><td>按属主、项目和任务读取；按会话及请求呈现真实模型轮次、工具结果状态、用量与可见回复。平台进度以任务 ID 关联，未归属旧事件单列。只读分页，不返回提示词、工具参数、附件、检查点或隐藏推理，不触发 Agent。<br><a data-source href="../src/features/requirements/RequirementActivity.tsx">选择与折叠</a> · <a data-source href="../server/http/requirements.ts">读取接口</a> · <a data-source href="../server/requirements/job-trace.ts">展示字段</a></td></tr>
@@ -251,7 +254,7 @@
     </section>
 
     <section id="flows" aria-labelledby="flows-title">
-      <div class="section-heading"><h2 id="flows-title"><span class="section-number">03</span>三条业务流程</h2><p>箭头表示业务主路径，不意味着模型可跳过确认自动推进</p></div>
+      <div class="section-heading"><h2 id="flows-title"><span class="section-number">03</span>四条业务流程</h2><p>箭头表示业务主路径，不意味着模型可跳过确认自动推进</p></div>
       <article class="panel workflow">
         <h3>需求与设计</h3>
         <ol class="flow">
@@ -312,12 +315,24 @@
         <p><strong>默认限制：</strong>跨站 API、页面跳转及 WebSocket 被拦截；每个环境可登记最多 8 个精确 HTTPS 静态来源。只代理脚本、样式、图片、字体的 GET/HEAD，不转发浏览器凭证或引用页，不接受资源端 Cookie 或重定向。脚本、样式受阻时仅记录最多五组来源与原因，不记录资源路径或参数。</p>
         <p><strong>访问非同源域名：</strong>环境显式配置 <code>allowCrossOrigin</code> 后，由本机 Chrome 原生发出请求、处理同窗口跳转，仍遵守浏览器安全规则。静态资源名单在此模式不参与拦截；弹窗、下载和 Service Worker 限制不变。停留外域时保留人工登录会话，不将该页作为就绪证据；用例跳到外域时停止后续操作。改变策略后旧批次不能切换配置。这不是 OS 或网络沙箱。</p>
       </article>
+      <article class="panel workflow">
+        <h3>UI 设计工作室</h3>
+        <ol class="flow">
+          <li><strong>维护风格与资产库</strong><span>发布不可变风格变量版本与图标/Logo/图片/组件版本</span></li>
+          <li><strong>发起 AI 资产候选</strong><span>按指定风格生成矢量或组件候选；人工审核后入库</span></li>
+          <li><strong>选择必用与参考资产</strong><span>描述界面需求，绑定精确风格版本与必用/参考资产</span></li>
+          <li><strong>结构化生成与校验</strong><span>无工具 Agent 返回节点树 JSON；平台核验安全与必用资产</span></li>
+          <li><strong>画布对比与编辑</strong><span>保留编辑中草稿；预览对比后采纳，支持撤销与属性编辑</span></li>
+          <li><strong>快照确认与导出</strong><span>冻结不可变版本并人工确认，导出 2x PNG、设计包或交付规范</span></li>
+        </ol>
+        <p>工作台外壳样式与设计稿风格变量隔离，切换品牌风格仅作用于画板。不渲染任意模型 HTML/JS/CSS，不支持实时多人协作或 Figma 双向同步。见<a data-source href="../src/features/ui-design/UiDesignWorkspace.tsx">UI 设计工作区</a>与<a data-source href="../server/ui-design/runtime.ts">独立存储组装</a>。</p>
+      </article>
     </section>
 
     <section id="agents" aria-labelledby="agents-title">
       <div class="section-heading"><h2 id="agents-title"><span class="section-number">04</span>受控 Agent 边界</h2><p>角色不是独立进程；平台可配置子角色，模型不能自行委派</p></div>
       <div class="boundary">
-        <div class="layer-title">平台入口角色 <span>需求 / 设计 / 编码 / 独立测试规划 / 独立测试实现</span></div>
+        <div class="layer-title">平台入口角色 <span>需求 / 设计 / UI 设计 / 编码 / 独立测试规划 / 独立测试实现</span></div>
         <div class="grid two">
           <article class="node"><h3>历史编码自测阶段</h3><code>coding → test-planning / test-authoring / test-review / browser-planning</code><p>仅旧自测路径由平台选择子角色并共用根预算。新分仓交付不进入此链。</p></article>
           <article class="node"><h3>测试规划中的独立评审</h3><code>test-planning → test-review</code><p>平台调度独立的只读会话：评审比对原始依据、定义和上轮意见；规划角色返回修订候选。模型不能自行调度、写入草稿、发布或执行。</p></article>
@@ -325,7 +340,7 @@
       </div>
       <p class="notice">统一边界来源：<a data-source href="../server/agents/profiles.ts">agents/profiles.ts</a>、<a data-source href="../server/agents/runtime.ts">agents/runtime.ts</a>、<a data-source href="../server/agents/workspace.ts">agents/workspace.ts</a>。以下数字是每次根执行及对应角色的 SDK <code>send</code> / 工具尝试上限，不是 token 或金额硬上限。</p>
       <div class="grid four" id="role-cards" style="margin-top:14px" aria-label="Agent 角色清单"></div>
-      <noscript><p class="notice">角色清单需要启用 JavaScript 展开：requirements、design、coding、test-planning、test-review、test-authoring、test-implementation、browser-planning。其余架构与流程可直接阅读。</p></noscript>
+      <noscript><p class="notice">角色清单需要启用 JavaScript 展开：requirements、design、ui-design、coding、test-planning、test-review、test-authoring、test-implementation、browser-planning。其余架构与流程可直接阅读。</p></noscript>
       <div class="grid three guard">
         <article class="node"><h3>交接与旧版本防护</h3><p>输入复制并冻结，交接记录版本和指纹；模型返回后及最终保存时核验来源，取消或过期结果不覆盖新版本。</p></article>
         <article class="node"><h3>权限与执行防护</h3><p>角色限制与原权限取交集；直接文件访问限制工作区和精确只读附件。审批、安装、测试和发布仍由平台控制。</p></article>
@@ -349,9 +364,10 @@
   </main>
   <script id="architecture-snapshot" type="application/json">
   {
-    "routes": ["/", "/planning", "/execution", "/requirements", "/requirements/:projectId"],
-    "apiRegistrations": ["registerTaskReads", "registerTaskCreation", "registerExecutionBindings", "registerTestingRoutes", "registerTestingLinks", "registerRequirementsRoutes"],
-    "components": {"RequirementService":"server/requirements/service.ts","RequirementCodingHandoff":"server/requirements/coding-handoff.ts","CodingWorker":"server/execution/worker.ts","CasePlanningService":"server/testing/planning-service.ts","TestExecutionService":"server/testing/execution-service.ts","TestBrowserSessions":"server/testing/browser-sessions.ts"},
+    "routes": ["/", "/planning", "/execution", "/requirements", "/requirements/:projectId", "/ui-design", "/ui-design/:documentId"],
+    "apiRegistrations": ["registerTaskReads", "registerTaskCreation", "registerExecutionBindings", "registerTestingRoutes", "registerTestingLinks", "registerRequirementsRoutes", "registerUiDesignRoutes"],
+    "components": {"RequirementService":"server/requirements/service.ts","RequirementCodingHandoff":"server/requirements/coding-handoff.ts","UiDesignService":"server/ui-design/service.ts","CodingWorker":"server/execution/worker.ts","CasePlanningService":"server/testing/planning-service.ts","TestExecutionService":"server/testing/execution-service.ts","TestBrowserSessions":"server/testing/browser-sessions.ts"},
+    "uiDesignStudio": {"routes":["/ui-design","/ui-design/:documentId"],"api":"/api/ui-design","renderer":"React DOM/CSS + SVG selection overlay; no arbitrary HTML/JS/CSS","versioning":"immutable UiStyleVersion, UiAssetVersion and UiDocumentSnapshot; upgrades never alter existing drafts","svgPolicy":"parse5 AST allowlist sanitization; no scripts, foreignObject, event handlers or external urls","aiBoundary":"non-destructive candidate artboards and asset candidates; explicit required vs reference asset compliance; human approval required before adopt or library publish","storage":"DATA_DIR/ui-design JSON + owner-scoped image files by default; optional MySQL table via sql/mysql-ui-design-schema.sql with no silent JSON fallback"},
     "qaExecution": {"registry":"CODEFLOW_QA_ENVIRONMENTS","enable":"CODEFLOW_QA_ISOLATED_RUNNER=1 (operator attestation, not a sandbox)","preflight":"Chromium smoke check; read-only QA readiness contract; compare deployed commits and deployment ID","approval":"existing source and assertion binding approval remains mandatory","recheck":"on start and after formal execution","debugCountsAsFormal":false},
     "executionPreparation": {"trigger":"explicit POST /api/testing/executions/:id/prepare for repository mode only","gate":"clone, verify commit and save workspace fingerprint before implementation; separate from QA preflight","failure":"blocked at cloning without workspace; optional preparationFailure enum in execution JSON; no raw Git output or per-case results","legacy":"display first-step blocker for blocked repository records without workspace, no data migration","retry":"user initiated; poll after 202 even if initial version is stale, never replay automatically"},
     "browserExecution": {"registry":"per-owner data/testing-browser-environments/{ownerId}.json + optional read-only CODEFLOW_BROWSER_ENVIRONMENTS","enable":"enabled by default; CODEFLOW_BROWSER_LOCAL_RUNNER=0 disables local browser environments","api":["GET /api/testing/browser-environments","POST /api/testing/browser-environments","PUT /api/testing/browser-environments/:id","DELETE /api/testing/browser-environments/:id","POST /api/testing/executions (targetMode:browser)","POST /api/testing/executions/:id/browser/{open,check,close,start}","POST /api/testing/executions/:id/browser/bindings/:caseId","POST /api/testing/executions/:id/browser/source-plans","POST /api/testing/executions/:id/browser/source-approval"],"identity":["ownerId","batch","registry revision","package fingerprint","approval version"],"session":"temporary local visible Chrome, one per API, bounded to 30 minutes, same context for manual login and execution","loginEvidence":{"scope":"registered business path in the same Chrome session","match":"unique visible exact configured marker, otherwise unique visible exact text if no visible type match","reject":"login path, visible login input, observed 401, business document 403, off-origin, wrong business path or no unique visible match","storage":"browserCheck.marker enum only; no page content, screenshots or tokens"},"network":{"field":"allowCrossOrigin","default":false,"enabled":"Chrome handles cross-origin requests, WebSocket and same-window navigation natively; no API-side request proxy","unchanged":"browser web security, disabled service workers, restricted downloads and no extra windows","scope":"login and check entries share the registered origin; readiness and automated evidence require that origin; outside_environment is not a network denial"},"staticResources":{"config":"optional revision-bound staticOrigins, up to 8 exact HTTPS origins, active only in restricted mode","methods":["GET","HEAD"],"types":["script","stylesheet","image","font"],"transport":"no browser credentials, referrers, CDN cookies or redirects; MIME and CORS checks","diagnostics":"static_resources_blocked for script/style failures; up to 5 origin and reason pairs without full URLs"},"sourcePlans":{"git":"explicit and optional; bounded read-only snapshot of a resolved frontend commit, no checkout","parser":"local TypeScript and HTML static index, exact names and routes; only full mappings of frozen case steps and ordered assertions","exceptions":"explicit diagnostics; regeneration affects only unconfirmed pending selected cases","storage":"browserSource and browserCandidate reference metadata, bounded plans, file locations or reasons; no raw source","approval":"only a checked live session and an explicit version-bound list can atomically confirm saved candidate plans","runAutomatically":false},"approval":"explicit individual form or source-candidate bulk approval; bounded click/fill and ordered original assertion IDs or manual blocked reason","storage":"per-owner environment JSON without credentials plus approved mappings, safe status codes and structured assertion outcomes in existing execution JSON; no session export","replay":"explicit start or continue pending cases after login; no automatic replay","model":false,"versionVerified":false},
@@ -368,6 +384,7 @@
     "roles": {
       "requirements": {"label":"需求 Agent","scope":"分析证据、澄清与编写 PRD；字段修正只提议指定路径的补丁；业务评审只提议变更和选图。两者禁工具，不执行代码或确认修订。","source":"server/requirements/model.ts","tools":["workspace_list","workspace_search","workspace_read","workspace_write_notes"],"permissions":[],"children":[],"maxRequests":12,"maxTools":128},
       "design": {"label":"设计 Agent","scope":"基于已确认 PRD 生成或调整目标原型；现状图作业只按变更前源码生成提案。模型不截图、不确认。","source":"server/requirements/model.ts","tools":["workspace_list","workspace_search","workspace_read","workspace_write_notes","ui_ux_search"],"permissions":[],"children":[],"maxRequests":12,"maxTools":128},
+      "ui-design": {"label":"UI 设计工作室 Agent","scope":"基于指定风格变量与资产版本目录生成结构化画板或安全矢量/组件候选 JSON；无工具权限，不输出任意 HTML/JS/CSS，不直接覆盖草稿或发布资产。","source":"server/ui-design/model.ts","tools":[],"permissions":[],"children":[],"maxRequests":4,"maxTools":0},
       "coding": {"label":"编码 Agent","scope":"角色总上限见下；分仓任务只开放受授权的仓库工具，不开放 shell、不启动自测。审批、发布和状态由平台控制。","source":"server/execution/coding-agent.ts","tools":null,"permissions":["read","write","shell"],"children":["test-planning","test-authoring","test-review","browser-planning"],"maxRequests":256,"maxTools":4096},
       "test-planning": {"label":"测试规划 Agent","scope":"依据原始需求生成验收基线与用例定义，不执行测试。","source":"server/testing/planning-model.ts","tools":["view","glob","grep","ask_user"],"permissions":["read"],"children":["test-review"],"maxRequests":256,"maxTools":2048},
       "test-review": {"label":"测试评审角色","scope":"独立核对定义与原始依据，返回问题；不能自行批准或修改。","source":"server/testing/planning-model.ts","tools":["view","glob","grep","ask_user"],"permissions":["read"],"children":[],"maxRequests":128,"maxTools":1024},
@@ -395,8 +412,8 @@
       for (const [label, value] of [
         ['SDK send', `${profile.maxRequests} 次`],
         ['工具尝试', `${profile.maxTools} 次`],
-        ['权限种类', profile.permissions.join(' / ') || '仅专用工作区工具'],
-        ['工具范围', profile.tools ? profile.tools.join(' / ') : 'SDK 工具 + 原有权限和路径检查'],
+        ['权限种类', profile.permissions.join(' / ') || (profile.tools && profile.tools.length === 0 ? '无工具/文件权限' : '仅专用工作区工具')],
+        ['工具范围', profile.tools ? (profile.tools.length ? profile.tools.join(' / ') : '无（仅结构化 JSON 提案）') : 'SDK 工具 + 原有权限和路径检查'],
         ['平台子角色', profile.children.join(' / ') || '无'],
       ]) {
         const term = document.createElement('dt')

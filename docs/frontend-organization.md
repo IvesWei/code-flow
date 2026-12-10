@@ -14,6 +14,7 @@ src/
   features/
     auth/                     # 登录界面、认证上下文与会话状态
     requirements/             # 需求与设计工作区、取证、澄清、PRD/原型审阅与下游交接
+    ui-design/                # UI 设计工作室：多画板画布、风格与资产版本库、AI 候选生成与规范导出
     coding/                   # 代码开发工作区、任务历史、宽幅差异、逐仓发布与对话
     automation/               # 归档的历史编码自测看板及只读执行详情
     testing/
