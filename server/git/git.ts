@@ -1,15 +1,12 @@
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
+import { repositoryUrl } from '../../shared/code-repositories.js'
 import { executionEnvironment } from '../execution/execution-environment.js'
 
 export function validateRepository(input: string): string {
-  const url = new URL(input)
-  const allowedHost = (url.hostname === 'github.com' && url.protocol === 'https:') ||
-    (url.hostname === 'code.sunmi.com' && ['http:', 'https:'].includes(url.protocol))
-  if (!allowedHost || url.username || url.password || url.port || url.search || url.hash || !/^\/[\w.-]+\/[\w.-]+(?:\.git)?\/?$/.test(url.pathname)) {
-    throw new Error('请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址')
-  }
-  return url.toString()
+  const url = repositoryUrl(input)
+  if (!url) throw new Error('请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址')
+  return url
 }
 
 export function run(command: string, args: string[], cwd: string, timeoutMs: number, environment: NodeJS.ProcessEnv = process.env): Promise<string> {

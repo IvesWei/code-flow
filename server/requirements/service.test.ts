@@ -258,7 +258,7 @@ test('expanded remote snapshots store all files and exclusion provenance, while 
 })
 
 test('frontend and backend snapshots retain independent configurations, commits and source bodies', async () => {
-  const repositories = { frontend: { repository: 'https://github.com/example/web', branch: 'main' }, backend: { repository: 'https://github.com/example/api', directory: 'service' } }
+  const repositories = { frontend: { repository: 'https://github.com/example/web', branch: 'main' }, backend: { repository: 'http://code.sunmi.com/sunmi/microservice/tmp_defender.git', directory: 'service' } }
   const context = await fixture({ generate: async () => { throw new Error('Unexpected model call') } }, { loadRemoteCode: async input => ({ ...input, excluded: 0, commit: (input.directory ? 'b' : 'a').repeat(40), files: [{ path: input.directory ? 'service/Order.java' : 'src/Order.tsx', content: input.directory ? 'boolean canCancel(Order order);' : 'renderOrder();' }] }) })
   try {
     let project = await context.service.create(7, { title: 'Orders', description: 'Cancel orders', modelId: 'auto', repositories }, 'fake')

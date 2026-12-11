@@ -7,6 +7,15 @@ export interface RepositoryConfig { repository: string; branch?: string; directo
 export type RepositoryConfigs = Partial<Record<RepositoryRole, RepositoryConfig>>
 export interface CodingRepositorySelection extends RepositoryConfig { role: RepositoryRole; writable: boolean; reviewedHead?: string; baseCommit?: string }
 export interface CodingRepositoryTarget extends RepositoryConfig { role: RepositoryRole; writable: boolean; baseCommit: string; designCommits: string[] }
+export function repositoryUrl(input: string): string | undefined {
+  let url: URL
+  try { url = new URL(input) } catch { return undefined }
+  const github = url.hostname === 'github.com' && url.protocol === 'https:'
+  const internal = url.hostname === 'code.sunmi.com' && ['http:', 'https:'].includes(url.protocol)
+  const path = github ? /^\/[\w.-]+\/[\w.-]+\/?$/ : /^\/[\w.-]+(?:\/[\w.-]+)+\/?$/
+  if ((!github && !internal) || url.username || url.password || url.port || url.search || url.hash || !path.test(url.pathname)) return undefined
+  return url.toString()
+}
 export function repositoryGroups(targets: CodingRepositoryTarget[]) {
   const groups: CodingRepositoryTarget[][] = []
   for (const target of targets) {

@@ -9,13 +9,20 @@ import { validateRepository } from '../git/git.js'
 import { loadRemoteCode, runRemoteGit, validateRemoteCodeInput, remoteCodeSnapshotLimits as codeSnapshotLimits, type RemoteGitRunner, type RemoteGitRunOptions } from './remote-code.js'
 
 test('remote repository validation matches the coding workflow and normalizes optional input', () => {
-  for (const repository of ['https://github.com/org/repo', 'https://github.com/org/repo.git', 'https://github.com/org/repo.git/', 'http://code.sunmi.com/team/repo', 'https://code.sunmi.com/team/repo.git']) {
+  for (const repository of ['https://github.com/org/repo', 'https://github.com/org/repo.git', 'https://github.com/org/repo.git/', 'http://code.sunmi.com/team/repo', 'https://code.sunmi.com/team/repo.git', 'http://code.sunmi.com/sunmi/microservice/tmp_defender.git', 'https://code.sunmi.com/team/group/subgroup/repo.git/']) {
     assert.deepEqual(validateRemoteCodeInput({ repository, branch: 'feature/safe-1', directory: 'src/module' }), { repository: validateRepository(repository), branch: 'feature/safe-1', directory: 'src/module' })
     assert.deepEqual(validateRemoteCodeInput({ repository, directory: '' }), { repository: validateRepository(repository) })
   }
   for (const repository of ['http://github.com/org/repo', 'file:///tmp/repo', 'ssh://github.com/org/repo', 'https://elsewhere.test/org/repo', 'https://user:PRIVATE_SENTINEL@github.com/org/repo', 'https://github.com:444/org/repo', 'https://github.com/org/repo?token=PRIVATE_SENTINEL']) {
     assert.throws(() => validateRepository(repository))
     assert.throws(() => validateRemoteCodeInput({ repository }), { message: '\u8fdc\u7a0b\u4ee3\u7801\u53c2\u6570\u65e0\u6548' })
+  }
+})
+
+test('nested repository paths retain host, credential and URL restrictions', () => {
+  for (const repository of ['https://github.com/org/repo/tree/main', 'http://code.sunmi.com/team', 'http://code.sunmi.com/team//repo', 'http://user:password@code.sunmi.com/team/group/repo', 'http://code.sunmi.com:8080/team/group/repo', 'http://code.sunmi.com/team/group/repo?token=PRIVATE_SENTINEL', 'http://code.sunmi.com/team/group/repo#main']) {
+    assert.throws(() => validateRepository(repository))
+    assert.throws(() => validateRemoteCodeInput({ repository }), { message: '远程代码参数无效' })
   }
 })
 

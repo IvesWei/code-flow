@@ -41,7 +41,7 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
   latest.capturePlan = { version: 1, fingerprint: 'fixture', blocks: [{ blockId: 'B1', kind: 'existing', reason: '已有页面' }], sourceFallback: fallback }
   latest.screenshots = [{ screenId: 'new-design', storageKey: 'not-before.png', sha256: 'fixture' }]
   let reconstructionRequests = 0
-  const remoteCode = { repository: 'https://github.com/example/detail-layout.git', branch: 'main', directory: 'src/pages/Orders', commit: 'a'.repeat(40) }
+  const remoteCode = { repository: 'http://code.sunmi.com/sunmi/microservice/tmp_defender.git', branch: 'main', directory: 'src/pages/Orders', commit: 'a'.repeat(40) }
   const frontend = { repository: 'https://github.com/example/web' }, attempts: string[] = []
   let created: RequirementProject | undefined
   let rejectSnapshot = false
@@ -228,7 +228,11 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       await page.getByRole('heading', { name: '初始资料与代码上下文（选填）' }).click()
       await page.getByLabel('现有测试系统地址（可选）', { exact: true }).fill(previewOrigin)
       await page.getByLabel('前端仓库地址', { exact: true }).fill(frontend.repository)
+      await page.getByLabel('后端仓库地址', { exact: true }).fill('https://github.com/example/api/tree/main')
+      await expect(page.getByLabel('后端仓库地址', { exact: true })).toHaveAttribute('aria-invalid', 'true')
+      await expect(page.getByRole('button', { name: '创建项目', exact: true })).toBeDisabled()
       await page.getByLabel('后端仓库地址', { exact: true }).fill(remoteCode.repository)
+      await expect(page.getByLabel('后端仓库地址', { exact: true })).toHaveAttribute('aria-invalid', 'false')
       await page.getByLabel('后端源分支', { exact: true }).fill(remoteCode.branch)
       await page.getByLabel('后端模块目录', { exact: true }).fill(remoteCode.directory)
       const read = page.getByRole('checkbox', { name: '创建时同时读取已填写仓库的快照' }); await expect(read).not.toBeChecked()

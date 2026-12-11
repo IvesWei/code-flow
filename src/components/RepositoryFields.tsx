@@ -1,13 +1,9 @@
 import * as React from 'react'
-import { repositoryLabels, repositoryRoles, type RepositoryConfig, type RepositoryConfigs, type RepositoryRole } from '../../shared/code-repositories'
+import { repositoryLabels, repositoryRoles, repositoryUrl, type RepositoryConfig, type RepositoryConfigs, type RepositoryRole } from '../../shared/code-repositories'
 
 export function repositoryIssue(input: string) {
   if (!input.trim()) return ''
-  try {
-    const url = new URL(input.trim())
-    if ((url.hostname === 'github.com' && url.protocol === 'https:' || url.hostname === 'code.sunmi.com' && ['http:', 'https:'].includes(url.protocol)) && !url.username && !url.password && !url.port && !url.search && !url.hash && /^\/[\w.-]+\/[\w.-]+\/?$/.test(url.pathname)) return ''
-  } catch {}
-  return '请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址'
+  return repositoryUrl(input.trim()) ? '' : '请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址'
 }
 export function configuredRepositories(configs: RepositoryConfigs): RepositoryConfigs {
   return Object.fromEntries(repositoryRoles.flatMap(role => {
