@@ -7,6 +7,7 @@ import { FeatureMenu } from '../components/FeatureMenu'
 
 const CodingWorkspace = lazy(() => import('../features/coding/CodingWorkspace'))
 const RequirementsWorkspace = lazy(() => import('../features/requirements/RequirementsWorkspace'))
+const UiDesignWorkspace = lazy(() => import('../features/ui-design/UiDesignWorkspace'))
 const TestingWorkspace = lazy(() => import('../features/testing/TestingWorkspace').then(module => ({ default: module.TestingWorkspace })))
 
 function WorkspaceRoute({ view }: { view?: 'planning' | 'execution' }) {
@@ -24,7 +25,7 @@ export default function AppRouter() {
     const anchor = (event.target as Element).closest('a')
     if (!anchor || anchor.target || anchor.hasAttribute('download')) return
     const url = new URL(anchor.href, location.href)
-    if (url.origin !== location.origin || !(/^\/(?:requirements(?:\/[^/]+)?|planning|execution)?$/.test(url.pathname)) || url.hash) return
+    if (url.origin !== location.origin || !(/^\/(?:requirements(?:\/[^/]+)?|ui-design(?:\/[^/]+)?|planning|execution)?$/.test(url.pathname)) || url.hash) return
     event.preventDefault()
     navigate(`${url.pathname}${url.search}`)
   }
@@ -35,6 +36,8 @@ export default function AppRouter() {
       <Route path="/execution" element={<WorkspaceRoute view="execution" />} />
       <Route path="/requirements" element={<RequirementsWorkspace />} />
       <Route path="/requirements/:projectId" element={<RequirementsWorkspace />} />
+      <Route path="/ui-design" element={<UiDesignWorkspace />} />
+      <Route path="/ui-design/:documentId" element={<UiDesignWorkspace />} />
       <Route path="*" element={<main className="route-loading"><h1>页面不存在</h1><a href="/">返回工作台</a></main>} />
     </Routes>
   </Suspense></div></div></NavigationContext>

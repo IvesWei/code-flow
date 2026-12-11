@@ -65,8 +65,8 @@ test('login gate shares authentication across workspaces, handles logout and exp
     const signedInRequests = authRequests
     const signedInDocuments = documentRequests
     const menu = page.getByRole('navigation', { name: '功能菜单' })
-    assert.equal(await menu.getByRole('link').count(), 5)
-    assert.deepEqual(await menu.getByRole('link').evaluateAll(links => links.map(link => link.getAttribute('aria-label'))), ['需求与设计', '代码开发', '用例规划', '用例执行', '历史自测'])
+    assert.equal(await menu.getByRole('link').count(), 6)
+    assert.deepEqual(await menu.getByRole('link').evaluateAll(links => links.map(link => link.getAttribute('aria-label'))), ['需求与设计', 'UI 设计', '代码开发', '用例规划', '用例执行', '历史自测'])
     await expect(menu.getByRole('link', { name: '代码开发', exact: true })).toHaveAttribute('aria-current', 'page')
     assert.equal(await page.locator('.sidebar .brand').count(), 0)
     assert.equal(await page.locator('.guide-pane').count(), 0)

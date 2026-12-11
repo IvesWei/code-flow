@@ -1,11 +1,12 @@
-import { Archive, ClipboardList, Code2, FileText, Play } from 'lucide-react'
+import { Archive, ClipboardList, Code2, FileText, Palette, Play } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 
 const workflowFeatures = [
   { id: 'requirements', step: '01', label: '需求与设计', href: '/requirements', icon: FileText },
-  { id: 'coding', step: '02', label: '代码开发', href: '/', icon: Code2 },
-  { id: 'planning', step: '03', label: '用例规划', href: '/planning', icon: ClipboardList },
-  { id: 'execution', step: '04', label: '用例执行', href: '/execution', icon: Play },
+  { id: 'ui-design', step: '02', label: 'UI 设计', href: '/ui-design', icon: Palette },
+  { id: 'coding', step: '03', label: '代码开发', href: '/', icon: Code2 },
+  { id: 'planning', step: '04', label: '用例规划', href: '/planning', icon: ClipboardList },
+  { id: 'execution', step: '05', label: '用例执行', href: '/execution', icon: Play },
 ] as const
 
 const archiveFeatures = [
@@ -15,7 +16,9 @@ const archiveFeatures = [
 export function FeatureMenu() {
   const location = useLocation()
   const query = new URLSearchParams(location.search)
-  const current = /^\/requirements(?:\/[^/]+)?$/.test(location.pathname) ? 'requirements' : location.pathname === '/planning' ? 'planning' : location.pathname === '/execution' ? 'execution'
+  const current = /^\/requirements(?:\/[^/]+)?$/.test(location.pathname) ? 'requirements'
+    : /^\/ui-design(?:\/[^/]+)?$/.test(location.pathname) ? 'ui-design'
+    : location.pathname === '/planning' ? 'planning' : location.pathname === '/execution' ? 'execution'
     : location.pathname === '/' ? query.get('view') || (query.has('automation') ? 'automation' : 'coding') : undefined
   return <aside className="feature-rail">
     <a className="feature-brand" href="/" aria-label="Code/Flow 工作台" title="Code/Flow 工作台">

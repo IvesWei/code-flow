@@ -1,0 +1,399 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import react from '@vitejs/plugin-react'
+import { chromium } from 'playwright-core'
+import { createServer } from 'vite'
+import type { UiAsset, UiAssetCandidate, UiDesignDocument, UiStyle } from '../../../shared/ui-design.js'
+import { executionEnvironment } from '../../execution/execution-environment.js'
+import { createBlankArtboard, createStarterLibrary } from '../../ui-design/presets.js'
+
+test('UI Design Studio supports documents, expanded filters, style/asset libraries, canvas editing, AI candidate adoption and responsive widths', { timeout: 120_000 }, async () => {
+  const screenshots = mkdtempSync(join(tmpdir(), 'codeflow-ui-design-browser-'))
+  const server = await createServer({
+    configFile: false,
+    envDir: false,
+    cacheDir: join(screenshots, '.vite'),
+    plugins: [react()],
+    server: { host: '127.0.0.1', port: 0, watch: null },
+  })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  try {
+    await server.listen()
+    const address = server.httpServer?.address()
+    if (!address || typeof address === 'string') throw new Error('Missing UI design test port')
+
+    const now = new Date().toISOString()
+    const starter = createStarterLibrary(77, now)
+    let styles: UiStyle[] = starter.styles
+    let assets: UiAsset[] = starter.assets
+    const searchComp = assets.find(a => a.kind === 'component' && a.name === '搜索输入框')!
+    const styleA = styles[0]
+
+    let assetCandidates: UiAssetCandidate[] = [{
+      id: 'cand-asset-1',
+      ownerId: 77,
+      jobId: 'job-asset-1',
+      kind: 'icon',
+      name: '仓储包裹图标',
+      description: 'AI 生成的 24x24 线性包裹图标候选',
+      styleRef: { styleId: styleA.id, styleVersionId: styleA.versions[0].versionId },
+      tags: ['package', 'order'],
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12 20 7.5M12 12v9M12 12 4 7.5"/></svg>',
+      status: 'pending',
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    }]
+
+    const board = createBlankArtboard('订单列表主视图')
+    let documents: UiDesignDocument[] = [{
+      id: '11111111-1111-4111-8111-111111111111',
+      ownerId: 77,
+      title: '订单中心改版设计稿',
+      description: '运营后台订单列表与详情页面设计',
+      status: 'active',
+      version: 1,
+      modelId: 'auto',
+      styleRef: { styleId: styleA.id, styleVersionId: styleA.versions[0].versionId },
+      artboards: [board],
+      snapshots: [],
+      candidates: [{
+        id: 'cand-doc-1',
+        jobId: 'job-doc-1',
+        mode: 'new-artboard',
+        baseDocumentVersion: 1,
+        prompt: '生成包含搜索框组件的订单空态页面',
+        styleRef: { styleId: styleA.id, styleVersionId: styleA.versions[0].versionId },
+        requiredAssets: [{ assetId: searchComp.id, versionId: searchComp.versions[0].versionId, kind: 'component' }],
+        referenceAssets: [],
+        artboards: [{
+          id: 'board-ai-empty',
+          name: '订单空态页（AI 候选）',
+          x: 1360,
+          y: 80,
+          width: 1200,
+          height: 760,
+          devicePreset: 'desktop',
+          backgroundToken: 'background',
+          layout: { direction: 'vertical', gap: 16, padding: { top: 24, right: 24, bottom: 24, left: 24 } },
+          children: [
+            { id: 'ai-empty-title', type: 'text', name: '空态标题', text: '暂无符合条件的订单', style: { fontSizeToken: 'xl', fontWeight: 700, textToken: 'ink' } },
+            {
+              id: 'ai-empty-search',
+              type: 'component-instance',
+              name: '搜索输入框',
+              assetRef: { assetId: searchComp.id, versionId: searchComp.versions[0].versionId, kind: 'component' },
+              variant: 'default',
+              propOverrides: { placeholder: '输入订单编号重新查询' },
+            },
+          ],
+        }],
+        compliance: {
+          requiredSatisfied: true,
+          usedAssets: [{ assetId: searchComp.id, versionId: searchComp.versions[0].versionId, kind: 'component', count: 1 }],
+          missingRequiredAssets: [],
+          incompatibleAssets: [],
+          warnings: [],
+        },
+        status: 'pending',
+        createdAt: now,
+      }],
+      jobs: [],
+      createdAt: now,
+      updatedAt: now,
+    }]
+
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } })
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(err.message))
+
+    await page.route('**/api/**', async route => {
+      const url = new URL(route.request().url())
+      const method = route.request().method()
+      const path = url.pathname
+      if (path === '/api/auth/status') return route.fulfill({ json: { configured: true, authenticated: true, login: 'designer' } })
+      if (path === '/api/copilot/models') return route.fulfill({ json: { defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] } })
+      if (path === '/api/ui-design/styles' && method === 'GET') return route.fulfill({ json: styles })
+      if (path === '/api/ui-design/assets' && method === 'GET') return route.fulfill({ json: assets })
+      if (path === '/api/ui-design/asset-candidates' && method === 'GET') return route.fulfill({ json: { candidates: assetCandidates, jobs: [] } })
+      if (path === '/api/ui-design/requirement-sources' && method === 'GET') return route.fulfill({ json: [] })
+      if (path === '/api/ui-design/documents' && method === 'GET') return route.fulfill({ json: documents })
+
+      if (path.endsWith('/versions') && path.startsWith('/api/ui-design/styles/') && method === 'POST') {
+        const id = path.split('/')[4]
+        const body = route.request().postDataJSON() as { name: string; description: string; summary: string; rules: string[]; forbiddenRules: string[]; tokens: UiStyle['versions'][0]['tokens'] }
+        styles = styles.map(s => s.id !== id ? s : {
+          ...s,
+          name: body.name,
+          description: body.description,
+          version: s.version + 1,
+          latestVersionNumber: s.latestVersionNumber + 1,
+          versions: [...s.versions, {
+            versionId: `style-ver-${s.latestVersionNumber + 1}`,
+            versionNumber: s.latestVersionNumber + 1,
+            summary: body.summary,
+            rules: body.rules,
+            forbiddenRules: body.forbiddenRules,
+            tokens: body.tokens,
+            createdAt: now,
+            fingerprint: 'a'.repeat(64),
+          }],
+        })
+        return route.fulfill({ json: styles.find(s => s.id === id) })
+      }
+
+      if (path.startsWith('/api/ui-design/asset-candidates/') && path.endsWith('/review') && method === 'POST') {
+        const id = path.split('/')[4]
+        const cand = assetCandidates.find(c => c.id === id)!
+        const createdAsset: UiAsset = {
+          id: 'asset-approved-1',
+          ownerId: 77,
+          name: cand.name,
+          kind: cand.kind,
+          description: cand.description,
+          status: 'active',
+          version: 1,
+          latestVersionNumber: 1,
+          versions: [{
+            versionId: 'asset-ver-approved-1',
+            versionNumber: 1,
+            source: 'ai-approved',
+            svg: cand.svg,
+            tags: cand.tags,
+            createdAt: now,
+            fingerprint: 'b'.repeat(64),
+          }],
+          createdAt: now,
+          updatedAt: now,
+        }
+        assets = [createdAsset, ...assets]
+        assetCandidates = assetCandidates.map(c => c.id === id ? { ...c, status: 'approved', version: c.version + 1, approvedAssetId: createdAsset.id } : c)
+        return route.fulfill({ json: { candidate: assetCandidates.find(c => c.id === id), asset: createdAsset } })
+      }
+
+      if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/resolve') && method === 'POST') {
+        const docId = path.split('/')[4]
+        const candId = path.split('/')[6]
+        const body = route.request().postDataJSON() as { action: 'adopt' | 'discard' }
+        documents = documents.map(d => {
+          if (d.id !== docId) return d
+          const cand = d.candidates.find(c => c.id === candId)!
+          return {
+            ...d,
+            version: d.version + 1,
+            artboards: body.action === 'adopt' ? [...d.artboards, ...cand.artboards] : d.artboards,
+            candidates: d.candidates.map(c => c.id === candId ? { ...c, status: body.action === 'adopt' ? 'adopted' : 'discarded' } : c),
+          }
+        })
+        return route.fulfill({ json: documents.find(d => d.id === docId) })
+      }
+
+      if (path.startsWith('/api/ui-design/documents/') && method === 'PATCH') {
+        const docId = path.split('/')[4]
+        const body = route.request().postDataJSON() as Partial<UiDesignDocument>
+        documents = documents.map(d => d.id !== docId ? d : { ...d, ...body, version: d.version + 1 })
+        return route.fulfill({ json: documents.find(d => d.id === docId) })
+      }
+
+      return route.fulfill({ json: {} })
+    })
+
+    const base = `http://127.0.0.1:${address.port}`
+    await page.goto(`${base}/ui-design`)
+    await page.getByRole('heading', { name: 'UI 设计工作室', exact: true }).waitFor()
+
+    // 1. Validate expanded FilterSelect dropdown geometry, typography, keyboard dismissal, outside-click dismissal, and focus restoration
+    const docStatusTrigger = page.getByRole('combobox', { name: '设计稿状态筛选', exact: true })
+    assert.ok(await docStatusTrigger.evaluate(el => parseFloat(getComputedStyle(el).fontSize)) <= 13, 'Documents FilterSelect must be <=13px')
+    await docStatusTrigger.click()
+    const menu = page.locator('.filter-select-menu').last()
+    await menu.waitFor()
+    const triggerBox = await docStatusTrigger.boundingBox()
+    const menuBox = await menu.boundingBox()
+    assert.ok(triggerBox && menuBox, 'Expanded menu and trigger must have valid bounds')
+    assert.ok(menuBox.y >= triggerBox.y + triggerBox.height - 1 || menuBox.y + menuBox.height <= triggerBox.y + 1, 'Dropdown menu must not cover its trigger')
+    assert.ok(menuBox.x >= 0 && menuBox.x + menuBox.width <= 1440, 'Dropdown menu must stay inside viewport width')
+    await page.screenshot({ path: join(screenshots, 'ui-design-filter-expanded-1440.png') })
+    await page.keyboard.press('Escape')
+    await assert.doesNotReject(() => menu.waitFor({ state: 'detached' }))
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '设计稿状态筛选')
+
+    // Outside-click dismissal & keyboard selection check
+    await docStatusTrigger.click()
+    await menu.waitFor()
+    await page.getByRole('heading', { name: 'UI 设计工作室', exact: true }).click()
+    await assert.doesNotReject(() => menu.waitFor({ state: 'detached' }))
+    await docStatusTrigger.focus()
+    await page.keyboard.press('ArrowDown')
+    await menu.waitFor()
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
+    await assert.doesNotReject(() => menu.waitFor({ state: 'detached' }))
+    // Reset back to active
+    await docStatusTrigger.click()
+    await menu.getByRole('option', { name: '进行中' }).click()
+
+    // 2. Test Style Library publishing immutable v2 & consistent select sizing
+    await page.getByRole('button', { name: /风格库/ }).click()
+    assert.ok(await page.evaluate(() => Math.max(0, ...Array.from(document.querySelectorAll<HTMLElement>('.filter-select-trigger')).map(el => parseFloat(getComputedStyle(el).fontSize)))) <= 13, 'Style library FilterSelects must be <=13px')
+    await page.getByRole('button', { name: /发布新版本 v2/ }).click()
+    await page.getByText(/已发布风格.*v2/).waitFor()
+
+    // 3. Test Asset Library expanded filter + AI candidate approval into library
+    await page.getByRole('button', { name: /资产库/ }).click()
+    assert.ok(await page.evaluate(() => Math.max(0, ...Array.from(document.querySelectorAll<HTMLElement>('.filter-select-trigger')).map(el => parseFloat(getComputedStyle(el).fontSize)))) <= 13, 'Asset library FilterSelects must be <=13px')
+    const assetKindTrigger = page.getByRole('combobox', { name: '资产类型', exact: true })
+    await assetKindTrigger.click()
+    const assetMenu = page.locator('.filter-select-menu').last()
+    await assetMenu.waitFor()
+    await page.screenshot({ path: join(screenshots, 'ui-design-assets-expanded-1440.png') })
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: /AI 生成候选/ }).click()
+    await page.getByText('仓储包裹图标', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '审核入库' }).click()
+    await page.getByText(/已审核入库/).waitFor()
+
+    // 4. Open Editor — verify Figma-grade full-bleed canvas layout, collapsed rail/sidebar, Export portal, Focus Mode, Minimap, and Shortcuts
+    await page.getByRole('button', { name: /设计稿/ }).first().click()
+    await page.getByRole('button', { name: '打开画布' }).click()
+    await page.getByText('必用资产核对通过').waitFor()
+
+    // Assert immersive space budget & consistent compact typography at 1440x960
+    const editorMetrics = await page.evaluate(() => {
+      const rail = document.querySelector<HTMLElement>('.feature-rail')!.getBoundingClientRect()
+      const topbar = document.querySelector<HTMLElement>('.ui-editor-topbar')!.getBoundingClientRect()
+      const stage = document.querySelector<HTMLElement>('.ui-canvas-stage')!.getBoundingClientRect()
+      const sidebarCount = document.querySelectorAll('.record-sidebar').length
+      const maxSelectFont = Math.max(0, ...Array.from(document.querySelectorAll<HTMLElement>('.filter-select-trigger')).map(el => parseFloat(getComputedStyle(el).fontSize)))
+      const maxInspectorSelectHeight = Math.max(0, ...Array.from(document.querySelectorAll<HTMLElement>('.ui-right-panel .filter-select-trigger')).map(el => el.getBoundingClientRect().height))
+      return { railW: rail.width, topbarH: topbar.height, stageW: stage.width, stageH: stage.height, sidebarCount, maxSelectFont, maxInspectorSelectHeight }
+    })
+    assert.equal(editorMetrics.sidebarCount, 0, 'RecordSidebar must auto-hide in editor mode')
+    assert.ok(editorMetrics.railW <= 72, `Global rail should collapse to compact icon rail (got ${editorMetrics.railW}px)`)
+    assert.ok(editorMetrics.topbarH <= 58, `Editor topbar should be single-row compact (got ${editorMetrics.topbarH}px)`)
+    assert.ok(editorMetrics.stageW >= 820, `Canvas stage width must exceed 820px at 1440px viewport (got ${editorMetrics.stageW}px)`)
+    assert.ok(editorMetrics.stageH >= 850, `Canvas stage height must span full viewport below topbar (got ${editorMetrics.stageH}px)`)
+    assert.ok(editorMetrics.maxSelectFont <= 13, `All FilterSelect triggers must stay <=13px (got ${editorMetrics.maxSelectFont}px)`)
+    assert.ok(editorMetrics.maxInspectorSelectHeight <= 52, `Inspector dropdown triggers should stay compact (got ${editorMetrics.maxInspectorSelectHeight}px)`)
+
+    // Verify minimap renders
+    await page.getByRole('region', { name: '画布小地图' }).waitFor()
+
+    // Verify Export portal dropdown geometry & Escape focus restoration
+    const exportBtn = page.getByRole('button', { name: '导出', exact: true })
+    await exportBtn.click()
+    const exportMenu = page.locator('.ui-portal-menu')
+    await exportMenu.waitFor()
+    const exportBtnBox = await exportBtn.boundingBox()
+    const exportMenuBox = await exportMenu.boundingBox()
+    assert.ok(exportBtnBox && exportMenuBox, 'Export menu must have valid bounds')
+    assert.ok(exportMenuBox.y >= exportBtnBox.y + exportBtnBox.height - 1, 'Export menu must not cover trigger')
+    assert.ok(exportMenuBox.x >= 0 && exportMenuBox.x + exportMenuBox.width <= 1440, 'Export menu must stay inside viewport')
+    await page.screenshot({ path: join(screenshots, 'ui-design-export-menu-1440.png') })
+    await page.keyboard.press('Escape')
+    await assert.doesNotReject(() => exportMenu.waitFor({ state: 'detached' }))
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), '导出')
+
+    // Verify Focus Mode (hides both sidebars -> >92% canvas width) and Ctrl+\ restore
+    await page.getByRole('button', { name: '专注画布', exact: true }).click()
+    const focusStageW = await page.evaluate(() => document.querySelector<HTMLElement>('.ui-canvas-stage')!.getBoundingClientRect().width)
+    assert.ok(focusStageW >= 1340, `Focus mode canvas must expand above 1340px at 1440px viewport (got ${focusStageW}px)`)
+    await page.getByRole('button', { name: '展开左侧面板', exact: true }).waitFor()
+    await page.getByRole('button', { name: '展开属性面板', exact: true }).waitFor()
+    await page.keyboard.press('Control+\\')
+    await page.locator('.ui-left-panel:not(.is-collapsed)').waitFor()
+
+    // Verify Shortcuts popover opens & dismisses with Escape
+    await page.getByRole('button', { name: '画布快捷键说明', exact: true }).click()
+    const shortcutsDialog = page.getByRole('dialog', { name: '画布快捷键说明' })
+    await shortcutsDialog.waitFor()
+    await page.keyboard.press('Escape')
+    await assert.doesNotReject(() => shortcutsDialog.waitFor({ state: 'detached' }))
+
+    // Verify Right Inspector tabs (画板与风格 / 版本)
+    await page.getByRole('tab', { name: /版本 \(0\)/ }).click()
+    await page.getByPlaceholder('如：评审定稿 v1').waitFor()
+    await page.getByRole('tab', { name: '画板与风格' }).click()
+
+    // Select a text node in Layers, edit text, undo, then adopt AI candidate & verify auto-fit
+    await page.locator('.ui-layer-select').filter({ hasText: '页面标题' }).click()
+    const textInput = page.getByLabel('文案内容')
+    await textInput.fill('订单列表（已手动编辑）')
+    await page.getByText('订单列表（已手动编辑）').first().waitFor()
+    await page.getByRole('button', { name: '撤销', exact: true }).click()
+    assert.equal(await textInput.inputValue(), '订单列表主视图')
+
+    // Preview candidate on canvas then adopt
+    await page.getByRole('button', { name: '在画布预览候选稿' }).click()
+    await page.getByText('暂无符合条件的订单').waitFor()
+    await page.getByRole('button', { name: '采纳到画布' }).click()
+    await page.getByText(/已采纳候选画板/).waitFor()
+    await page.getByRole('button', { name: '保存草稿' }).click()
+    await page.getByText(/已保存草稿/).waitFor()
+
+    // 5. Verify responsive layout, bottom floating chrome non-overlap & expanded menu bounds across 1440, 1367, 390 and 320px
+    for (const [width, height] of [[1440, 960], [1367, 768], [390, 844], [320, 760]] as const) {
+      await page.setViewportSize({ width, height })
+      const editorCheck = await page.evaluate((vw) => {
+        const overflow = document.documentElement.scrollWidth > innerWidth + 1
+        const dock = document.querySelector<HTMLElement>('.ui-floating-dock')?.getBoundingClientRect()
+        const zoom = document.querySelector<HTMLElement>('.ui-zoom-pill')?.getBoundingClientRect()
+        const map = vw >= 1200 ? document.querySelector<HTMLElement>('.ui-minimap-card')?.getBoundingClientRect() : null
+        const rects = [dock, zoom, map].filter((r): r is DOMRect => Boolean(r && r.width > 0 && r.height > 0))
+        let overlap = false
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i], b = rects[j]
+            if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) overlap = true
+          }
+        }
+        const dockVisible = Boolean(dock && dock.width > 120 && dock.height >= 34 && dock.right <= innerWidth + 1)
+        return { overflow, overlap, dockVisible }
+      }, width)
+      assert.deepEqual(editorCheck, { overflow: false, overlap: false, dockVisible: true }, `Editor bounds at ${width}px`)
+      await page.screenshot({ path: join(screenshots, `ui-design-editor-${width}.png`) })
+    }
+
+    // Return to Documents view via topbar back button and check filter bar bounds at 1440, 1367, 390 and 320px
+    await page.getByRole('button', { name: '设计稿', exact: true }).click()
+    for (const [width, height] of [[1440, 960], [1367, 768], [390, 844], [320, 760]] as const) {
+      await page.setViewportSize({ width, height })
+      const filterCheck = await page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('.ui-gallery-filter-bar')!
+        const barRect = bar.getBoundingClientRect()
+        const children = Array.from(bar.children).map(el => el.getBoundingClientRect())
+        let overlap = false
+        for (let i = 0; i < children.length; i++) {
+          for (let j = i + 1; j < children.length; j++) {
+            const a = children[i], b = children[j]
+            if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) overlap = true
+          }
+        }
+        const outsideBar = children.some(r => r.left < barRect.left - 1 || r.right > barRect.right + 1)
+        return { overflow: document.documentElement.scrollWidth > innerWidth + 1, overlap, outsideBar }
+      })
+      assert.deepEqual(filterCheck, { overflow: false, overlap: false, outsideBar: false }, `Filter bar bounds at ${width}px`)
+      const trigger = page.getByRole('combobox', { name: '设计稿状态筛选', exact: true })
+      await trigger.click()
+      const openMenu = page.locator('.filter-select-menu').last()
+      await openMenu.waitFor()
+      const tBox = await trigger.boundingBox()
+      const box = await openMenu.boundingBox()
+      assert.ok(tBox && box && box.x >= 0 && box.x + box.width <= width + 1, `Expanded dropdown must fit inside ${width}px viewport`)
+      assert.ok(box.y >= tBox.y + tBox.height - 1 || box.y + box.height <= tBox.y + 1, `Expanded dropdown must not cover trigger at ${width}px`)
+      await page.screenshot({ path: join(screenshots, `ui-design-docs-expanded-${width}.png`) })
+      await page.keyboard.press('Escape')
+    }
+
+    assert.deepEqual(pageErrors, [], 'No uncaught page errors in UI Design Studio')
+  } finally {
+    await browser?.close()
+    await server.close()
+    if (process.env.KEEP_UI_SCREENSHOTS === '1') console.log(`UI Design screenshots: ${screenshots}`)
+    else rmSync(screenshots, { recursive: true, force: true })
+  }
+})
