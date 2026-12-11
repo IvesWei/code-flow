@@ -16,11 +16,10 @@ export interface UiDesignStorageDependencies {
   acquireLease?(root: string): Promise<TestingRuntimeLease>
 }
 
-export interface UiDesignStorageRuntime {
-  repository?: UiDesignRepository
-  error?: string
-  close(): Promise<void>
-}
+export type UiDesignStorageRuntime = { close(): Promise<void> } & (
+  | { backend: 'json' | 'mysql'; repository: UiDesignRepository; error?: never }
+  | { error: string; backend?: never; repository?: never }
+)
 
 const defaults: UiDesignStorageDependencies = {
   config: databaseConfig,
@@ -31,7 +30,8 @@ const defaults: UiDesignStorageDependencies = {
 
 export async function initializeUiDesignStorage(
   root: string,
-  backend: 'json' | 'mysql',
+  taskBackend: 'json' | 'mysql',
+  override?: string,
   dependencies: UiDesignStorageDependencies = defaults,
 ): Promise<UiDesignStorageRuntime> {
   let pool: UiDesignPool | undefined
@@ -43,6 +43,10 @@ export async function initializeUiDesignStorage(
     finally { await lease?.release() }
   })
 
+  if (override !== undefined && override !== 'json') {
+    return { error: 'Invalid UI_DESIGN_STORAGE. Set it to json or unset it to inherit TASK_STORAGE.', close }
+  }
+  const backend = override ?? taskBackend
   try {
     lease = await (dependencies.acquireLease ?? acquireTestingRuntimeLease)(join(root, 'ui-design', 'runtime'))
     if (backend === 'mysql') {
@@ -66,12 +70,10 @@ export async function initializeUiDesignStorage(
         multipleStatements: false,
         ssl: config.tls ? { rejectUnauthorized: true, ...(ca ? { ca } : {}) } : undefined,
       })
-    } else if (backend !== 'json') {
-      throw new Error('Unsupported UI design backend')
     }
     const repository = await dependencies.createRepository(backend, root, pool)
     await repository.recover()
-    return { repository, close }
+    return { backend, repository, close }
   } catch {
     await close().catch(() => {})
     return {

@@ -95,12 +95,30 @@ function recoverDocument(document: UiDesignDocument): UiDesignDocument | undefin
     Date.parse(document.updatedAt),
     ...document.jobs.filter(job => job.status === 'running').map(job => Date.parse(job.startedAt)),
   )).toISOString()
+  const interruptedCandidateIds = new Set(
+    document.jobs.filter(job => job.status === 'running' && job.candidateId).map(job => job.candidateId!),
+  )
   return {
     ...document,
     version: document.version + 1,
     updatedAt: now,
+    candidates: document.candidates
+      .map(candidate => interruptedCandidateIds.has(candidate.id) && candidate.inProgress
+        ? { ...candidate, inProgress: false }
+        : candidate)
+      .filter(candidate => !(interruptedCandidateIds.has(candidate.id) && candidate.artboards.length === 0)),
     jobs: document.jobs.map(job => job.status === 'running'
-      ? { ...job, status: 'interrupted', endedAt: now, error: '服务重启导致设计生成中断，请重新发起生成。' }
+      ? {
+        ...job,
+        status: 'interrupted',
+        endedAt: now,
+        error: '服务重启导致设计生成中断，可重试未完成页面或重新发起生成。',
+        ...(job.slots ? {
+          slots: job.slots.map(slot => slot.status === 'queued' || slot.status === 'running'
+            ? { ...slot, status: 'failed', endedAt: now, error: '服务重启导致该页面生成中断，可单独重试' }
+            : slot),
+        } : {}),
+      }
       : job),
   }
 }

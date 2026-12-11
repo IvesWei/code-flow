@@ -109,6 +109,18 @@ test('UI Design HTTP routes enforce auth, origin, image upload isolation, snapsh
     const exportMd = await fetch(`${base}/api/ui-design/documents/${doc.id}/export?format=markdown&snapshotId=${snapshotId}`)
     assert.equal(exportMd.status, 200)
     assert.match(await exportMd.text(), /运营控制台/)
+
+    // 6. Retry slot route requires valid origin and returns 404 for unknown job/slot
+    const badSlotOrigin = await fetch(`${base}/api/ui-design/documents/${doc.id}/jobs/missing-job/slots/slot-1/retry`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' },
+    })
+    assert.equal(badSlotOrigin.status, 403)
+    const missingSlot = await fetch(`${base}/api/ui-design/documents/${doc.id}/jobs/missing-job/slots/slot-1/retry`, {
+      method: 'POST',
+      headers: { Origin: origin },
+    })
+    assert.equal(missingSlot.status, 404)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(root, { recursive: true, force: true })

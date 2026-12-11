@@ -114,18 +114,22 @@ export default function UiDesignWorkspace() {
     return documents.find(d => d.status === 'active') ?? documents[0]
   }, [documents, documentId])
 
-  // Poll while any design job or asset job is running
+  // Poll while any design job or asset job is running (snappier cadence during multi-page batch streaming)
   const hasRunningJobs = React.useMemo(
     () => documents.some(d => d.jobs.some(j => j.status === 'running')) || assetJobs.some(j => j.status === 'running'),
     [documents, assetJobs],
+  )
+  const hasRunningMultiBatch = React.useMemo(
+    () => documents.some(d => d.jobs.some(j => j.status === 'running' && j.strategy === 'multi-batch')),
+    [documents],
   )
   React.useEffect(() => {
     if (!hasRunningJobs) return
     const timer = window.setInterval(() => {
       void refreshAll()
-    }, 2500)
+    }, hasRunningMultiBatch ? 1500 : 2500)
     return () => window.clearInterval(timer)
-  }, [hasRunningJobs, refreshAll])
+  }, [hasRunningJobs, hasRunningMultiBatch, refreshAll])
 
   const handleCreateBlank = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -289,10 +293,14 @@ export default function UiDesignWorkspace() {
       emptyText="暂无设计稿，点击上方新建或从已确认需求导入。"
     >
       {sidebarDocs.map(doc => {
-        const running = doc.jobs.some(j => j.status === 'running')
-        const pendingCand = doc.candidates.some(c => c.status === 'pending')
+        const runningJob = doc.jobs.find(j => j.status === 'running')
+        const running = Boolean(runningJob)
+        const pendingCand = doc.candidates.some(c => c.status === 'pending' && !c.inProgress)
         const tone = running ? 'running' : pendingCand ? 'warning' : doc.status === 'archived' ? 'neutral' : 'success'
         const selected = activeDocument?.id === doc.id && view === 'editor'
+        const runningSummary = runningJob?.slots?.length
+          ? `AI 并行生成中 (${runningJob.slots.filter(s => s.status === 'completed').length}/${runningJob.slots.length} 页)`
+          : 'AI 生成中…'
         return <a
           key={doc.id}
           href={`/ui-design/${doc.id}`}
@@ -312,7 +320,7 @@ export default function UiDesignWorkspace() {
               <span className="record-card-id">{doc.artboards.length} 屏</span>
             </div>
             <span className="record-card-meta">
-              {running ? 'AI 生成中…' : pendingCand ? '有候选稿待审查' : `v${doc.version} · ${doc.snapshots.length} 个快照`}
+              {running ? runningSummary : pendingCand ? '有候选稿待审查' : `v${doc.version} · ${doc.snapshots.length} 个快照`}
             </span>
           </div>
         </a>

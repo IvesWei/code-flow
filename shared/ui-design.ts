@@ -270,8 +270,29 @@ export interface UiDesignCandidate {
   artboards: UiArtboard[]
   compliance: UiComplianceReport
   status: UiCandidateStatus
+  inProgress?: boolean
   createdAt: string
   resolvedAt?: string
+}
+
+export type UiDesignJobSlotStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+
+export interface UiDesignJobSlot {
+  slotId: string
+  name: string
+  description?: string
+  x: number
+  y: number
+  width: number
+  height: number
+  devicePreset?: UiDevicePreset
+  requiredAssetIds?: string[]
+  status: UiDesignJobSlotStatus
+  startedAt?: string
+  endedAt?: string
+  error?: string
+  artboardId?: string
+  agentRunId?: string
 }
 
 export interface UiDesignJob {
@@ -287,6 +308,9 @@ export interface UiDesignJob {
   requiredAssets: UiAssetRef[]
   referenceAssets: UiAssetRef[]
   status: UiDesignJobStatus
+  strategy?: 'single' | 'multi-batch'
+  sharedLayout?: string
+  slots?: UiDesignJobSlot[]
   startedAt: string
   endedAt?: string
   error?: string

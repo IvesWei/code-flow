@@ -65,6 +65,8 @@ Vite 不监听默认 `data` 目录、自定义 `DATA_DIR`、后端源码、文�
 
 独立 testing 模块另需 `codeflow_testing_records`，不包含在上述九张任务表中。缺表时仅 `/api/testing` 返回 503，不自动建表、不回退 JSON。用户需另行批准并手动执行 [sql/mysql-testing-schema.sql](sql/mysql-testing-schema.sql)，然后自行重启 API；已由用户完成后无需重复执行。本次不执行 DDL、不核验真实表状态，也不重启当前服务。
 
+UI 设计模块默认继承 `TASK_STORAGE`。若数据库不允许设计记录所需的大字段，可在 API 环境中同时设置 `TASK_STORAGE=mysql` 和 `UI_DESIGN_STORAGE=json`，然后重启 API。此时只有 UI 设计模块的设计稿、快照、风格、资产记录和候选保存为本地 JSON，图片资产也继续保存在 `DATA_DIR/ui-design`（默认 `data/ui-design`）；任务、需求和测试模块仍使用 MySQL，无需执行 UI 设计建表脚本。单实例运行时应保留并备份这个持久、可写的数据目录。移除 `UI_DESIGN_STORAGE` 可恢复继承；选择 MySQL 时仍需人工执行 [sql/mysql-ui-design-schema.sql](sql/mysql-ui-design-schema.sql)，不会在失败时回退 JSON，两个后端之间也不会自动复制或合并已有记录。
+
 2026-10-16，用户暂停 `dev:api` 后，实际 `5.7.35-log` 上的 `npm run db:check` 通过，包含严格 V2 字段、索引、外键和命名锁检查。`npm run db:smoke -- --execute` 也通过：合成任务 `c8860bf0-5e05-47ae-a22d-03d1b1c39ea5` 写入 usage 3、files 1、runs 1、snapshots 1、cases 1、artifacts 1、events 2、task 1，共 11 行；重连后精确核对 Unicode、字段/数组顺序、日期及引用，并验证真实乐观版本过期拒绝、SQL 前校验和注入后期子表失败时的事务回滚。结果为 `cleaned: true`，该任务 UUID 的全部行已移除，既有任务未改动。未执行 DDL、真实模型、浏览器、Git 或文件操作，也未重启 API；files 仅为合成元数据，不代表真实文件资产。此证据覆盖真实数据库上的 repository/storage 路径，不是浏览器/API/OAuth 端到端验收。
 
 `npm run db:smoke` 为不加载环境文件、不连接数据库的 dry-run；`npm run db:smoke -- --execute` 显式写入自动生成 ID 的合成数据并默认清理；`npm run db:smoke -- --execute --keep` 保留该次生成的合成行。实际执行前须停止 API 及同库写入者，并取得与 API 共用的命名锁。配置和清理边界见 [docs/mysql-test-database.md](docs/mysql-test-database.md)。

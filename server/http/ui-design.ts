@@ -16,7 +16,7 @@ export interface UiDesignRouteOptions {
   unavailableReason?: string
 }
 
-type UiDesignRequest = Request<{ id: string; jobId: string; candidateId: string; snapshotId: string; fileId: string }>
+type UiDesignRequest = Request<{ id: string; jobId: string; slotId: string; candidateId: string; snapshotId: string; fileId: string }>
 
 function sendError(response: Response, error: unknown) {
   if (error instanceof UiDesignServiceError) return response.status(error.statusCode).json({ error: error.message })
@@ -134,6 +134,7 @@ export function registerUiDesignRoutes(
   route('post', '/documents/:id/snapshots/:snapshotId/confirm', async (request, response, user) => response.json(await service!.confirmSnapshot(user.ownerId, request.params.id, request.params.snapshotId, request.body)))
   route('post', '/documents/:id/generate', async (request, response, user) => response.status(202).json(await service!.startDesignGeneration(user.ownerId, request.params.id, request.body, user.token)))
   route('post', '/documents/:id/jobs/:jobId/cancel', async (request, response, user) => response.json(await service!.cancelDocumentJob(user.ownerId, request.params.id, request.params.jobId)))
+  route('post', '/documents/:id/jobs/:jobId/slots/:slotId/retry', async (request, response, user) => response.status(202).json(await service!.retryDocumentJobSlot(user.ownerId, request.params.id, request.params.jobId, request.params.slotId, user.token)))
   route('post', '/documents/:id/candidates/:candidateId/resolve', async (request, response, user) => response.json(await service!.resolveCandidate(user.ownerId, request.params.id, request.params.candidateId, request.body)))
   route('get', '/documents/:id/export', async (request, response, user) => {
     const format = typeof request.query.format === 'string' ? request.query.format : 'json'

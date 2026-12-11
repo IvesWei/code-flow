@@ -192,6 +192,114 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
         return route.fulfill({ json: documents.find(d => d.id === docId) })
       }
 
+      if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/generate') && method === 'POST') {
+        const docId = path.split('/')[4]
+        const body = route.request().postDataJSON() as { prompt: string }
+        const batchJobId = 'job-batch-1'
+        const batchCandId = 'cand-batch-1'
+        documents = documents.map(d => d.id !== docId ? d : {
+          ...d,
+          version: d.version + 1,
+          candidates: [{
+            id: batchCandId,
+            jobId: batchJobId,
+            mode: 'new-artboard',
+            baseDocumentVersion: d.version,
+            prompt: body.prompt,
+            styleRef: d.styleRef,
+            requiredAssets: [],
+            referenceAssets: [],
+            artboards: [{
+              id: 'slot-1-list',
+              name: '订单列表页（默认态）',
+              x: 2640,
+              y: 80,
+              width: 1200,
+              height: 780,
+              devicePreset: 'desktop',
+              backgroundToken: 'background',
+              layout: { direction: 'vertical', gap: 16, padding: { top: 24, right: 24, bottom: 24, left: 24 } },
+              children: [{ id: 'batch-list-h1', type: 'text', name: '标题', text: '订单列表（已逐页渲染）', style: { fontSizeToken: 'xl', fontWeight: 700, textToken: 'ink' } }],
+            }],
+            compliance: { requiredSatisfied: true, usedAssets: [], missingRequiredAssets: [], incompatibleAssets: [], warnings: [] },
+            status: 'pending',
+            inProgress: true,
+            createdAt: now,
+          }, ...d.candidates],
+          jobs: [{
+            id: batchJobId,
+            ownerId: 77,
+            kind: 'generate-design',
+            documentId: docId,
+            baseDocumentVersion: d.version,
+            modelId: 'auto',
+            prompt: body.prompt,
+            styleRef: d.styleRef,
+            requiredAssets: [],
+            referenceAssets: [],
+            status: 'running',
+            strategy: 'multi-batch',
+            sharedLayout: '统一顶部导航栏与筛选栏',
+            candidateId: batchCandId,
+            slots: [
+              { slotId: 'slot-1', name: '订单列表页（默认态）', x: 2640, y: 80, width: 1200, height: 780, devicePreset: 'desktop', status: 'completed', artboardId: 'slot-1-list' },
+              { slotId: 'slot-2', name: '订单列表页（空态）', x: 3920, y: 80, width: 1200, height: 780, devicePreset: 'desktop', status: 'running' },
+            ],
+            startedAt: now,
+          }, ...d.jobs],
+        })
+        return route.fulfill({ status: 202, json: documents.find(d => d.id === docId) })
+      }
+
+      if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/cancel') && method === 'POST') {
+        const docId = path.split('/')[4]
+        const jobId = path.split('/')[6]
+        documents = documents.map(d => d.id !== docId ? d : {
+          ...d,
+          version: d.version + 1,
+          candidates: d.candidates.map(c => c.jobId === jobId ? { ...c, inProgress: false } : c),
+          jobs: d.jobs.map(j => j.id !== jobId ? j : {
+            ...j,
+            status: 'cancelled',
+            endedAt: now,
+            slots: j.slots?.map(s => s.status === 'running' ? { ...s, status: 'failed', error: '模拟单页超时熔断' } : s),
+          }),
+        })
+        return route.fulfill({ json: documents.find(d => d.id === docId) })
+      }
+
+      if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/retry') && method === 'POST') {
+        const docId = path.split('/')[4]
+        const jobId = path.split('/')[6]
+        const slotId = path.split('/')[8]
+        documents = documents.map(d => d.id !== docId ? d : {
+          ...d,
+          version: d.version + 1,
+          candidates: d.candidates.map(c => c.jobId !== jobId ? c : {
+            ...c,
+            inProgress: false,
+            artboards: [...c.artboards, {
+              id: `${slotId}-empty`,
+              name: '订单列表页（空态）',
+              x: 3920,
+              y: 80,
+              width: 1200,
+              height: 780,
+              devicePreset: 'desktop',
+              backgroundToken: 'background',
+              layout: { direction: 'vertical', gap: 16, padding: { top: 24, right: 24, bottom: 24, left: 24 } },
+              children: [{ id: 'batch-empty-h1', type: 'text', name: '空态标题', text: '重试生成的空态提示', style: { fontSizeToken: 'xl', fontWeight: 700, textToken: 'ink' } }],
+            }],
+          }),
+          jobs: d.jobs.map(j => j.id !== jobId ? j : {
+            ...j,
+            status: 'completed',
+            slots: j.slots?.map(s => s.slotId === slotId ? { ...s, status: 'completed', artboardId: `${slotId}-empty`, error: undefined } : s),
+          }),
+        })
+        return route.fulfill({ status: 202, json: documents.find(d => d.id === docId) })
+      }
+
       if (path.startsWith('/api/ui-design/documents/') && method === 'PATCH') {
         const docId = path.split('/')[4]
         const body = route.request().postDataJSON() as Partial<UiDesignDocument>
@@ -334,6 +442,23 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
     await page.getByText(/已采纳候选画板/).waitFor()
     await page.getByRole('button', { name: '保存草稿' }).click()
     await page.getByText(/已保存草稿/).waitFor()
+
+    // 4b. Verify multi-page batch progressive rendering (no manual single/multi toggle in modal, skeleton placeholder + live artboard + failed slot retry)
+    await page.getByRole('button', { name: 'AI 生成设计稿' }).click()
+    const generateDialog = page.getByRole('dialog', { name: /AI 生成可编辑设计稿/ })
+    await generateDialog.waitFor()
+    assert.equal(await generateDialog.getByText(/单页\s*\/\s*多页/).count(), 0, 'Must not expose manual single/multi-page toggle in modal')
+    await generateDialog.getByRole('button', { name: '订单列表（含空态与加载态）' }).click()
+    await generateDialog.getByRole('button', { name: /开始生成候选稿/ }).click()
+    await page.getByText('多会话并行生成中').waitFor()
+    await page.getByText('订单列表（已逐页渲染）').waitFor()
+    await page.getByRole('region', { name: '画板占位：订单列表页（空态）' }).waitFor()
+    await page.screenshot({ path: join(screenshots, 'ui-design-progressive-skeleton-1440.png') })
+    // Cancel running slot -> becomes failed skeleton with per-slot retry button -> click retry -> renders 2nd artboard
+    await page.getByRole('button', { name: '取消生成' }).click()
+    await page.getByRole('button', { name: '仅重试此页' }).click()
+    await page.getByText('重试生成的空态提示').waitFor()
+    await page.getByRole('button', { name: '丢弃' }).click()
 
     // 5. Verify responsive layout, bottom floating chrome non-overlap & expanded menu bounds across 1440, 1367, 390 and 320px
     for (const [width, height] of [[1440, 960], [1367, 768], [390, 844], [320, 760]] as const) {

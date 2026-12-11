@@ -243,9 +243,51 @@
 .ui-floating-strip.is-running { background: rgb(238 247 242 / 94%); border-color: #b8dac6; color: #1f5c41; }
 .ui-floating-strip.is-candidate { background: rgb(253 248 235 / 95%); border-color: #e6cf99; color: #6e4a0f; }
 .ui-floating-strip.is-snapshot { background: rgb(240 244 248 / 95%); border-color: #c7d5e4; color: #24405c; }
-.ui-candidate-banner-copy { display: grid; gap: 2px; min-width: 0; }
+.ui-batch-strip-copy { display: grid; gap: 6px; min-width: 0; flex: 1 1 280px; }
+.ui-batch-strip-head { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ui-slot-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ui-slot-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: #ffffff; color: var(--muted); font-size: 11px; font-weight: 600; }
+.ui-slot-chip.is-running { border-color: #9ec9b1; background: #e8f5ee; color: #1b593d; }
+.ui-slot-chip.is-completed { border-color: #a9d6bc; background: #eef8f2; color: #1d573e; }
+.ui-slot-chip.is-failed { border-color: #e8b8ad; background: #fff3ef; color: #9c4031; }
+.ui-slot-chip.is-cancelled { border-color: #d6dcd8; background: #f3f5f4; color: #5b6861; }
+.ui-slot-retry-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; border: 1px solid #d9a094; background: #fff7f4; color: #9c4031; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.ui-slot-retry-chip:hover:not(:disabled) { border-color: #b54d3c; background: #ffeae4; }
+.ui-slot-retry-chip:disabled { opacity: .5; cursor: not-allowed; }
+.ui-candidate-banner-copy { display: grid; gap: 4px; min-width: 0; }
 .ui-compliance-summary { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; }
 .ui-candidate-banner-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Progressive Canvas Skeleton Artboard Placeholders */
+.ui-skeleton-artboard { position: absolute; display: flex; flex-direction: column; }
+.ui-skeleton-label { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; }
+.ui-skeleton-label strong { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+.ui-skeleton-label > span:nth-child(2) { color: var(--muted); font: 600 11px Consolas, monospace; }
+.ui-skeleton-surface { width: 100%; height: 100%; border-radius: 10px; border: 2px dashed #b9cabf; background: rgb(255 255 255 / 92%); box-shadow: 0 10px 28px rgb(16 32 24 / 9%); padding: 28px; display: flex; flex-direction: column; overflow: hidden; }
+.ui-skeleton-artboard.is-running .ui-skeleton-surface { border-color: #3f8a65; background: rgb(250 253 251 / 96%); }
+.ui-skeleton-artboard.is-failed .ui-skeleton-surface { border-color: #dc8e7d; background: rgb(255 249 247 / 96%); }
+.ui-skeleton-wireframe { display: flex; flex-direction: column; gap: 20px; height: 100%; }
+.ui-skel-bar, .ui-skel-card, .ui-skel-line { border-radius: 8px; background: linear-gradient(90deg, #e7eeea 25%, #f3f7f5 50%, #e7eeea 75%); background-size: 220% 100%; animation: ui-skel-shimmer 1.8s ease-in-out infinite; }
+.ui-skeleton-artboard.is-queued .ui-skel-bar,
+.ui-skeleton-artboard.is-queued .ui-skel-card,
+.ui-skeleton-artboard.is-queued .ui-skel-line { animation: none; background: #edf2ef; }
+.ui-skel-bar.is-header { height: 56px; width: 100%; }
+.ui-skel-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.ui-skel-card { height: 104px; }
+.ui-skel-bar.is-toolbar { height: 44px; width: 100%; }
+.ui-skel-table { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 18px; border-radius: 10px; border: 1px solid #e1eae4; background: #ffffff; }
+.ui-skel-line { height: 34px; width: 100%; }
+.ui-skel-line.is-short { width: 64%; }
+.ui-skeleton-failure { margin: auto; max-width: 440px; text-align: center; display: grid; justify-items: center; gap: 10px; color: #8c392b; }
+.ui-skeleton-failure h4 { margin: 0; font-size: 16px; color: var(--ink); }
+.ui-skeleton-failure p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+@keyframes ui-skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-skel-bar, .ui-skel-card, .ui-skel-line { animation: none; }
+}
 
 /* Unified Bottom Floating Bar (guaranteed collision-free spacing across all desktop & mobile widths) */
 .ui-canvas-bottom-bar { position: absolute; bottom: 14px; left: 14px; right: 14px; z-index: 30; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px; pointer-events: none; }

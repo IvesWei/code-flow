@@ -7,15 +7,18 @@ import type {
   UiAsset,
   UiAssetRef,
   UiComponentSpec,
+  UiDevicePreset,
   UiStyle,
   UiStyleVersion,
 } from '../../shared/ui-design.js'
 import { runAgent, type AgentEvent } from '../agents/runtime.js'
 import { executionEnvironment } from '../execution/execution-environment.js'
 import { modelTimeouts } from '../execution/model-timeouts.js'
-import { SessionProgressWaiter } from '../execution/session-progress.js'
+import { SessionProgressWaiter, SessionStreamGuardError, type SessionStreamGuard } from '../execution/session-progress.js'
+import { detectDevicePresetFromPrompt, UI_MAX_BATCH_SLOTS, type PlannedScreenSpec } from './planner.js'
 import {
   colorTokenNames,
+  devicePresets,
   evaluateCompliance,
   fontScaleNames,
   radiusTokenNames,
@@ -29,6 +32,18 @@ import {
   validateSafeSvg,
 } from './validation.js'
 
+export interface UiDesignScreenPlanContext {
+  slotId: string
+  name: string
+  description?: string
+  width: number
+  height: number
+  devicePreset?: UiDevicePreset
+  sharedLayout?: string
+  slotIndex?: number
+  totalSlots?: number
+}
+
 export interface UiDesignGenerationInput {
   resourceId: string
   revision: number
@@ -38,11 +53,32 @@ export interface UiDesignGenerationInput {
   targetArtboard?: UiArtboard
   nextArtboardX: number
   nextArtboardY: number
+  singleArtboard?: boolean
+  screenPlan?: UiDesignScreenPlanContext
   style: UiStyle
   styleVersion: UiStyleVersion
   requiredAssets: { ref: UiAssetRef; asset: UiAsset }[]
   referenceAssets: { ref: UiAssetRef; asset: UiAsset }[]
   catalog: UiAsset[]
+}
+
+export interface UiDesignPlanInput {
+  resourceId: string
+  revision: number
+  modelId: string
+  prompt: string
+  estimatedCount: number
+  maxScreens: number
+  style: UiStyle
+  styleVersion: UiStyleVersion
+  requiredAssets: { ref: UiAssetRef; asset: UiAsset }[]
+  referenceAssets: { ref: UiAssetRef; asset: UiAsset }[]
+}
+
+export interface UiDesignPlanOutput {
+  sharedLayout: string
+  screens: PlannedScreenSpec[]
+  agentRunId: string
 }
 
 export interface UiDesignGenerationOutput {
@@ -83,6 +119,7 @@ export interface UiDesignModelContext {
 }
 
 export interface UiDesignModel {
+  planDesignScreens?(input: UiDesignPlanInput, context: UiDesignModelContext): Promise<UiDesignPlanOutput>
   generateDesign(input: UiDesignGenerationInput, context: UiDesignModelContext): Promise<UiDesignGenerationOutput>
   generateAssets(input: UiAssetGenerationInput, context: UiDesignModelContext): Promise<UiAssetGenerationOutput>
 }
@@ -128,17 +165,22 @@ function designSystemMessage(): string {
 }
 
 function buildDesignPrompt(input: UiDesignGenerationInput): string {
+  const plan = input.screenPlan
+  const targetWidth = plan?.width ?? input.targetArtboard?.width ?? 1200
+  const targetHeight = plan?.height ?? input.targetArtboard?.height ?? 780
+  const targetPreset = plan?.devicePreset ?? input.targetArtboard?.devicePreset ?? detectDevicePresetFromPrompt(input.prompt)
+  const requireSingle = Boolean(input.singleArtboard || plan || input.mode === 'regenerate-artboard')
   const contract = {
     artboards: [
       {
-        id: 'board-example-1',
-        name: '订单列表页',
-        description: '主列表视图',
+        id: plan ? `board-${plan.slotId}` : 'board-example-1',
+        name: plan?.name ?? '订单列表页',
+        description: plan?.description ?? '主列表视图',
         x: input.nextArtboardX,
         y: input.nextArtboardY,
-        width: input.targetArtboard?.width ?? 1200,
-        height: input.targetArtboard?.height ?? 780,
-        devicePreset: input.targetArtboard?.devicePreset ?? 'desktop',
+        width: targetWidth,
+        height: targetHeight,
+        devicePreset: targetPreset,
         backgroundToken: 'background',
         layout: { direction: 'vertical', gap: 16, padding: { top: 24, right: 24, bottom: 24, left: 24 } },
         children: [
@@ -159,6 +201,18 @@ function buildDesignPrompt(input: UiDesignGenerationInput): string {
   const payload = {
     mode: input.mode,
     prompt: input.prompt,
+    ...(plan ? {
+      assignedScreen: {
+        slotId: plan.slotId,
+        name: plan.name,
+        description: plan.description ?? '',
+        width: plan.width,
+        height: plan.height,
+        devicePreset: plan.devicePreset ?? targetPreset,
+        ...(plan.slotIndex !== undefined && plan.totalSlots !== undefined ? { position: `${plan.slotIndex + 1}/${plan.totalSlots}` } : {}),
+      },
+      ...(plan.sharedLayout ? { sharedLayoutContract: plan.sharedLayout } : {}),
+    } : {}),
     ...(input.targetArtboard ? { targetArtboard: { id: input.targetArtboard.id, name: input.targetArtboard.name, width: input.targetArtboard.width, height: input.targetArtboard.height, x: input.targetArtboard.x, y: input.targetArtboard.y } } : {}),
     style: {
       styleId: input.style.id,
@@ -172,7 +226,74 @@ function buildDesignPrompt(input: UiDesignGenerationInput): string {
     requiredAssets: input.requiredAssets.map(item => summarizeAssetForPrompt(item.ref, item.asset)),
     referenceAssets: input.referenceAssets.map(item => summarizeAssetForPrompt(item.ref, item.asset)),
   }
-  return `Generate 1 to 3 rich, realistic, well-structured UI artboards (or exactly 1 replacement artboard when mode is "regenerate-artboard") as JSON matching this structure:\n${JSON.stringify(contract)}\n\nRules:\n- Use unique alphanumeric/dash node ids.\n- For component-instance nodes, set "type":"component-instance", exact "assetRef":{"assetId","versionId","kind":"component"}, optional valid "variant", and "propOverrides" using only declared prop names.\n- For icon or logo nodes, set "type":"icon" and exact "assetRef":{"assetId","versionId","kind":"icon"|"logo"}.\n- For image nodes, set "type":"image" and exact "assetRef":{"assetId","versionId","kind":"image"|"logo"}.\n- Every item in requiredAssets MUST be used visibly.\n\nINPUT DATA:\n${JSON.stringify(payload)}`
+  const headline = requireSingle
+    ? 'Generate EXACTLY 1 rich, realistic, well-structured UI artboard as compact valid JSON matching this structure:'
+    : 'Generate 1 to 3 rich, realistic, well-structured UI artboards (or exactly 1 replacement artboard when mode is "regenerate-artboard") as compact valid JSON matching this structure:'
+  return `${headline}\n${JSON.stringify(contract)}\n\nRules:\n- Use unique alphanumeric/dash node ids.\n- Keep each artboard strictly under 180 nodes (hard limit 250) and nesting depth <= 8.\n- For tables, lists, or card grids, include 3 to 5 representative realistic rows/items; NEVER generate repetitive filler loops.\n- Output compact JSON without redundant whitespace or prose.\n${plan ? `- Focus ONLY on the assignedScreen ("${plan.name}") while strictly following sharedLayoutContract for consistent header, navigation, and terminology.\n` : ''}- For component-instance nodes, set "type":"component-instance", exact "assetRef":{"assetId","versionId","kind":"component"}, optional valid "variant", and "propOverrides" using only declared prop names.\n- For icon or logo nodes, set "type":"icon" and exact "assetRef":{"assetId","versionId","kind":"icon"|"logo"}.\n- For image nodes, set "type":"image" and exact "assetRef":{"assetId","versionId","kind":"image"|"logo"}.\n- Every item in requiredAssets MUST be used visibly.\n\nINPUT DATA:\n${JSON.stringify(payload)}`
+}
+
+function buildPlanPrompt(input: UiDesignPlanInput): string {
+  const maxScreens = Math.max(1, Math.min(UI_MAX_BATCH_SLOTS, input.maxScreens))
+  const schema = {
+    sharedLayout: '所有页面统一使用 56px 顶部导航栏、主色操作按钮位于右上角、统一业务字段与状态标签口径',
+    screens: [
+      {
+        name: '订单列表页（默认态）',
+        description: '顶部汇总指标卡、搜索筛选工具栏、状态标签与 4-5 行订单列表',
+        devicePreset: 'desktop',
+        requiredAssetIds: input.requiredAssets.slice(0, 1).map(item => item.ref.assetId),
+      },
+    ],
+  }
+  const payload = {
+    prompt: input.prompt,
+    estimatedCount: input.estimatedCount,
+    maxScreens,
+    style: {
+      name: input.style.name,
+      summary: input.styleVersion.summary,
+      rules: input.styleVersion.rules,
+    },
+    requiredAssets: input.requiredAssets.map(item => ({
+      assetId: item.ref.assetId,
+      kind: item.ref.kind,
+      name: item.asset.name,
+      description: item.asset.description,
+    })),
+    referenceAssets: input.referenceAssets.map(item => ({
+      assetId: item.ref.assetId,
+      kind: item.ref.kind,
+      name: item.asset.name,
+    })),
+  }
+  return `Decompose this UI design request into a concise screen plan of 1 to ${maxScreens} independent artboards so each screen can be generated in parallel while staying visually consistent.\nReturn ONLY compact valid JSON matching:\n${JSON.stringify(schema)}\n\nRules:\n- Keep screens focused and non-overlapping (1 to ${maxScreens} screens). Include distinct state variants (e.g. empty state, modal, detail view) as separate screens when requested.\n- Write a crisp sharedLayout string describing shared header/navigation, grid/spacing rhythm, and terminology so parallel screen generators stay visually consistent.\n- Assign every assetId in requiredAssets to at least one appropriate screen in requiredAssetIds (use only declared assetIds).\n- devicePreset must be one of: desktop, tablet, mobile.\n\nINPUT DATA:\n${JSON.stringify(payload)}`
+}
+
+function parsePlanResponse(raw: string, input: UiDesignPlanInput): { sharedLayout: string; screens: PlannedScreenSpec[] } {
+  const parsed = safeJsonParse(raw, '页面拆分规划结果')
+  const record = requireRecord(parsed, '页面拆分规划结果', ['sharedLayout', 'screens'])
+  const sharedLayout = requireString(record.sharedLayout, '共享布局规范', 800)
+  if (!Array.isArray(record.screens) || record.screens.length < 1 || record.screens.length > UI_MAX_BATCH_SLOTS) {
+    throw new UiDesignValidationError(`screens 必须包含 1 至 ${UI_MAX_BATCH_SLOTS} 个页面`)
+  }
+  const allowedAssetIds = new Set(input.requiredAssets.map(item => item.ref.assetId))
+  const fallbackPreset = detectDevicePresetFromPrompt(input.prompt)
+  const screens: PlannedScreenSpec[] = record.screens.slice(0, Math.max(1, input.maxScreens)).map((entry, idx) => {
+    const item = requireRecord(entry, `页面规划 #${idx + 1}`, ['name', 'description', 'devicePreset', 'requiredAssetIds'])
+    const name = requireString(item.name, `页面规划 #${idx + 1} 名称`, 60)
+    const description = requireString(item.description ?? '', `页面规划 #${idx + 1} 说明`, 300, true)
+    const rawPreset = typeof item.devicePreset === 'string' && (devicePresets as readonly string[]).includes(item.devicePreset)
+      ? item.devicePreset as UiDevicePreset
+      : fallbackPreset
+    const rawIds = item.requiredAssetIds === undefined ? [] : requireStringArray(item.requiredAssetIds, 'requiredAssetIds', 20, 80)
+    return {
+      name,
+      description,
+      devicePreset: rawPreset,
+      requiredAssetIds: rawIds.filter(id => allowedAssetIds.has(id)),
+    }
+  })
+  return { sharedLayout, screens }
 }
 
 function buildAssetPrompt(input: UiAssetGenerationInput): string {
@@ -230,8 +351,8 @@ function parseDesignResponse(raw: string, input: UiDesignGenerationInput): UiArt
   const record = requireRecord(parsed, '设计生成结果', ['artboards'])
   const artboards = validateArtboards(record.artboards)
   if (!artboards.length) throw new UiDesignValidationError('至少需要生成 1 张画板')
-  if (input.mode === 'regenerate-artboard' && artboards.length > 1) {
-    throw new UiDesignValidationError('重生成单张画板模式只能返回 1 张画板')
+  if ((input.mode === 'regenerate-artboard' || input.singleArtboard || input.screenPlan) && artboards.length > 1) {
+    throw new UiDesignValidationError('单画板生成模式只能返回 1 张画板')
   }
   const compliance = evaluateCompliance(
     artboards,
@@ -276,12 +397,17 @@ export class CopilotUiDesignModel implements UiDesignModel {
     initialPrompt: string,
     validate: (raw: string) => T,
     context: UiDesignModelContext,
+    guardOptions: Omit<SessionStreamGuard, 'signal'> = {},
   ): Promise<{ value: T; agentRunId: string }> {
     const workspaceRoot = await mkdtemp(join(tmpdir(), 'codeflow-ui-design-'))
     const sessionsDir = join(context.root, 'ui-design', 'sessions')
     await mkdir(sessionsDir, { recursive: true })
     let client: UiDesignModelClient | undefined
     let session: CopilotSession | undefined
+    const onParentAbort = () => {
+      if (session) void session.abort().catch(() => {})
+    }
+    context.signal.addEventListener('abort', onParentAbort, { once: true })
     try {
       return await runAgent(
         'ui-design',
@@ -321,21 +447,41 @@ export class CopilotUiDesignModel implements UiDesignModel {
             send: options => opened.send(typeof options === 'string' ? { prompt: options } : options),
           })
           const waiter = new SessionProgressWaiter(guarded)
-          const first = await waiter.send({ prompt: initialPrompt, attachments: [] }, modelTimeouts(120_000))
+          const streamGuard: SessionStreamGuard = {
+            maxTotalMs: 180_000,
+            maxOutputChars: 120_000,
+            maxReasoningChars: 48_000,
+            maxTurns: 1,
+            detectRepetition: true,
+            ...guardOptions,
+            signal: context.signal,
+          }
+          const runTurn = async (prompt: string) => {
+            try {
+              return await waiter.send({ prompt, attachments: [] }, modelTimeouts(120_000), undefined, streamGuard)
+            } catch (error) {
+              await opened.abort().catch(() => {})
+              throw error
+            }
+          }
+          const first = await runTurn(initialPrompt)
           const firstRaw = first?.data.content?.trim() ?? ''
           try {
             return { value: validate(firstRaw), agentRunId: agent.handoff.runId }
           } catch (firstError) {
-            if (context.signal.aborted) throw firstError
-            const reason = firstError instanceof Error ? firstError.message : '结构校验失败'
-            const repairPrompt = `Your previous JSON response failed strict platform validation:\n${reason}\n\nFix the issue and return ONLY the complete valid JSON object matching the exact schema, with no extra text.`
-            const second = await waiter.send({ prompt: repairPrompt, attachments: [] }, modelTimeouts(120_000))
+            if (context.signal.aborted || firstError instanceof SessionStreamGuardError || !(firstError instanceof UiDesignValidationError)) {
+              throw firstError
+            }
+            const reason = firstError.message
+            const repairPrompt = `Your previous JSON response failed strict platform validation:\n${reason}\n\nFix the issue and return ONLY the complete valid compact JSON object matching the exact schema, with no extra text.`
+            const second = await runTurn(repairPrompt)
             const secondRaw = second?.data.content?.trim() ?? ''
             return { value: validate(secondRaw), agentRunId: agent.handoff.runId }
           }
         },
       )
     } finally {
+      context.signal.removeEventListener('abort', onParentAbort)
       if (session) {
         await session.abort().catch(() => {})
         await session.disconnect().catch(() => {})
@@ -345,8 +491,23 @@ export class CopilotUiDesignModel implements UiDesignModel {
     }
   }
 
+  async planDesignScreens(input: UiDesignPlanInput, context: UiDesignModelContext): Promise<UiDesignPlanOutput> {
+    const prompt = buildPlanPrompt(input)
+    const { value, agentRunId } = await this.invokeJson(
+      `ui-design:plan:${input.resourceId}`,
+      input.revision,
+      input.modelId,
+      prompt,
+      raw => parsePlanResponse(raw, input),
+      context,
+      { maxTotalMs: 60_000, maxOutputChars: 16_000, maxReasoningChars: 16_000, maxTurns: 1 },
+    )
+    return { ...value, agentRunId }
+  }
+
   async generateDesign(input: UiDesignGenerationInput, context: UiDesignModelContext): Promise<UiDesignGenerationOutput> {
     const prompt = buildDesignPrompt(input)
+    const isSingle = Boolean(input.singleArtboard || input.screenPlan || input.mode === 'regenerate-artboard')
     const { value, agentRunId } = await this.invokeJson(
       `ui-design:doc:${input.resourceId}`,
       input.revision,
@@ -354,6 +515,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
       prompt,
       raw => parseDesignResponse(raw, input),
       context,
+      { maxTotalMs: isSingle ? 150_000 : 180_000, maxOutputChars: isSingle ? 120_000 : 180_000, maxReasoningChars: 48_000, maxTurns: 1 },
     )
     return { artboards: value, agentRunId }
   }
@@ -367,6 +529,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
       prompt,
       raw => parseAssetResponse(raw, input.kind),
       context,
+      { maxTotalMs: 120_000, maxOutputChars: 96_000, maxReasoningChars: 32_000, maxTurns: 1 },
     )
     return { candidates: value, agentRunId }
   }

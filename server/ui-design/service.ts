@@ -11,6 +11,7 @@ import type {
   UiDesignDocument,
   UiDesignExportPackage,
   UiDesignJob,
+  UiDesignJobSlot,
   UiDesignNode,
   UiDesignRepository,
   UiDocumentSnapshot,
@@ -21,6 +22,13 @@ import type {
 import { defaultModel } from '../execution/models.js'
 import { jsonDigest } from '../storage/json-digest.js'
 import { CopilotUiDesignModel, type UiDesignModel } from './model.js'
+import {
+  buildFallbackScreenPlan,
+  materializePlannedSlots,
+  shouldUseMultiPageBatch,
+  UI_DEFAULT_BATCH_CONCURRENCY,
+  UI_MAX_BATCH_SLOTS,
+} from './planner.js'
 import { buildAssetVersion, buildStyleVersion, createBlankArtboard, createStarterLibrary } from './presets.js'
 import { readUiDesignImageFile, saveUiDesignImageFile, UiDesignConflictError } from './repository.js'
 import {
@@ -55,6 +63,7 @@ export class UiDesignServiceError extends Error {
 export interface UiDesignServiceOptions {
   model?: UiDesignModel
   requirements?: RequirementRepository
+  batchConcurrency?: number
 }
 
 function nowIso(): string {
@@ -119,6 +128,7 @@ function summarizeNodeMarkdown(node: UiDesignNode, depth: number, assetsById: Ma
 export class UiDesignService {
   private readonly model: UiDesignModel
   private readonly requirements?: RequirementRepository
+  private readonly batchConcurrency: number
   private readonly seedLocks = new Map<number, Promise<void>>()
   private readonly runningDocJobs = new Map<string, { jobId: string; controller: AbortController; promise: Promise<void> }>()
   private readonly runningAssetJobs = new Map<string, { job: UiDesignJob; controller: AbortController; promise: Promise<void> }>()
@@ -131,6 +141,7 @@ export class UiDesignService {
   ) {
     this.model = options.model ?? new CopilotUiDesignModel()
     this.requirements = options.requirements
+    this.batchConcurrency = Math.max(1, Math.min(3, options.batchConcurrency ?? UI_DEFAULT_BATCH_CONCURRENCY))
   }
 
   async ensureStarterLibrary(ownerId: number): Promise<void> {
@@ -910,6 +921,12 @@ export class UiDesignService {
     const resolvedRequired = resolveBoundAssets(requiredAssetRefs, true)
     const resolvedReference = resolveBoundAssets(referenceAssetRefs, false)
 
+    const assessment = shouldUseMultiPageBatch(prompt, mode)
+    const remainingRoom = Math.max(0, UI_MAX_ARTBOARDS - current.artboards.length)
+    const useBatch = assessment.multiPage
+      && typeof this.model.planDesignScreens === 'function'
+      && remainingRoom >= 2
+
     const jobId = randomUUID()
     const startedAt = nowIso()
     const job: UiDesignJob = {
@@ -924,6 +941,7 @@ export class UiDesignService {
       requiredAssets: requiredAssetRefs,
       referenceAssets: referenceAssetRefs,
       status: 'running',
+      strategy: useBatch ? 'multi-batch' : 'single',
       startedAt,
     }
     const nextJobs = [job, ...current.jobs].slice(0, UI_MAX_JOBS)
@@ -942,6 +960,32 @@ export class UiDesignService {
 
     const controller = new AbortController()
     const promise = (async () => {
+      if (useBatch) {
+        await this.executeMultiBatchGeneration({
+          ownerId,
+          documentId,
+          jobId,
+          expectedVersion,
+          queuedVersion: queued.version,
+          modelId,
+          prompt,
+          style,
+          styleRef,
+          styleVersion,
+          requiredAssetRefs,
+          referenceAssetRefs,
+          resolvedRequired,
+          resolvedReference,
+          catalog,
+          nextArtboardX,
+          nextArtboardY,
+          estimatedCount: assessment.estimatedCount,
+          maxScreens: Math.min(UI_MAX_BATCH_SLOTS, remainingRoom),
+          token,
+          controller,
+        })
+        return
+      }
       try {
         const output = await this.model.generateDesign({
           resourceId: documentId,
@@ -952,6 +996,7 @@ export class UiDesignService {
           targetArtboard,
           nextArtboardX,
           nextArtboardY,
+          singleArtboard: mode === 'regenerate-artboard',
           style,
           styleVersion,
           requiredAssets: resolvedRequired,
@@ -1005,6 +1050,474 @@ export class UiDesignService {
     return queued
   }
 
+  private async executeMultiBatchGeneration(params: {
+    ownerId: number
+    documentId: string
+    jobId: string
+    expectedVersion: number
+    queuedVersion: number
+    modelId: string
+    prompt: string
+    style: UiStyle
+    styleRef: UiStyleRef
+    styleVersion: UiStyle['versions'][number]
+    requiredAssetRefs: UiAssetRef[]
+    referenceAssetRefs: UiAssetRef[]
+    resolvedRequired: { ref: UiAssetRef; asset: UiAsset }[]
+    resolvedReference: { ref: UiAssetRef; asset: UiAsset }[]
+    catalog: UiAsset[]
+    nextArtboardX: number
+    nextArtboardY: number
+    estimatedCount: number
+    maxScreens: number
+    token: string
+    controller: AbortController
+  }): Promise<void> {
+    const {
+      ownerId, documentId, jobId, expectedVersion, queuedVersion, modelId, prompt,
+      style, styleRef, styleVersion, requiredAssetRefs, referenceAssetRefs,
+      resolvedRequired, resolvedReference, catalog, nextArtboardX, nextArtboardY,
+      estimatedCount, maxScreens, token, controller,
+    } = params
+
+    // Serialize document writes across parallel slot workers to eliminate CAS contention
+    let writeChain: Promise<unknown> = Promise.resolve()
+    const persistProgress = (mutate: (latest: UiDesignDocument) => UiDesignDocument): Promise<UiDesignDocument> => {
+      const next = writeChain.then(() => this.updateDocumentWithRetry(ownerId, documentId, mutate))
+      writeChain = next.then(() => undefined, () => undefined)
+      return next
+    }
+
+    const slotBoards = new Map<string, UiArtboard>()
+    const candidateId = randomUUID()
+    let slots: UiDesignJobSlot[] = []
+    let sharedLayout = ''
+    let plannerRunId: string | undefined
+
+    try {
+      let plannedScreens
+      try {
+        const planOutput = await this.model.planDesignScreens!({
+          resourceId: `${documentId}:${jobId}:plan`,
+          revision: queuedVersion,
+          modelId,
+          prompt,
+          estimatedCount,
+          maxScreens,
+          style,
+          styleVersion,
+          requiredAssets: resolvedRequired,
+          referenceAssets: resolvedReference,
+        }, { token, root: this.root, signal: controller.signal })
+        plannedScreens = planOutput.screens
+        sharedLayout = planOutput.sharedLayout
+        plannerRunId = planOutput.agentRunId
+      } catch (planError) {
+        if (controller.signal.aborted) throw planError
+        const fallback = buildFallbackScreenPlan(prompt, estimatedCount, requiredAssetRefs)
+        plannedScreens = fallback.screens
+        sharedLayout = fallback.sharedLayout
+      }
+
+      slots = materializePlannedSlots(plannedScreens, nextArtboardX, nextArtboardY, requiredAssetRefs, maxScreens)
+      const plannedAt = nowIso()
+      const initialCompliance = evaluateCompliance([], style.id, requiredAssetRefs, referenceAssetRefs, catalog)
+      const initialCandidate: UiDesignCandidate = {
+        id: candidateId,
+        jobId,
+        mode: 'new-artboard',
+        baseDocumentVersion: expectedVersion,
+        prompt,
+        styleRef,
+        requiredAssets: requiredAssetRefs,
+        referenceAssets: referenceAssetRefs,
+        artboards: [],
+        compliance: initialCompliance,
+        status: 'pending',
+        inProgress: true,
+        createdAt: plannedAt,
+      }
+
+      await persistProgress(latest => ({
+        ...latest,
+        candidates: [initialCandidate, ...latest.candidates].slice(0, UI_MAX_CANDIDATES),
+        jobs: latest.jobs.map(item => item.id === jobId
+          ? { ...item, sharedLayout, slots: slots.map(s => ({ ...s })), candidateId, ...(plannerRunId ? { agentRunId: plannerRunId } : {}) }
+          : item),
+        updatedAt: plannedAt,
+      }))
+
+      // Bounded parallel multi-session worker pool
+      let nextCursor = 0
+      const concurrency = Math.min(this.batchConcurrency, slots.length)
+      const slotStates = new Map<string, UiDesignJobSlot>(slots.map(s => [s.slotId, { ...s }]))
+
+      const syncSnapshot = () => {
+        const orderedSlots = slots.map(s => ({ ...slotStates.get(s.slotId)! }))
+        const orderedArtboards = slots
+          .map(s => slotBoards.get(s.slotId))
+          .filter((b): b is UiArtboard => Boolean(b))
+        const compliance = evaluateCompliance(orderedArtboards, style.id, requiredAssetRefs, referenceAssetRefs, catalog)
+        return { orderedSlots, orderedArtboards, compliance }
+      }
+
+      const worker = async () => {
+        while (nextCursor < slots.length) {
+          if (controller.signal.aborted) break
+          const slotIndex = nextCursor++
+          const slot = slots[slotIndex]
+          const slotStartedAt = nowIso()
+          slotStates.set(slot.slotId, { ...slotStates.get(slot.slotId)!, status: 'running', startedAt: slotStartedAt, error: undefined })
+          await persistProgress(latest => {
+            const { orderedSlots } = syncSnapshot()
+            return {
+              ...latest,
+              jobs: latest.jobs.map(item => item.id === jobId ? { ...item, slots: orderedSlots } : item),
+              updatedAt: slotStartedAt,
+            }
+          }).catch(() => {})
+
+          try {
+            const slotReqSet = new Set(slot.requiredAssetIds ?? [])
+            const slotRequired = resolvedRequired.filter(item => slotReqSet.has(item.ref.assetId))
+            const output = await this.model.generateDesign({
+              resourceId: `${documentId}:${jobId}:${slot.slotId}`,
+              revision: queuedVersion,
+              modelId,
+              prompt,
+              mode: 'new-artboard',
+              nextArtboardX: slot.x,
+              nextArtboardY: slot.y,
+              singleArtboard: true,
+              screenPlan: {
+                slotId: slot.slotId,
+                name: slot.name,
+                description: slot.description,
+                width: slot.width,
+                height: slot.height,
+                devicePreset: slot.devicePreset,
+                sharedLayout,
+                slotIndex,
+                totalSlots: slots.length,
+              },
+              style,
+              styleVersion,
+              requiredAssets: slotRequired,
+              referenceAssets: resolvedReference,
+              catalog,
+            }, { token, root: this.root, signal: controller.signal })
+
+            const rawBoard = output.artboards[0]
+            const safeBoardId = `${slot.slotId}-${rawBoard.id}`.slice(0, 80)
+            const normalizedBoard: UiArtboard = {
+              ...rawBoard,
+              id: safeBoardId,
+              x: slot.x,
+              y: slot.y,
+            }
+            slotBoards.set(slot.slotId, normalizedBoard)
+            const slotEndedAt = nowIso()
+            slotStates.set(slot.slotId, {
+              ...slotStates.get(slot.slotId)!,
+              status: 'completed',
+              endedAt: slotEndedAt,
+              artboardId: normalizedBoard.id,
+              agentRunId: output.agentRunId,
+              error: undefined,
+            })
+
+            await persistProgress(latest => {
+              const { orderedSlots, orderedArtboards, compliance } = syncSnapshot()
+              return {
+                ...latest,
+                candidates: latest.candidates.map(c => c.id === candidateId
+                  ? { ...c, artboards: orderedArtboards, compliance }
+                  : c),
+                jobs: latest.jobs.map(item => item.id === jobId ? { ...item, slots: orderedSlots } : item),
+                updatedAt: slotEndedAt,
+              }
+            })
+          } catch (slotError) {
+            const slotEndedAt = nowIso()
+            const aborted = controller.signal.aborted
+            const message = aborted ? '用户已取消生成任务' : (slotError instanceof Error ? slotError.message : '页面生成失败')
+            slotStates.set(slot.slotId, {
+              ...slotStates.get(slot.slotId)!,
+              status: aborted ? 'cancelled' : 'failed',
+              endedAt: slotEndedAt,
+              error: message,
+            })
+            await persistProgress(latest => {
+              const { orderedSlots } = syncSnapshot()
+              return {
+                ...latest,
+                jobs: latest.jobs.map(item => item.id === jobId ? { ...item, slots: orderedSlots } : item),
+                updatedAt: slotEndedAt,
+              }
+            }).catch(() => {})
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+
+      const finishedAt = nowIso()
+      for (const slot of slots) {
+        const currentState = slotStates.get(slot.slotId)!
+        if (currentState.status === 'queued' || currentState.status === 'running') {
+          slotStates.set(slot.slotId, {
+            ...currentState,
+            status: controller.signal.aborted ? 'cancelled' : 'failed',
+            endedAt: finishedAt,
+            error: controller.signal.aborted ? '用户已取消生成任务' : '页面未完成生成',
+          })
+        }
+      }
+
+      const { orderedSlots, orderedArtboards, compliance } = syncSnapshot()
+      const completedCount = orderedArtboards.length
+      const failedCount = orderedSlots.filter(s => s.status === 'failed').length
+      const firstError = orderedSlots.find(s => s.error)?.error
+      const finalStatus = controller.signal.aborted
+        ? 'cancelled'
+        : completedCount > 0
+          ? 'completed'
+          : 'failed'
+      const summaryError = controller.signal.aborted
+        ? (completedCount > 0 ? `已取消剩余任务（已保留 ${completedCount}/${orderedSlots.length} 页已完成画板）` : '用户已取消生成任务')
+        : failedCount > 0 && completedCount > 0
+          ? `已完成 ${completedCount}/${orderedSlots.length} 页，${failedCount} 页失败，可单独重试失败页面或直接采纳已生成画板`
+          : completedCount === 0
+            ? (firstError ?? '批量设计稿生成失败')
+            : undefined
+
+      await persistProgress(latest => ({
+        ...latest,
+        candidates: completedCount > 0
+          ? latest.candidates.map(c => c.id === candidateId
+            ? { ...c, artboards: orderedArtboards, compliance, inProgress: false }
+            : c)
+          : latest.candidates.filter(c => c.id !== candidateId),
+        jobs: latest.jobs.map(item => item.id === jobId
+          ? {
+            ...item,
+            status: finalStatus,
+            endedAt: finishedAt,
+            slots: orderedSlots,
+            ...(completedCount === 0 ? { candidateId: undefined } : {}),
+            ...(summaryError ? { error: summaryError } : { error: undefined }),
+          }
+          : item),
+        updatedAt: finishedAt,
+      }))
+    } catch (error) {
+      const finishedAt = nowIso()
+      const message = error instanceof Error ? error.message : 'AI 批量设计稿生成失败'
+      await persistProgress(latest => ({
+        ...latest,
+        candidates: latest.candidates.filter(c => !(c.id === candidateId && c.artboards.length === 0)),
+        jobs: latest.jobs.map(item => item.id === jobId
+          ? {
+            ...item,
+            status: controller.signal.aborted ? 'cancelled' : 'failed',
+            endedAt: finishedAt,
+            error: message,
+          }
+          : item),
+        updatedAt: finishedAt,
+      })).catch(() => {})
+    } finally {
+      if (this.runningDocJobs.get(documentId)?.jobId === jobId) {
+        this.runningDocJobs.delete(documentId)
+      }
+    }
+  }
+
+  async retryDocumentJobSlot(
+    ownerId: number,
+    documentId: string,
+    jobId: string,
+    slotId: string,
+    token: string,
+  ): Promise<UiDesignDocument> {
+    const current = await this.getDocument(ownerId, documentId)
+    if (this.runningDocJobs.has(documentId) || current.jobs.some(j => j.status === 'running')) {
+      throw new UiDesignServiceError(409, '当前设计稿已有正在执行的 AI 生成任务，请等待完成或取消后再试')
+    }
+    const job = current.jobs.find(j => j.id === jobId)
+    if (!job || !job.slots?.length) throw new UiDesignServiceError(404, '未找到支持分页重试的生成任务')
+    const slotIndex = job.slots.findIndex(s => s.slotId === slotId)
+    if (slotIndex < 0) throw new UiDesignServiceError(404, '指定的页面槽位不存在')
+    const slot = job.slots[slotIndex]
+    if (slot.status === 'completed') throw new UiDesignServiceError(400, '该页面已生成成功，无需重试')
+
+    const existingCandidate = job.candidateId
+      ? current.candidates.find(c => c.id === job.candidateId)
+      : undefined
+    if (existingCandidate && existingCandidate.status !== 'pending') {
+      throw new UiDesignServiceError(409, '对应候选设计稿已处理，无法单独重试子页面')
+    }
+
+    const { style, styleRef } = await this.resolveStyleRef(ownerId, job.styleRef.styleId, job.styleRef.styleVersionId)
+    const styleVersion = style.versions.find(v => v.versionId === styleRef.styleVersionId)!
+    const catalog = await this.repository.listAssets(ownerId)
+    const byId = new Map(catalog.map(a => [a.id, a]))
+    const resolveExistingRefs = (refs: UiAssetRef[]) => refs.flatMap(ref => {
+      const asset = byId.get(ref.assetId)
+      return asset ? [{ ref, asset }] : []
+    })
+    const resolvedRequired = resolveExistingRefs(job.requiredAssets)
+    const resolvedReference = resolveExistingRefs(job.referenceAssets)
+
+    const candidateId = existingCandidate?.id ?? randomUUID()
+    const startedAt = nowIso()
+    const slotReqSet = new Set(slot.requiredAssetIds ?? [])
+    const slotRequired = resolvedRequired.filter(item => slotReqSet.has(item.ref.assetId))
+    const totalSlots = job.slots.length
+
+    const queued = await this.updateDocumentWithRetry(ownerId, documentId, latest => {
+      const hasCand = latest.candidates.some(c => c.id === candidateId)
+      const nextCandidates = hasCand
+        ? latest.candidates.map(c => c.id === candidateId ? { ...c, inProgress: true } : c)
+        : [{
+          id: candidateId,
+          jobId,
+          mode: 'new-artboard' as const,
+          baseDocumentVersion: job.baseDocumentVersion ?? latest.version,
+          prompt: job.prompt,
+          styleRef,
+          requiredAssets: job.requiredAssets,
+          referenceAssets: job.referenceAssets,
+          artboards: [],
+          compliance: evaluateCompliance([], style.id, job.requiredAssets, job.referenceAssets, catalog),
+          status: 'pending' as const,
+          inProgress: true,
+          createdAt: startedAt,
+        }, ...latest.candidates].slice(0, UI_MAX_CANDIDATES)
+      return {
+        ...latest,
+        candidates: nextCandidates,
+        jobs: latest.jobs.map(item => item.id === jobId
+          ? {
+            ...item,
+            status: 'running',
+            endedAt: undefined,
+            error: undefined,
+            candidateId,
+            slots: item.slots?.map(s => s.slotId === slotId
+              ? { ...s, status: 'running', startedAt, endedAt: undefined, error: undefined }
+              : s),
+          }
+          : item),
+        updatedAt: startedAt,
+      }
+    })
+
+    const controller = new AbortController()
+    const promise = (async () => {
+      try {
+        const output = await this.model.generateDesign({
+          resourceId: `${documentId}:${jobId}:${slotId}:retry-${randomUUID().slice(0, 6)}`,
+          revision: queued.version,
+          modelId: job.modelId,
+          prompt: job.prompt,
+          mode: 'new-artboard',
+          nextArtboardX: slot.x,
+          nextArtboardY: slot.y,
+          singleArtboard: true,
+          screenPlan: {
+            slotId: slot.slotId,
+            name: slot.name,
+            description: slot.description,
+            width: slot.width,
+            height: slot.height,
+            devicePreset: slot.devicePreset,
+            sharedLayout: job.sharedLayout,
+            slotIndex,
+            totalSlots,
+          },
+          style,
+          styleVersion,
+          requiredAssets: slotRequired,
+          referenceAssets: resolvedReference,
+          catalog,
+        }, { token, root: this.root, signal: controller.signal })
+
+        const rawBoard = output.artboards[0]
+        const normalizedBoard: UiArtboard = {
+          ...rawBoard,
+          id: `${slot.slotId}-${rawBoard.id}`.slice(0, 80),
+          x: slot.x,
+          y: slot.y,
+        }
+        const finishedAt = nowIso()
+
+        await this.updateDocumentWithRetry(ownerId, documentId, latest => {
+          const latestJob = latest.jobs.find(item => item.id === jobId)
+          const updatedSlots = (latestJob?.slots ?? []).map(s => s.slotId === slotId
+            ? { ...s, status: 'completed' as const, endedAt: finishedAt, artboardId: normalizedBoard.id, agentRunId: output.agentRunId, error: undefined }
+            : s)
+          const existingCand = latest.candidates.find(c => c.id === candidateId)
+          const boardById = new Map((existingCand?.artboards ?? []).map(b => [b.id, b]))
+          boardById.set(normalizedBoard.id, normalizedBoard)
+          const orderedArtboards = updatedSlots
+            .map(s => s.artboardId ? boardById.get(s.artboardId) : undefined)
+            .filter((b): b is UiArtboard => Boolean(b))
+          const compliance = evaluateCompliance(orderedArtboards, style.id, job.requiredAssets, job.referenceAssets, catalog)
+          const remainingFailed = updatedSlots.filter(s => s.status === 'failed' || s.status === 'cancelled').length
+          const summaryError = remainingFailed > 0
+            ? `已完成 ${orderedArtboards.length}/${updatedSlots.length} 页，${remainingFailed} 页未完成，可继续单独重试或直接采纳已生成画板`
+            : undefined
+          return {
+            ...latest,
+            candidates: latest.candidates.map(c => c.id === candidateId
+              ? { ...c, artboards: orderedArtboards, compliance, inProgress: false }
+              : c),
+            jobs: latest.jobs.map(item => item.id === jobId
+              ? { ...item, status: 'completed', endedAt: finishedAt, slots: updatedSlots, error: summaryError }
+              : item),
+            updatedAt: finishedAt,
+          }
+        })
+      } catch (error) {
+        const finishedAt = nowIso()
+        const aborted = controller.signal.aborted
+        const message = aborted ? '用户已取消生成任务' : (error instanceof Error ? error.message : '页面重试生成失败')
+        await this.updateDocumentWithRetry(ownerId, documentId, latest => {
+          const latestJob = latest.jobs.find(item => item.id === jobId)
+          const updatedSlots = (latestJob?.slots ?? []).map(s => s.slotId === slotId
+            ? { ...s, status: aborted ? 'cancelled' as const : 'failed' as const, endedAt: finishedAt, error: message }
+            : s)
+          const existingCand = latest.candidates.find(c => c.id === candidateId)
+          const completedCount = existingCand?.artboards.length ?? 0
+          return {
+            ...latest,
+            candidates: completedCount > 0
+              ? latest.candidates.map(c => c.id === candidateId ? { ...c, inProgress: false } : c)
+              : latest.candidates.filter(c => c.id !== candidateId),
+            jobs: latest.jobs.map(item => item.id === jobId
+              ? {
+                ...item,
+                status: aborted ? 'cancelled' : completedCount > 0 ? 'completed' : 'failed',
+                endedAt: finishedAt,
+                slots: updatedSlots,
+                error: completedCount > 0 ? `单页重试失败（${slot.name}：${message}），已保留其余 ${completedCount} 页画板` : message,
+              }
+              : item),
+            updatedAt: finishedAt,
+          }
+        }).catch(() => {})
+      } finally {
+        if (this.runningDocJobs.get(documentId)?.jobId === jobId) {
+          this.runningDocJobs.delete(documentId)
+        }
+      }
+    })()
+
+    this.runningDocJobs.set(documentId, { jobId, controller, promise })
+    return queued
+  }
+
   private async updateDocumentWithRetry(
     ownerId: number,
     documentId: string,
@@ -1051,6 +1564,12 @@ export class UiDesignService {
     const candidate = current.candidates.find(item => item.id === candidateId)
     if (!candidate) throw new UiDesignServiceError(404, '候选设计稿不存在')
     if (candidate.status !== 'pending') throw new UiDesignServiceError(409, '该候选设计稿已处理')
+    if (candidate.inProgress || current.jobs.some(j => j.id === candidate.jobId && j.status === 'running')) {
+      throw new UiDesignServiceError(409, '批量生成任务仍在执行中，请等待完成或先取消后再处理候选稿')
+    }
+    if (input.action === 'adopt' && candidate.artboards.length === 0) {
+      throw new UiDesignServiceError(400, '当前候选设计稿没有已完成的画板可供采纳')
+    }
 
     const now = nowIso()
     if (input.action === 'discard') {

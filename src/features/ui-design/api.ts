@@ -106,6 +106,9 @@ export const uiDesignApi = {
   cancelDocumentJob(id: string, jobId: string) {
     return request<UiDesignDocument>(`${root}/documents/${id}/jobs/${jobId}/cancel`, { method: 'POST', body: {} })
   },
+  retryDocumentJobSlot(id: string, jobId: string, slotId: string) {
+    return request<UiDesignDocument>(`${root}/documents/${id}/jobs/${jobId}/slots/${slotId}/retry`, { method: 'POST', body: {} })
+  },
   resolveCandidate(id: string, candidateId: string, body: Record<string, unknown>) {
     return request<UiDesignDocument>(`${root}/documents/${id}/candidates/${candidateId}/resolve`, { method: 'POST', body })
   },

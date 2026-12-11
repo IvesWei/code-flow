@@ -28,6 +28,7 @@ import {
   PanelRightOpen,
   Plus,
   Redo2,
+  RotateCcw,
   Save,
   Search,
   Shapes,
@@ -46,6 +47,7 @@ import type {
   UiColorTokenName,
   UiDesignCandidate,
   UiDesignDocument,
+  UiDesignJobSlot,
   UiDesignNode,
   UiDocumentSnapshot,
   UiFontScaleName,
@@ -179,6 +181,8 @@ export function DesignCanvasEditor({
 
   const [aiModalOpen, setAiModalOpen] = React.useState(false)
   const [previewCandidateId, setPreviewCandidateId] = React.useState<string | undefined>(undefined)
+  const [dismissedLiveJobId, setDismissedLiveJobId] = React.useState<string | undefined>(undefined)
+  const [retryingSlotId, setRetryingSlotId] = React.useState<string | undefined>(undefined)
   const [viewingSnapshotId, setViewingSnapshotId] = React.useState<string | undefined>(undefined)
   const [snapshotLabel, setSnapshotLabel] = React.useState('')
 
@@ -241,7 +245,7 @@ export function DesignCanvasEditor({
     }
   }, [])
 
-  const fitBounds = React.useCallback((boards: readonly UiArtboard[], animate = false) => {
+  const fitBounds = React.useCallback((boards: readonly { x: number; y: number; width: number; height: number }[], animate = false) => {
     const el = stageRef.current
     const sw = el?.clientWidth || stageSize.width
     const sh = el?.clientHeight || stageSize.height
@@ -290,18 +294,52 @@ export function DesignCanvasEditor({
       setSelectedArtboardId(prev => doc.artboards.some(b => b.id === prev) ? prev : doc.artboards[0]?.id)
       setSelectedNodeId(undefined)
       setViewingSnapshotId(undefined)
-      if (switched) fittedDocRef.current = ''
+      if (switched) {
+        fittedDocRef.current = ''
+        autoFittedBatchJobRef.current = ''
+        setPreviewCandidateId(undefined)
+        setDismissedLiveJobId(undefined)
+      }
     }
   }, [doc.id, doc.version, doc.title, doc.description, doc.styleRef, doc.artboards, dirty])
 
   const pendingCandidates = doc.candidates.filter(c => c.status === 'pending')
-  const activeCandidate: UiDesignCandidate | undefined = previewCandidateId
-    ? pendingCandidates.find(c => c.id === previewCandidateId)
+  const readyCandidates = pendingCandidates.filter(c => !c.inProgress && c.artboards.length > 0)
+  const runningJob = doc.jobs.find(j => j.status === 'running')
+  const runningCandidate = runningJob?.candidateId
+    ? pendingCandidates.find(c => c.id === runningJob.candidateId)
     : undefined
+  const autoLiveCandidateId = runningJob?.strategy === 'multi-batch'
+    && runningJob.slots?.length
+    && runningCandidate
+    && !dirty
+    && !viewingSnapshotId
+    && dismissedLiveJobId !== runningJob.id
+    ? runningCandidate.id
+    : undefined
+  const effectivePreviewCandidateId = previewCandidateId ?? autoLiveCandidateId
+  const activeCandidate: UiDesignCandidate | undefined = effectivePreviewCandidateId
+    ? pendingCandidates.find(c => c.id === effectivePreviewCandidateId)
+    : undefined
+  const activeCandidateJob = activeCandidate
+    ? doc.jobs.find(j => j.id === activeCandidate.jobId)
+    : undefined
+  const activeSkeletonSlots: UiDesignJobSlot[] = activeCandidate && activeCandidateJob?.slots
+    ? activeCandidateJob.slots.filter(slot => slot.status !== 'completed')
+    : []
   const activeSnapshot: UiDocumentSnapshot | undefined = viewingSnapshotId
     ? doc.snapshots.find(s => s.snapshotId === viewingSnapshotId)
     : undefined
-  const runningJob = doc.jobs.find(j => j.status === 'running')
+
+  // Auto-fit canvas once when a multi-page batch reveals its planned skeleton slots
+  const autoFittedBatchJobRef = React.useRef<string>('')
+  React.useEffect(() => {
+    if (!runningJob || !autoLiveCandidateId || !runningJob.slots?.length) return
+    if (autoFittedBatchJobRef.current === runningJob.id) return
+    autoFittedBatchJobRef.current = runningJob.id
+    const slotsToFit = runningJob.slots
+    window.requestAnimationFrame(() => fitBounds(slotsToFit, true))
+  }, [runningJob, autoLiveCandidateId, fitBounds])
 
   const displayedArtboards = activeCandidate
     ? activeCandidate.artboards
@@ -606,13 +644,31 @@ export function DesignCanvasEditor({
         version: currentDoc.version,
         ...payload,
       })
+      setDismissedLiveJobId(undefined)
       onDocumentUpdated(updated)
       setAiModalOpen(false)
-      onNotice('已提交 AI 设计生成任务，你可以继续编辑当前草稿，完成后将以独立候选呈现')
+      const startedJob = updated.jobs[0]
+      onNotice(startedJob?.strategy === 'multi-batch'
+        ? '已检测到多页面需求，后台将自动拆分为多个并行会话并逐页渲染到画布'
+        : '已提交 AI 设计生成任务，你可以继续编辑当前草稿，完成后将以独立候选呈现')
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : '提交 AI 设计生成失败')
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleRetrySlot = async (jobId: string, slotId: string, slotName: string) => {
+    setRetryingSlotId(slotId)
+    try {
+      const updated = await uiDesignApi.retryDocumentJobSlot(doc.id, jobId, slotId)
+      setDismissedLiveJobId(undefined)
+      onDocumentUpdated(updated)
+      onNotice(`已重新发起「${slotName}」的独立生成任务`)
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : `重试「${slotName}」失败`)
+    } finally {
+      setRetryingSlotId(undefined)
     }
   }
 
@@ -1182,48 +1238,142 @@ export function DesignCanvasEditor({
             </div>
           )}
           {runningJob && (
-            <div className="ui-floating-strip is-running" role="status">
-              <LoaderCircle className="spin" size={14} aria-hidden="true" />
-              <span>AI 正在生成候选设计稿（{runningJob.prompt.slice(0, 46)}），可继续编辑当前草稿</span>
-              <button type="button" className="ui-mini-btn" onClick={() => void uiDesignApi.cancelDocumentJob(doc.id, runningJob.id).then(onDocumentUpdated).catch(e => onError(e.message))}>
-                取消生成
-              </button>
-            </div>
-          )}
-          {pendingCandidates.length > 0 && (
-            <div className="ui-floating-strip is-candidate" role="region" aria-label="AI 候选设计稿待审查">
-              <div className="ui-candidate-banner-copy">
-                <strong><Sparkles size={13} aria-hidden="true" /> {pendingCandidates.length} 份 AI 候选稿待审查</strong>
-                {(() => {
-                  const c = activeCandidate ?? pendingCandidates[0]
-                  return <span className="ui-compliance-summary">
-                    {c.compliance.requiredSatisfied
-                      ? <><CheckCircle2 size={13} aria-hidden="true" /> 必用资产核对通过（{c.compliance.usedAssets.length} 个引用）</>
-                      : <><AlertTriangle size={13} aria-hidden="true" /> 核对提醒：{c.compliance.missingRequiredAssets.map(m => `${m.name}: ${m.reason}`).join('；')}</>}
-                  </span>
-                })()}
+            <div className="ui-floating-strip is-running" role="status" aria-live="polite">
+              <div className="ui-batch-strip-copy">
+                <div className="ui-batch-strip-head">
+                  <LoaderCircle className="spin" size={14} aria-hidden="true" />
+                  {runningJob.strategy === 'multi-batch' && runningJob.slots?.length ? (() => {
+                    const total = runningJob.slots.length
+                    const done = runningJob.slots.filter(s => s.status === 'completed').length
+                    const activeCount = runningJob.slots.filter(s => s.status === 'running').length
+                    const failedCount = runningJob.slots.filter(s => s.status === 'failed').length
+                    return <span>
+                      <strong>多会话并行生成中</strong>：已完成 {done}/{total} 页
+                      {activeCount > 0 ? ` · ${activeCount} 页并行绘制中` : ''}
+                      {failedCount > 0 ? ` · ${failedCount} 页失败` : ''}
+                    </span>
+                  })() : runningJob.strategy === 'multi-batch' ? (
+                    <span><strong>AI 正在拆分多页结构并规划共享布局</strong>（{runningJob.prompt.slice(0, 40)}）…</span>
+                  ) : (
+                    <span>AI 正在生成候选设计稿（{runningJob.prompt.slice(0, 46)}），可继续编辑当前草稿</span>
+                  )}
+                </div>
+                {runningJob.slots && runningJob.slots.length > 0 && (
+                  <div className="ui-slot-chip-row" aria-label="子页面生成进度">
+                    {runningJob.slots.map(slot => (
+                      <span key={slot.slotId} className={`ui-slot-chip is-${slot.status}`} title={slot.error || slot.description || slot.name}>
+                        {slot.status === 'completed'
+                          ? <CheckCircle2 size={11} aria-hidden="true" />
+                          : slot.status === 'failed'
+                            ? <AlertTriangle size={11} aria-hidden="true" />
+                            : slot.status === 'running'
+                              ? <LoaderCircle className="spin" size={11} aria-hidden="true" />
+                              : <Square size={10} aria-hidden="true" />}
+                        <span>{slot.name}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="ui-candidate-banner-actions">
+                {runningCandidate && (
+                  <button
+                    type="button"
+                    className={`ui-mini-btn${effectivePreviewCandidateId === runningCandidate.id ? ' is-accent' : ''}`}
+                    onClick={() => {
+                      if (effectivePreviewCandidateId === runningCandidate.id) {
+                        setDismissedLiveJobId(runningJob.id)
+                        setPreviewCandidateId(undefined)
+                        window.requestAnimationFrame(() => fitBounds(draft.artboards, true))
+                      } else {
+                        setDismissedLiveJobId(undefined)
+                        setPreviewCandidateId(runningCandidate.id)
+                        const targets = runningJob.slots?.length ? runningJob.slots : runningCandidate.artboards
+                        window.requestAnimationFrame(() => fitBounds(targets, true))
+                      }
+                    }}
+                  >
+                    {effectivePreviewCandidateId === runningCandidate.id ? '切回编辑草稿' : '查看实时画布进度'}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className={`ui-mini-btn${activeCandidate ? ' is-accent' : ''}`}
+                  className="ui-mini-btn"
                   onClick={() => {
-                    const nextId = previewCandidateId ? undefined : pendingCandidates[0].id
-                    setPreviewCandidateId(nextId)
-                    const boards = nextId ? pendingCandidates[0].artboards : draft.artboards
-                    window.requestAnimationFrame(() => fitBounds(boards, true))
+                    const keepCandId = effectivePreviewCandidateId === runningCandidate?.id ? runningCandidate?.id : undefined
+                    void uiDesignApi.cancelDocumentJob(doc.id, runningJob.id).then(updated => {
+                      if (keepCandId && updated.candidates.some(c => c.id === keepCandId && c.status === 'pending')) {
+                        setPreviewCandidateId(keepCandId)
+                      }
+                      onDocumentUpdated(updated)
+                    }).catch(e => onError(e.message))
                   }}
                 >
-                  {activeCandidate ? '切回当前草稿' : '在画布预览候选稿'}
-                </button>
-                <button type="button" className="ui-mini-btn is-accent" disabled={saving} onClick={() => void handleResolveCandidate((activeCandidate ?? pendingCandidates[0]).id, 'adopt')}>
-                  <Check size={13} aria-hidden="true" />
-                  <span>采纳到画布</span>
-                </button>
-                <button type="button" className="ui-mini-btn" disabled={saving} onClick={() => void handleResolveCandidate((activeCandidate ?? pendingCandidates[0]).id, 'discard')}>
-                  丢弃
+                  取消生成
                 </button>
               </div>
+            </div>
+          )}
+          {readyCandidates.length > 0 && (
+            <div className="ui-floating-strip is-candidate" role="region" aria-label="AI 候选设计稿待审查">
+              {(() => {
+                const c = (activeCandidate && !activeCandidate.inProgress ? activeCandidate : readyCandidates[0])
+                const candJob = doc.jobs.find(j => j.id === c.jobId)
+                const failedSlots = candJob?.slots?.filter(s => s.status === 'failed' || s.status === 'cancelled') ?? []
+                const previewingThis = previewCandidateId === c.id
+                return <>
+                  <div className="ui-candidate-banner-copy">
+                    <strong>
+                      <Sparkles size={13} aria-hidden="true" /> {readyCandidates.length} 份 AI 候选稿待审查（已生成 {c.artboards.length} 页{failedSlots.length > 0 ? `，${failedSlots.length} 页未完成` : ''}）
+                    </strong>
+                    <span className="ui-compliance-summary">
+                      {c.compliance.requiredSatisfied
+                        ? <><CheckCircle2 size={13} aria-hidden="true" /> 必用资产核对通过（{c.compliance.usedAssets.length} 个引用）</>
+                        : <><AlertTriangle size={13} aria-hidden="true" /> 核对提醒：{c.compliance.missingRequiredAssets.map(m => `${m.name}: ${m.reason}`).join('；')}</>}
+                    </span>
+                    {failedSlots.length > 0 && candJob && (
+                      <div className="ui-slot-chip-row" aria-label="失败页面可单独重试">
+                        {failedSlots.map(slot => (
+                          <button
+                            key={slot.slotId}
+                            type="button"
+                            className="ui-slot-retry-chip"
+                            disabled={Boolean(runningJob) || Boolean(retryingSlotId)}
+                            title={slot.error || '点击单独重试此页面'}
+                            onClick={() => void handleRetrySlot(candJob.id, slot.slotId, slot.name)}
+                          >
+                            <RotateCcw size={11} aria-hidden="true" />
+                            <span>重试「{slot.name}」</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="ui-candidate-banner-actions">
+                    <button
+                      type="button"
+                      className={`ui-mini-btn${previewingThis ? ' is-accent' : ''}`}
+                      onClick={() => {
+                        const nextId = previewingThis ? undefined : c.id
+                        setPreviewCandidateId(nextId)
+                        const boards = nextId
+                          ? [...c.artboards, ...(candJob?.slots?.filter(s => s.status !== 'completed') ?? [])]
+                          : draft.artboards
+                        window.requestAnimationFrame(() => fitBounds(boards, true))
+                      }}
+                    >
+                      {previewingThis ? '切回当前草稿' : '在画布预览候选稿'}
+                    </button>
+                    <button type="button" className="ui-mini-btn is-accent" disabled={saving || Boolean(runningJob)} onClick={() => void handleResolveCandidate(c.id, 'adopt')}>
+                      <Check size={13} aria-hidden="true" />
+                      <span>{failedSlots.length > 0 ? `采纳已生成的 ${c.artboards.length} 页` : '采纳到画布'}</span>
+                    </button>
+                    <button type="button" className="ui-mini-btn" disabled={saving || Boolean(runningJob)} onClick={() => void handleResolveCandidate(c.id, 'discard')}>
+                      丢弃
+                    </button>
+                  </div>
+                </>
+              })()}
             </div>
           )}
           {activeSnapshot && (
@@ -1275,6 +1425,66 @@ export function DesignCanvasEditor({
               }}
               onDropAsset={(boardId, parentId, assetId, versionId) => insertAssetIntoCanvas(assetId, versionId, boardId, parentId)}
             />
+          ))}
+          {activeSkeletonSlots.map(slot => (
+            <div
+              key={slot.slotId}
+              className={`ui-skeleton-artboard is-${slot.status}`}
+              style={{ left: slot.x, top: slot.y, width: slot.width, height: slot.height }}
+              role="region"
+              aria-label={`画板占位：${slot.name}`}
+              onPointerDown={e => e.stopPropagation()}
+            >
+              <div className="ui-skeleton-label">
+                <strong>{slot.name}</strong>
+                <span>{slot.width} × {slot.height}</span>
+                <span className={`ui-slot-chip is-${slot.status}`}>
+                  {slot.status === 'running'
+                    ? <><LoaderCircle className="spin" size={11} aria-hidden="true" /> 正在生成…</>
+                    : slot.status === 'queued'
+                      ? '排队等待并行会话…'
+                      : slot.status === 'failed'
+                        ? <><AlertTriangle size={11} aria-hidden="true" /> 生成失败</>
+                        : '已取消'}
+                </span>
+              </div>
+              <div className="ui-skeleton-surface">
+                {slot.status === 'failed' || slot.status === 'cancelled' ? (
+                  <div className="ui-skeleton-failure">
+                    <AlertTriangle size={28} aria-hidden="true" />
+                    <h4>{slot.name} {slot.status === 'cancelled' ? '已取消生成' : '生成失败'}</h4>
+                    <p>{slot.error || '该子页面未能完成生成，可单独重试而不影响其他已生成画板。'}</p>
+                    {activeCandidateJob && (
+                      <button
+                        type="button"
+                        className="primary-button"
+                        disabled={Boolean(runningJob) || Boolean(retryingSlotId)}
+                        onClick={() => void handleRetrySlot(activeCandidateJob.id, slot.slotId, slot.name)}
+                      >
+                        <RotateCcw size={14} aria-hidden="true" />
+                        <span>{retryingSlotId === slot.slotId ? '正在重试…' : '仅重试此页'}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="ui-skeleton-wireframe" aria-hidden="true">
+                    <div className="ui-skel-bar is-header" />
+                    <div className="ui-skel-row">
+                      <div className="ui-skel-card" />
+                      <div className="ui-skel-card" />
+                      <div className="ui-skel-card" />
+                    </div>
+                    <div className="ui-skel-bar is-toolbar" />
+                    <div className="ui-skel-table">
+                      <div className="ui-skel-line" />
+                      <div className="ui-skel-line" />
+                      <div className="ui-skel-line" />
+                      <div className="ui-skel-line is-short" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           ))}
         </div>
 
