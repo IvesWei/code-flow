@@ -11,6 +11,17 @@ import { invalidateAuth } from '../auth/auth-session'
 
 const root = '/api/ui-design'
 
+export class UiDesignApiError extends Error {
+  readonly status: number
+  readonly code?: string
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'UiDesignApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
 async function request<Value>(path: string, options: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<Value> {
   const { method = options.body === undefined ? 'GET' : 'POST', body, signal } = options
   const isForm = body instanceof FormData
@@ -25,8 +36,14 @@ async function request<Value>(path: string, options: { method?: string; body?: u
   })
   if (response.status === 401) invalidateAuth()
   const data = await response.json().catch(() => null)
-  if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : `请求失败 (${response.status})`)
-  if (data === null) throw new Error('服务端未返回有效 JSON')
+  if (!response.ok) {
+    throw new UiDesignApiError(
+      typeof data?.error === 'string' ? data.error : `请求失败 (${response.status})`,
+      response.status,
+      typeof data?.code === 'string' ? data.code : undefined,
+    )
+  }
+  if (data === null) throw new UiDesignApiError('服务端未返回有效 JSON', response.status)
   return data as Value
 }
 

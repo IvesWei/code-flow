@@ -54,6 +54,7 @@ import type {
   UiNodeLayout,
   UiNodeStyle,
   UiRadiusTokenName,
+  UiRefineConflictStrategy,
   UiShadowLevel,
   UiStyle,
   UiStyleRef,
@@ -62,7 +63,7 @@ import { FilterSelect } from '../../components/FilterSelect'
 import type { ModelOption } from '../../components/ModelPicker'
 import { useAuth } from '../auth/auth-session'
 import { AiGenerateModal } from './AiGenerateModal'
-import { uiDesignApi } from './api'
+import { uiDesignApi, UiDesignApiError } from './api'
 import { CanvasArtboard } from './CanvasArtboard'
 import { CanvasMinimap } from './CanvasMinimap'
 import { ExportMenu } from './ExportMenu'
@@ -73,8 +74,11 @@ import {
   colorTokenLabels,
   createNodeId,
   findNodeLocation,
+  findNodeParentInfo,
   fontScaleLabels,
   insertChildNode,
+  orderSiblingNodeIds,
+  previewRefinedRegionOnArtboard,
   radiusTokenLabels,
   removeNodeInList,
   reorderNodeInList,
@@ -83,6 +87,7 @@ import {
   svgToDataUrl,
   updateNodeInList,
 } from './node-utils'
+import { RefineRegionModal } from './RefineRegionModal'
 
 interface DesignCanvasEditorProps {
   document: UiDesignDocument
@@ -168,7 +173,11 @@ export function DesignCanvasEditor({
   const savedPanelsRef = React.useRef({ left: true, right: true })
 
   const [selectedArtboardId, setSelectedArtboardId] = React.useState<string | undefined>(() => doc.artboards[0]?.id)
-  const [selectedNodeId, setSelectedNodeId] = React.useState<string | undefined>(undefined)
+  const [selectedNodeIds, setSelectedNodeIds] = React.useState<string[]>([])
+  const selectedNodeId = selectedNodeIds.length === 1 ? selectedNodeIds[0] : undefined
+  const setSelectedNodeId = React.useCallback((id?: string) => {
+    setSelectedNodeIds(id ? [id] : [])
+  }, [])
 
   const [toolMode, setToolMode] = React.useState<'select' | 'hand'>('select')
   const [spacePanning, setSpacePanning] = React.useState(false)
@@ -180,6 +189,10 @@ export function DesignCanvasEditor({
   const [shortcutsOpen, setShortcutsOpen] = React.useState(false)
 
   const [aiModalOpen, setAiModalOpen] = React.useState(false)
+  const [refineModalOpen, setRefineModalOpen] = React.useState(false)
+  const [refineBaseCandidate, setRefineBaseCandidate] = React.useState<UiDesignCandidate | undefined>(undefined)
+  const [refineViewMode, setRefineViewMode] = React.useState<'candidate' | 'original'>('candidate')
+  const [refineConflict, setRefineConflict] = React.useState<{ candidateId: string; code: string; message: string } | null>(null)
   const [previewCandidateId, setPreviewCandidateId] = React.useState<string | undefined>(undefined)
   const [dismissedLiveJobId, setDismissedLiveJobId] = React.useState<string | undefined>(undefined)
   const [retryingSlotId, setRetryingSlotId] = React.useState<string | undefined>(undefined)
@@ -190,6 +203,9 @@ export function DesignCanvasEditor({
   const shortcutsRef = React.useRef<HTMLDivElement>(null)
   const artboardElements = React.useRef(new Map<string, HTMLDivElement>())
   const fittedDocRef = React.useRef<string>('')
+  const autoFittedBatchJobRef = React.useRef<string>('')
+  const keepHistoryOnNextSyncRef = React.useRef(false)
+  const seenRefineCandRef = React.useRef<string>('')
   const zoomPanRef = React.useRef({ zoom, pan })
   zoomPanRef.current = { zoom, pan }
 
@@ -288,26 +304,36 @@ export function DesignCanvasEditor({
         artboards: structuredClone(doc.artboards),
       })
       if (!dirty) {
-        setPast([])
-        setFuture([])
+        if (keepHistoryOnNextSyncRef.current) {
+          keepHistoryOnNextSyncRef.current = false
+        } else {
+          setPast([])
+          setFuture([])
+        }
       }
       setSelectedArtboardId(prev => doc.artboards.some(b => b.id === prev) ? prev : doc.artboards[0]?.id)
-      setSelectedNodeId(undefined)
-      setViewingSnapshotId(undefined)
       if (switched) {
+        setSelectedNodeIds([])
+        setViewingSnapshotId(undefined)
         fittedDocRef.current = ''
         autoFittedBatchJobRef.current = ''
         setPreviewCandidateId(undefined)
         setDismissedLiveJobId(undefined)
+        setRefineConflict(null)
+        setRefineModalOpen(false)
+        setRefineBaseCandidate(undefined)
       }
     }
   }, [doc.id, doc.version, doc.title, doc.description, doc.styleRef, doc.artboards, dirty])
 
   const pendingCandidates = doc.candidates.filter(c => c.status === 'pending')
-  const readyCandidates = pendingCandidates.filter(c => !c.inProgress && c.artboards.length > 0)
+  const pendingRefineCandidates = pendingCandidates.filter(c => c.mode === 'refine-node' && !c.inProgress && Boolean(c.refinedNodes?.length))
+  const activeRefineCandidate = pendingRefineCandidates[0]
+  const readyCandidates = pendingCandidates.filter(c => c.mode !== 'refine-node' && !c.inProgress && c.artboards.length > 0)
   const runningJob = doc.jobs.find(j => j.status === 'running')
+  const runningRefineJob = runningJob?.strategy === 'refine-node' ? runningJob : undefined
   const runningCandidate = runningJob?.candidateId
-    ? pendingCandidates.find(c => c.id === runningJob.candidateId)
+    ? pendingCandidates.find(c => c.id === runningJob.candidateId && c.mode !== 'refine-node')
     : undefined
   const autoLiveCandidateId = runningJob?.strategy === 'multi-batch'
     && runningJob.slots?.length
@@ -319,7 +345,7 @@ export function DesignCanvasEditor({
     : undefined
   const effectivePreviewCandidateId = previewCandidateId ?? autoLiveCandidateId
   const activeCandidate: UiDesignCandidate | undefined = effectivePreviewCandidateId
-    ? pendingCandidates.find(c => c.id === effectivePreviewCandidateId)
+    ? pendingCandidates.find(c => c.id === effectivePreviewCandidateId && c.mode !== 'refine-node')
     : undefined
   const activeCandidateJob = activeCandidate
     ? doc.jobs.find(j => j.id === activeCandidate.jobId)
@@ -331,8 +357,21 @@ export function DesignCanvasEditor({
     ? doc.snapshots.find(s => s.snapshotId === viewingSnapshotId)
     : undefined
 
+  // Switch inline comparison automatically to 'candidate' whenever a new local refinement candidate arrives
+  React.useEffect(() => {
+    if (!activeRefineCandidate) {
+      seenRefineCandRef.current = ''
+      setRefineConflict(null)
+      return
+    }
+    if (seenRefineCandRef.current !== activeRefineCandidate.id) {
+      seenRefineCandRef.current = activeRefineCandidate.id
+      setRefineViewMode('candidate')
+      setRefineConflict(null)
+    }
+  }, [activeRefineCandidate])
+
   // Auto-fit canvas once when a multi-page batch reveals its planned skeleton slots
-  const autoFittedBatchJobRef = React.useRef<string>('')
   React.useEffect(() => {
     if (!runningJob || !autoLiveCandidateId || !runningJob.slots?.length) return
     if (autoFittedBatchJobRef.current === runningJob.id) return
@@ -341,17 +380,40 @@ export function DesignCanvasEditor({
     window.requestAnimationFrame(() => fitBounds(slotsToFit, true))
   }, [runningJob, autoLiveCandidateId, fitBounds])
 
+  const inlineRefinePreviewActive = Boolean(!activeCandidate && !activeSnapshot && activeRefineCandidate && refineViewMode === 'candidate')
+  const inlinePreviewResult = React.useMemo(() => {
+    if (!inlineRefinePreviewActive || !activeRefineCandidate?.refinedNodes?.length) {
+      return { artboards: draft.artboards, highlightBoardId: undefined as string | undefined, highlightNodeIds: [] as string[] }
+    }
+    let highlightNodeIds: string[] = []
+    const targetIds = activeRefineCandidate.targetNodeIds?.length
+      ? activeRefineCandidate.targetNodeIds
+      : (activeRefineCandidate.targetNodeId ? [activeRefineCandidate.targetNodeId] : [])
+    const nextArtboards = draft.artboards.map(board => {
+      if (board.id !== activeRefineCandidate.targetArtboardId) return board
+      const previewed = previewRefinedRegionOnArtboard(
+        board,
+        targetIds,
+        activeRefineCandidate.targetParentNodeId,
+        activeRefineCandidate.refinedNodes!,
+      )
+      highlightNodeIds = previewed.highlightNodeIds
+      return previewed.artboard
+    })
+    return { artboards: nextArtboards, highlightBoardId: activeRefineCandidate.targetArtboardId, highlightNodeIds }
+  }, [inlineRefinePreviewActive, activeRefineCandidate, draft.artboards])
+
   const displayedArtboards = activeCandidate
     ? activeCandidate.artboards
     : activeSnapshot
       ? activeSnapshot.artboards
-      : draft.artboards
+      : inlinePreviewResult.artboards
   const displayedStyleRef = activeCandidate
     ? activeCandidate.styleRef
     : activeSnapshot
       ? activeSnapshot.styleRef
       : draft.styleRef
-  const isReadOnlyCanvas = Boolean(activeCandidate || activeSnapshot)
+  const isReadOnlyCanvas = Boolean(activeCandidate || activeSnapshot || inlineRefinePreviewActive)
 
   const { style: activeStyle, version: activeStyleVersion, tokens } = resolveStyleVersion(styles, displayedStyleRef)
 
@@ -563,7 +625,7 @@ export function DesignCanvasEditor({
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [undo, redo, toggleFocusMode, fitBounds, focusArtboard, displayedArtboards, isReadOnlyCanvas, selectedArtboardId, selectedNodeId, draft.artboards, commitDraft])
+  }, [undo, redo, toggleFocusMode, fitBounds, focusArtboard, displayedArtboards, isReadOnlyCanvas, selectedArtboardId, selectedNodeId, setSelectedNodeId, draft.artboards, commitDraft])
 
   const handleSaveDraft = async (): Promise<UiDesignDocument | undefined> => {
     setSaving(true)
@@ -681,16 +743,167 @@ export function DesignCanvasEditor({
         if (!saved) return
         currentDoc = saved
       }
+      const wasPreviewing = Boolean(effectivePreviewCandidateId === candidateId)
       const updated = await uiDesignApi.resolveCandidate(currentDoc.id, candidateId, { version: currentDoc.version, action })
       setPreviewCandidateId(undefined)
       if (action === 'adopt') {
         setDirty(false)
         window.requestAnimationFrame(() => fitBounds(updated.artboards, true))
+      } else if (wasPreviewing) {
+        window.requestAnimationFrame(() => fitBounds(draft.artboards, true))
       }
       onDocumentUpdated(updated)
       onNotice(action === 'adopt' ? '已采纳候选画板到当前设计稿，可继续自由编辑' : '已丢弃该候选设计稿')
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : '处理候选设计稿失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const ensureArtboardVisible = React.useCallback((board: UiArtboard | undefined) => {
+    if (!board) return
+    const el = stageRef.current
+    const sw = el?.clientWidth || stageSize.width
+    const sh = el?.clientHeight || stageSize.height
+    if (sw < 60 || sh < 60) return
+    const { zoom: curZoom, pan: curPan } = zoomPanRef.current
+    const screenLeft = board.x * curZoom + curPan.x
+    const screenTop = board.y * curZoom + curPan.y
+    const screenRight = (board.x + board.width) * curZoom + curPan.x
+    const screenBottom = (board.y + board.height) * curZoom + curPan.y
+    const visible = screenRight > 40 && screenLeft < sw - 40 && screenBottom > 40 && screenTop < sh - 40
+    if (!visible) focusArtboard(board, true)
+  }, [stageSize.width, stageSize.height, focusArtboard])
+
+  const handleSelectNode = React.useCallback((artboardId: string, nodeId: string, additive = false) => {
+    const board = displayedArtboards.find(b => b.id === artboardId)
+    if (!additive || selectedArtboardId !== artboardId || selectedNodeIds.length === 0) {
+      setSelectedArtboardId(artboardId)
+      setSelectedNodeIds([nodeId])
+      ensureArtboardVisible(board)
+      return
+    }
+    if (selectedNodeIds.includes(nodeId)) {
+      if (selectedNodeIds.length > 1) {
+        setSelectedNodeIds(prev => prev.filter(id => id !== nodeId))
+      }
+      return
+    }
+    if (!board) {
+      setSelectedArtboardId(artboardId)
+      setSelectedNodeIds([nodeId])
+      return
+    }
+    const firstInfo = findNodeParentInfo(board, selectedNodeIds[0])
+    const nextInfo = findNodeParentInfo(board, nodeId)
+    if (firstInfo && nextInfo && firstInfo.parentId === nextInfo.parentId) {
+      setSelectedNodeIds(orderSiblingNodeIds(board, [...selectedNodeIds, nodeId]))
+      ensureArtboardVisible(board)
+    } else {
+      setSelectedNodeIds([nodeId])
+      ensureArtboardVisible(board)
+      onNotice('多选局部优化仅支持同一容器下的同级节点，已切换为当前节点')
+    }
+  }, [selectedArtboardId, selectedNodeIds, displayedArtboards, ensureArtboardVisible, onNotice])
+
+  const openRefineForCurrentSelection = React.useCallback((baseCand?: UiDesignCandidate) => {
+    if (baseCand) {
+      setRefineBaseCandidate(baseCand)
+      if (baseCand.targetArtboardId) setSelectedArtboardId(baseCand.targetArtboardId)
+      if (baseCand.targetNodeIds?.length) setSelectedNodeIds(baseCand.targetNodeIds)
+      else if (baseCand.targetNodeId) setSelectedNodeIds([baseCand.targetNodeId])
+    } else {
+      setRefineBaseCandidate(undefined)
+    }
+    setRefineModalOpen(true)
+  }, [])
+
+  const handleRefineRegionSubmit = async (payload: {
+    prompt: string
+    modelId: string
+    requiredAssets: { assetId: string; versionId: string; kind: UiAsset['kind'] }[]
+    referenceAssets: { assetId: string; versionId: string; kind: UiAsset['kind'] }[]
+    baseCandidateId?: string
+  }) => {
+    const targetBoardId = refineBaseCandidate?.targetArtboardId ?? selectedArtboardId ?? draft.artboards[0]?.id
+    const targetIds = refineBaseCandidate?.targetNodeIds?.length
+      ? refineBaseCandidate.targetNodeIds
+      : selectedNodeIds
+    if (!targetBoardId || !targetIds.length) {
+      onError('请先在画布或图层中选中要优化的节点')
+      return
+    }
+    setSaving(true)
+    try {
+      let currentDoc = doc
+      if (dirty) {
+        const saved = await handleSaveDraft()
+        if (!saved) return
+        currentDoc = saved
+      }
+      const updated = await uiDesignApi.startDesignGeneration(currentDoc.id, {
+        version: currentDoc.version,
+        mode: 'refine-node',
+        targetArtboardId: targetBoardId,
+        targetNodeIds: targetIds,
+        styleId: draft.styleRef.styleId,
+        styleVersionId: draft.styleRef.styleVersionId,
+        ...payload,
+      })
+      onDocumentUpdated(updated)
+      setRefineModalOpen(false)
+      setRefineBaseCandidate(undefined)
+      onNotice(payload.baseCandidateId
+        ? '已提交新一轮局部微调，生成完成将自动替换上一轮候选'
+        : '已提交 AI 局部区域优化，你可以继续编辑画板其他区域')
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : '提交局部区域优化失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleResolveRefineCandidate = async (
+    candidate: UiDesignCandidate,
+    action: 'adopt' | 'discard',
+    conflictStrategy: UiRefineConflictStrategy = 'strict',
+  ) => {
+    setSaving(true)
+    try {
+      let currentDoc = doc
+      const preAdoptDraft = structuredClone(draft)
+      if (dirty && action === 'adopt') {
+        const saved = await handleSaveDraft()
+        if (!saved) return
+        currentDoc = saved
+      }
+      const updated = await uiDesignApi.resolveCandidate(currentDoc.id, candidate.id, {
+        version: currentDoc.version,
+        action,
+        conflictStrategy,
+      })
+      setRefineConflict(null)
+      if (action === 'adopt') {
+        keepHistoryOnNextSyncRef.current = true
+        setPast(history => [...history.slice(-39), preAdoptDraft])
+        setFuture([])
+        setDirty(false)
+        setDraft({
+          title: updated.title,
+          description: updated.description,
+          styleRef: updated.styleRef,
+          artboards: structuredClone(updated.artboards),
+        })
+      }
+      onDocumentUpdated(updated)
+      onNotice(action === 'adopt' ? '已将局部优化结果应用到画布（按 Ctrl+Z 可撤销）' : '已丢弃局部优化候选')
+    } catch (caught) {
+      if (caught instanceof UiDesignApiError && caught.status === 409 && (caught.code === 'TARGET_MODIFIED' || caught.code === 'TARGET_MISSING')) {
+        setRefineConflict({ candidateId: candidate.id, code: caught.code, message: caught.message })
+      } else {
+        onError(caught instanceof Error ? caught.message : '处理局部优化候选失败')
+      }
     } finally {
       setSaving(false)
     }
@@ -866,6 +1079,12 @@ export function DesignCanvasEditor({
   const selectedArtboard = displayedArtboards.find(b => b.id === selectedArtboardId) ?? displayedArtboards[0]
   const selectedLocation = selectedNodeId ? findNodeLocation(displayedArtboards, selectedNodeId) : undefined
   const selectedNode = selectedLocation?.node
+  const selectedMultiNodes = React.useMemo(() => {
+    if (!selectedArtboard || selectedNodeIds.length === 0) return []
+    return selectedNodeIds
+      .map(id => findNodeLocation([selectedArtboard], id)?.node)
+      .filter((node): node is UiDesignNode => Boolean(node))
+  }, [selectedArtboard, selectedNodeIds])
 
   const updateSelectedArtboard = (updater: (board: UiArtboard) => UiArtboard) => {
     if (!selectedArtboard || isReadOnlyCanvas) return
@@ -884,14 +1103,15 @@ export function DesignCanvasEditor({
   }
 
   const renderLayerItems = (nodes: readonly UiDesignNode[], artboardId: string, depth = 0): React.ReactNode => nodes.map(node => {
-    const active = selectedArtboardId === artboardId && selectedNodeId === node.id
+    const active = selectedArtboardId === artboardId && selectedNodeIds.includes(node.id)
     const IconComp = node.type === 'frame' ? Frame : node.type === 'text' ? Type : node.type === 'component-instance' ? Component : node.type === 'image' ? ImageIcon : Square
     return <React.Fragment key={node.id}>
       <div className={`ui-layer-row${active ? ' is-selected' : ''}`} style={{ paddingLeft: `${10 + depth * 14}px` }}>
         <button
           type="button"
           className="ui-layer-select"
-          onClick={() => { setSelectedArtboardId(artboardId); setSelectedNodeId(node.id) }}
+          title="点击选中；按住 Shift 或 Ctrl 点击可多选同级节点"
+          onClick={event => handleSelectNode(artboardId, node.id, event.shiftKey || event.ctrlKey || event.metaKey)}
         >
           <IconComp size={13} aria-hidden="true" />
           <span>{node.name}</span>
@@ -1242,7 +1462,11 @@ export function DesignCanvasEditor({
               <div className="ui-batch-strip-copy">
                 <div className="ui-batch-strip-head">
                   <LoaderCircle className="spin" size={14} aria-hidden="true" />
-                  {runningJob.strategy === 'multi-batch' && runningJob.slots?.length ? (() => {
+                  {runningJob.strategy === 'refine-node' ? (
+                    <span>
+                      <strong>AI 正在局部优化选中区域</strong>（{runningJob.prompt.slice(0, 46)}），其余区域可照常编辑
+                    </span>
+                  ) : runningJob.strategy === 'multi-batch' && runningJob.slots?.length ? (() => {
                     const total = runningJob.slots.length
                     const done = runningJob.slots.filter(s => s.status === 'completed').length
                     const activeCount = runningJob.slots.filter(s => s.status === 'running').length
@@ -1310,6 +1534,93 @@ export function DesignCanvasEditor({
                   }}
                 >
                   取消生成
+                </button>
+              </div>
+            </div>
+          )}
+          {activeRefineCandidate && (
+            <div className="ui-floating-strip is-refine-candidate" role="region" aria-label="AI 局部优化候选待确认">
+              <div className="ui-candidate-banner-copy">
+                <strong>
+                  <Sparkles size={13} aria-hidden="true" /> 局部优化候选：{activeRefineCandidate.targetNodeLabel || '选中区域'}
+                  {(activeRefineCandidate.refinementHistory?.length ?? 1) > 1 ? `（第 ${activeRefineCandidate.refinementHistory!.length} 轮）` : ''}
+                </strong>
+                <span className="ui-compliance-summary">
+                  {activeRefineCandidate.refinementHistory?.at(-1)?.summary
+                    ? <span>{activeRefineCandidate.refinementHistory.at(-1)!.summary} · </span>
+                    : null}
+                  {activeRefineCandidate.compliance.requiredSatisfied
+                    ? <><CheckCircle2 size={13} aria-hidden="true" /> 必用资产核对通过</>
+                    : <><AlertTriangle size={13} aria-hidden="true" /> {activeRefineCandidate.compliance.missingRequiredAssets.map(m => `${m.name}: ${m.reason}`).join('；')}</>}
+                </span>
+                {refineConflict && refineConflict.candidateId === activeRefineCandidate.id && (
+                  <div className="ui-refine-conflict-box" role="alert">
+                    <span><AlertTriangle size={13} aria-hidden="true" /> {refineConflict.message}</span>
+                    <div className="ui-candidate-banner-actions">
+                      {refineConflict.code === 'TARGET_MODIFIED' && (
+                        <button
+                          type="button"
+                          className="ui-mini-btn is-accent"
+                          disabled={saving}
+                          onClick={() => void handleResolveRefineCandidate(activeRefineCandidate, 'adopt', 'force-replace')}
+                        >
+                          覆盖替换原区域
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ui-mini-btn"
+                        disabled={saving}
+                        onClick={() => void handleResolveRefineCandidate(activeRefineCandidate, 'adopt', 'insert-as-new')}
+                      >
+                        作为新节点插入
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="ui-candidate-banner-actions">
+                <div className="ui-compare-toggle" role="group" aria-label="原样与候选切换对比">
+                  <button
+                    type="button"
+                    aria-pressed={refineViewMode === 'original'}
+                    onClick={() => setRefineViewMode('original')}
+                  >
+                    对比原样
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={refineViewMode === 'candidate'}
+                    onClick={() => setRefineViewMode('candidate')}
+                  >
+                    预览候选
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="ui-mini-btn"
+                  disabled={saving || Boolean(runningJob)}
+                  onClick={() => openRefineForCurrentSelection(activeRefineCandidate)}
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>继续微调</span>
+                </button>
+                <button
+                  type="button"
+                  className="ui-mini-btn is-accent"
+                  disabled={saving || Boolean(runningJob)}
+                  onClick={() => void handleResolveRefineCandidate(activeRefineCandidate, 'adopt')}
+                >
+                  <Check size={13} aria-hidden="true" />
+                  <span>应用到画布</span>
+                </button>
+                <button
+                  type="button"
+                  className="ui-mini-btn"
+                  disabled={saving || Boolean(runningJob)}
+                  onClick={() => void handleResolveRefineCandidate(activeRefineCandidate, 'discard')}
+                >
+                  丢弃
                 </button>
               </div>
             </div>
@@ -1403,15 +1714,20 @@ export function DesignCanvasEditor({
               artboard={board}
               tokens={tokens}
               assets={assets}
+              zoom={zoom}
               selectedArtboardId={selectedArtboardId}
-              selectedNodeId={selectedNodeId}
+              selectedNodeIds={selectedNodeIds}
+              refiningNodeIds={runningRefineJob?.targetArtboardId === board.id ? runningRefineJob.targetNodeIds : undefined}
+              previewHighlightNodeIds={inlinePreviewResult.highlightBoardId === board.id ? inlinePreviewResult.highlightNodeIds : undefined}
               readOnly={isReadOnlyCanvas}
+              canRefine={!runningJob && !activeRefineCandidate}
               artboardRef={el => {
                 if (el) artboardElements.current.set(board.id, el)
                 else artboardElements.current.delete(board.id)
               }}
               onSelectArtboard={id => { setSelectedArtboardId(id); setSelectedNodeId(undefined) }}
-              onSelectNode={(boardId, nodeId) => { setSelectedArtboardId(boardId); setSelectedNodeId(nodeId) }}
+              onSelectNode={handleSelectNode}
+              onOpenRefine={() => openRefineForCurrentSelection()}
               onStartDragArtboard={(event, target) => {
                 if (effectiveHand || isReadOnlyCanvas) return
                 event.stopPropagation()
@@ -1562,7 +1878,8 @@ export function DesignCanvasEditor({
                   <dt><kbd>Shift</kbd> + <kbd>2</kbd></dt><dd>聚焦当前画板</dd>
                   <dt><kbd>Ctrl</kbd> + <kbd>\</kbd></dt><dd>专注画布（隐藏面板）</dd>
                   <dt><kbd>Ctrl</kbd> + <kbd>Z</kbd></dt><dd>撤销 / Shift+Z 重做</dd>
-                  <dt><kbd>↑↓←→</kbd></dt><dd>微调画板或自由节点</dd>
+                  <dt><kbd>Shift</kbd> + 点击</dt><dd>多选同级节点合并优化</dd>
+                <dt><kbd>↑↓←→</kbd></dt><dd>微调画板或自由节点</dd>
                 </dl>
               </div>
             )}
@@ -1632,7 +1949,7 @@ export function DesignCanvasEditor({
         aria-label="属性与版本检查器"
       >
         <div className="ui-panel-header-bar">
-          {selectedNode ? (
+          {selectedNode || selectedMultiNodes.length > 1 ? (
             <button type="button" className="ui-inspector-back-btn" onClick={() => setSelectedNodeId(undefined)}>
               <ArrowLeft size={13} aria-hidden="true" />
               <span>返回画板属性</span>
@@ -1653,7 +1970,39 @@ export function DesignCanvasEditor({
             <PanelRightClose size={14} aria-hidden="true" />
           </button>
         </div>
-        {selectedNode ? (
+        {selectedMultiNodes.length > 1 ? (
+          <div className="ui-inspector-content">
+            <div className="ui-inspector-head">
+              <div>
+                <strong>已多选 {selectedMultiNodes.length} 个同级节点</strong>
+                <small>可作为一个局部切片由 AI 统一优化或合并重构</small>
+              </div>
+            </div>
+            {!isReadOnlyCanvas && (
+              <button
+                type="button"
+                className="primary-button ui-compact-btn ui-inspector-refine-cta"
+                disabled={saving || Boolean(runningJob)}
+                onClick={() => openRefineForCurrentSelection()}
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>AI 合并 / 优化已选区域</span>
+              </button>
+            )}
+            <div className="ui-inspector-group">
+              <h4>选中清单（按渲染顺序）</h4>
+              <ul className="ui-multi-select-list">
+                {selectedMultiNodes.map(node => (
+                  <li key={node.id}>
+                    <span>{node.name}</span>
+                    <small>{node.type}</small>
+                  </li>
+                ))}
+              </ul>
+              <p className="ui-muted-note">按住 Shift 或 Ctrl 点击其他同级节点可继续增减选区。</p>
+            </div>
+          </div>
+        ) : selectedNode ? (
           <div className="ui-inspector-content">
             <div className="ui-inspector-head">
               <div>
@@ -1682,6 +2031,17 @@ export function DesignCanvasEditor({
                 </div>
               )}
             </div>
+            {!isReadOnlyCanvas && (
+              <button
+                type="button"
+                className="primary-button ui-compact-btn ui-inspector-refine-cta"
+                disabled={saving || Boolean(runningJob)}
+                onClick={() => openRefineForCurrentSelection()}
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>AI 优化此局部区域</span>
+              </button>
+            )}
 
             <div className="ui-inspector-group">
               <div className="ui-field">
@@ -2022,6 +2382,20 @@ export function DesignCanvasEditor({
       initialPrompt={doc.description}
       onClose={() => setAiModalOpen(false)}
       onSubmit={handleAiGenerateSubmit}
+    />
+
+    <RefineRegionModal
+      open={refineModalOpen}
+      busy={saving}
+      artboardName={selectedArtboard?.name ?? '当前画板'}
+      targetNodes={refineBaseCandidate?.refinedNodes?.length ? refineBaseCandidate.refinedNodes : selectedMultiNodes}
+      baseCandidate={refineBaseCandidate}
+      activeStyle={activeStyle}
+      assets={assets}
+      defaultModelId={doc.modelId || defaultModelId || 'auto'}
+      models={models}
+      onClose={() => { setRefineModalOpen(false); setRefineBaseCandidate(undefined) }}
+      onSubmit={handleRefineRegionSubmit}
     />
   </div>
 }

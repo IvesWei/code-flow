@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { AlertTriangle, Image as ImageIcon } from 'lucide-react'
+import { AlertTriangle, Image as ImageIcon, LoaderCircle, Sparkles } from 'lucide-react'
 import type {
   UiArtboard,
   UiAsset,
@@ -11,16 +11,28 @@ import type {
 import { uiDesignApi } from './api'
 import { interpolateTemplate, resolveAssetVersion, svgToDataUrl } from './node-utils'
 
+interface BoxRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
 interface CanvasArtboardProps {
   artboard: UiArtboard
   tokens: UiStyleTokens
   assets: readonly UiAsset[]
+  zoom?: number
   selectedArtboardId?: string
-  selectedNodeId?: string
+  selectedNodeIds?: readonly string[]
+  refiningNodeIds?: readonly string[]
+  previewHighlightNodeIds?: readonly string[]
   readOnly?: boolean
+  canRefine?: boolean
   artboardRef?: (el: HTMLDivElement | null) => void
   onSelectArtboard?: (artboardId: string) => void
-  onSelectNode?: (artboardId: string, nodeId: string) => void
+  onSelectNode?: (artboardId: string, nodeId: string, additive?: boolean) => void
+  onOpenRefine?: () => void
   onStartDragArtboard?: (event: React.PointerEvent<HTMLDivElement>, artboard: UiArtboard) => void
   onStartDragFreeNode?: (event: React.PointerEvent<HTMLElement>, artboardId: string, node: UiDesignNode) => void
   onDropAsset?: (artboardId: string, parentNodeId: string | undefined, assetId: string, versionId: string) => void
@@ -122,13 +134,13 @@ interface RenderNodeProps {
   tokens: UiStyleTokens
   assets: readonly UiAsset[]
   parentDirection: UiNodeLayout['direction']
-  selectedNodeId?: string
+  selectedNodeIdSet?: ReadonlySet<string>
   readOnly?: boolean
   isInsideComponent?: boolean
   componentProps?: Record<string, string | boolean>
   inheritedTextColor?: string
   styleOverride?: UiNodeStyle
-  onSelectNode?: (artboardId: string, nodeId: string) => void
+  onSelectNode?: (artboardId: string, nodeId: string, additive?: boolean) => void
   onStartDragFreeNode?: (event: React.PointerEvent<HTMLElement>, artboardId: string, node: UiDesignNode) => void
   onDropAsset?: (artboardId: string, parentNodeId: string | undefined, assetId: string, versionId: string) => void
 }
@@ -139,7 +151,7 @@ function RenderDesignNode({
   tokens,
   assets,
   parentDirection,
-  selectedNodeId,
+  selectedNodeIdSet,
   readOnly,
   isInsideComponent,
   componentProps,
@@ -155,20 +167,22 @@ function RenderDesignNode({
     ? { ...(node.style ?? {}), ...styleOverride }
     : node.style
   const { css, resolvedTextColor } = nodeStyleToCss(mergedStyle, tokens, parentDirection, inheritedTextColor)
-  const isSelected = !isInsideComponent && selectedNodeId === node.id
+  const isSelected = !isInsideComponent && Boolean(selectedNodeIdSet?.has(node.id))
 
   const handleClick = (event: React.MouseEvent) => {
     if (isInsideComponent || readOnly) return
     event.stopPropagation()
-    onSelectNode?.(artboardId, node.id)
+    const additive = event.shiftKey || event.ctrlKey || event.metaKey
+    onSelectNode?.(artboardId, node.id, additive)
   }
 
   const handlePointerDown = (event: React.PointerEvent<HTMLElement>) => {
     if (isInsideComponent || readOnly) return
     if (parentDirection === 'free' && !node.locked && onStartDragFreeNode) {
       event.stopPropagation()
-      onSelectNode?.(artboardId, node.id)
-      onStartDragFreeNode(event, artboardId, node)
+      const additive = event.shiftKey || event.ctrlKey || event.metaKey
+      onSelectNode?.(artboardId, node.id, additive)
+      if (!additive) onStartDragFreeNode(event, artboardId, node)
     }
   }
 
@@ -347,7 +361,7 @@ function RenderDesignNode({
         tokens={tokens}
         assets={assets}
         parentDirection={childDirection}
-        selectedNodeId={selectedNodeId}
+        selectedNodeIdSet={selectedNodeIdSet}
         readOnly={readOnly}
         isInsideComponent={isInsideComponent}
         componentProps={componentProps}
@@ -360,54 +374,82 @@ function RenderDesignNode({
   </div>
 }
 
+function measureNodeBoxes(
+  body: HTMLDivElement | null,
+  artboard: UiArtboard,
+  nodeIds: readonly string[] | undefined,
+): { union: BoxRect; items: BoxRect[] } | null {
+  if (!body || !nodeIds?.length) return null
+  const rootRect = body.getBoundingClientRect()
+  if (rootRect.width <= 0 || rootRect.height <= 0) return null
+  const scaleX = artboard.width / rootRect.width
+  const scaleY = artboard.height / rootRect.height
+  const items: BoxRect[] = []
+  for (const id of nodeIds) {
+    const el = body.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(id)}"]`)
+    if (!el) continue
+    const r = el.getBoundingClientRect()
+    items.push({
+      x: (r.left - rootRect.left) * scaleX,
+      y: (r.top - rootRect.top) * scaleY,
+      w: r.width * scaleX,
+      h: r.height * scaleY,
+    })
+  }
+  if (!items.length) return null
+  const minX = Math.min(...items.map(i => i.x))
+  const minY = Math.min(...items.map(i => i.y))
+  const maxX = Math.max(...items.map(i => i.x + i.w))
+  const maxY = Math.max(...items.map(i => i.y + i.h))
+  return { union: { x: minX, y: minY, w: maxX - minX, h: maxY - minY }, items }
+}
+
 export function CanvasArtboard({
   artboard,
   tokens,
   assets,
+  zoom = 1,
   selectedArtboardId,
-  selectedNodeId,
+  selectedNodeIds,
+  refiningNodeIds,
+  previewHighlightNodeIds,
   readOnly,
+  canRefine,
   artboardRef,
   onSelectArtboard,
   onSelectNode,
+  onOpenRefine,
   onStartDragArtboard,
   onStartDragFreeNode,
   onDropAsset,
 }: CanvasArtboardProps) {
-  const isBoardSelected = selectedArtboardId === artboard.id && !selectedNodeId
+  const activeSelectedIds = selectedArtboardId === artboard.id && selectedNodeIds?.length ? selectedNodeIds : undefined
+  const selectedNodeIdSet = React.useMemo(
+    () => activeSelectedIds ? new Set(activeSelectedIds) : undefined,
+    [activeSelectedIds],
+  )
+  const isBoardSelected = selectedArtboardId === artboard.id && !activeSelectedIds?.length
   const boardBodyRef = React.useRef<HTMLDivElement | null>(null)
-  const [selectionBox, setSelectionBox] = React.useState<{ x: number; y: number; w: number; h: number; label: string } | null>(null)
+  const [selectionBoxes, setSelectionBoxes] = React.useState<{ union: BoxRect; items: BoxRect[] } | null>(null)
+  const [refiningBox, setRefiningBox] = React.useState<BoxRect | null>(null)
+  const [previewBox, setPreviewBox] = React.useState<BoxRect | null>(null)
 
-  const measureSelection = React.useCallback(() => {
+  const measureAll = React.useCallback(() => {
     const body = boardBodyRef.current
-    if (!body || !selectedNodeId || selectedArtboardId !== artboard.id) {
-      setSelectionBox(null)
-      return
-    }
-    const target = body.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(selectedNodeId)}"]`)
-    if (!target) {
-      setSelectionBox(null)
-      return
-    }
-    const rootRect = body.getBoundingClientRect()
-    const targetRect = target.getBoundingClientRect()
-    const scaleX = rootRect.width > 0 ? artboard.width / rootRect.width : 1
-    const scaleY = rootRect.height > 0 ? artboard.height / rootRect.height : 1
-    setSelectionBox({
-      x: (targetRect.left - rootRect.left) * scaleX,
-      y: (targetRect.top - rootRect.top) * scaleY,
-      w: targetRect.width * scaleX,
-      h: targetRect.height * scaleY,
-      label: selectedNodeId,
-    })
-  }, [artboard.id, artboard.width, artboard.height, selectedArtboardId, selectedNodeId])
+    setSelectionBoxes(measureNodeBoxes(body, artboard, activeSelectedIds))
+    setRefiningBox(measureNodeBoxes(body, artboard, refiningNodeIds)?.union ?? null)
+    setPreviewBox(measureNodeBoxes(body, artboard, previewHighlightNodeIds)?.union ?? null)
+  }, [artboard, activeSelectedIds, refiningNodeIds, previewHighlightNodeIds])
 
   React.useLayoutEffect(() => {
-    measureSelection()
-  }, [measureSelection, artboard, tokens, assets])
+    measureAll()
+  }, [measureAll, artboard, tokens, assets])
 
   const bg = tokens.colors[artboard.backgroundToken ?? 'background']
   const layoutCss = layoutToCss(artboard.layout)
+  const counterScale = Math.min(3.5, Math.max(1, 1 / Math.max(zoom, 0.25)))
+  const showFloatingRefine = Boolean(selectionBoxes && !readOnly && canRefine && onOpenRefine && !refiningBox)
+  const placeBelow = Boolean(selectionBoxes && selectionBoxes.union.y < 42)
 
   return <div
     className={`ui-artboard-wrap${isBoardSelected ? ' is-selected' : ''}`}
@@ -427,93 +469,173 @@ export function CanvasArtboard({
       <strong className="ui-artboard-title">{artboard.name}</strong>
       <span className="ui-artboard-dims">{artboard.width} × {artboard.height}</span>
     </div>
-    <div
-      ref={el => {
-        boardBodyRef.current = el
-        artboardRef?.(el)
-      }}
-      className="ui-artboard-surface"
-      style={{
-        width: `${artboard.width}px`,
-        minHeight: `${artboard.height}px`,
-        backgroundColor: bg,
-        color: tokens.colors.ink,
-        fontFamily: tokens.typography.fontFamily,
-        ...layoutCss,
-      }}
-      onClick={event => {
-        event.stopPropagation()
-        onSelectArtboard?.(artboard.id)
-      }}
-      onDragOver={event => {
-        if (readOnly) return
-        if (event.dataTransfer.types.includes('application/x-codeflow-asset')) {
+    <div className="ui-artboard-stage-frame">
+      <div
+        ref={el => {
+          boardBodyRef.current = el
+          artboardRef?.(el)
+        }}
+        className="ui-artboard-surface"
+        style={{
+          width: `${artboard.width}px`,
+          minHeight: `${artboard.height}px`,
+          backgroundColor: bg,
+          color: tokens.colors.ink,
+          fontFamily: tokens.typography.fontFamily,
+          ...layoutCss,
+        }}
+        onClick={event => {
+          event.stopPropagation()
+          onSelectArtboard?.(artboard.id)
+        }}
+        onDragOver={event => {
+          if (readOnly) return
+          if (event.dataTransfer.types.includes('application/x-codeflow-asset')) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+        }}
+        onDrop={event => {
+          if (readOnly) return
+          const payload = event.dataTransfer.getData('application/x-codeflow-asset')
+          if (!payload) return
           event.preventDefault()
           event.stopPropagation()
-        }
-      }}
-      onDrop={event => {
-        if (readOnly) return
-        const payload = event.dataTransfer.getData('application/x-codeflow-asset')
-        if (!payload) return
-        event.preventDefault()
-        event.stopPropagation()
-        try {
-          const parsed = JSON.parse(payload) as { assetId: string; versionId: string }
-          onDropAsset?.(artboard.id, undefined, parsed.assetId, parsed.versionId)
-        } catch { /* ignore */ }
-      }}
-    >
-      {artboard.children.map(child => (
-        <RenderDesignNode
-          key={child.id}
-          node={child}
-          artboardId={artboard.id}
-          tokens={tokens}
-          assets={assets}
-          parentDirection={artboard.layout.direction ?? 'vertical'}
-          selectedNodeId={selectedArtboardId === artboard.id ? selectedNodeId : undefined}
-          readOnly={readOnly}
-          onSelectNode={onSelectNode}
-          onStartDragFreeNode={onStartDragFreeNode}
-          onDropAsset={onDropAsset}
-        />
-      ))}
-      {selectionBox && !readOnly && (
-        <svg
-          className="ui-selection-svg"
-          data-export-skip="true"
-          viewBox={`0 0 ${artboard.width} ${Math.max(artboard.height, Math.ceil(selectionBox.y + selectionBox.h + 16))}`}
-          aria-hidden="true"
-        >
-          <rect
-            x={selectionBox.x}
-            y={selectionBox.y}
-            width={Math.max(2, selectionBox.w)}
-            height={Math.max(2, selectionBox.h)}
-            fill="none"
-            stroke="#286b4e"
-            strokeWidth="2"
+          try {
+            const parsed = JSON.parse(payload) as { assetId: string; versionId: string }
+            onDropAsset?.(artboard.id, undefined, parsed.assetId, parsed.versionId)
+          } catch { /* ignore */ }
+        }}
+      >
+        {artboard.children.map(child => (
+          <RenderDesignNode
+            key={child.id}
+            node={child}
+            artboardId={artboard.id}
+            tokens={tokens}
+            assets={assets}
+            parentDirection={artboard.layout.direction ?? 'vertical'}
+            selectedNodeIdSet={selectedNodeIdSet}
+            readOnly={readOnly}
+            onSelectNode={onSelectNode}
+            onStartDragFreeNode={onStartDragFreeNode}
+            onDropAsset={onDropAsset}
           />
-          {[
-            [selectionBox.x, selectionBox.y],
-            [selectionBox.x + selectionBox.w, selectionBox.y],
-            [selectionBox.x, selectionBox.y + selectionBox.h],
-            [selectionBox.x + selectionBox.w, selectionBox.y + selectionBox.h],
-          ].map(([cx, cy], index) => (
+        ))}
+        {selectionBoxes && !readOnly && (
+          <svg
+            className="ui-selection-svg"
+            data-export-skip="true"
+            viewBox={`0 0 ${artboard.width} ${Math.max(artboard.height, Math.ceil(selectionBoxes.union.y + selectionBoxes.union.h + 16))}`}
+            aria-hidden="true"
+          >
+            {selectionBoxes.items.length > 1 && selectionBoxes.items.map((box, index) => (
+              <rect
+                key={index}
+                x={box.x}
+                y={box.y}
+                width={Math.max(2, box.w)}
+                height={Math.max(2, box.h)}
+                fill="rgba(40, 107, 78, 0.05)"
+                stroke="#286b4e"
+                strokeWidth="1.2"
+                strokeDasharray="4 3"
+              />
+            ))}
             <rect
-              key={index}
-              x={cx - 4}
-              y={cy - 4}
-              width="8"
-              height="8"
-              rx="1.5"
-              fill="#ffffff"
+              x={selectionBoxes.union.x}
+              y={selectionBoxes.union.y}
+              width={Math.max(2, selectionBoxes.union.w)}
+              height={Math.max(2, selectionBoxes.union.h)}
+              fill="none"
               stroke="#286b4e"
-              strokeWidth="1.5"
+              strokeWidth="2"
             />
-          ))}
-        </svg>
+            {[
+              [selectionBoxes.union.x, selectionBoxes.union.y],
+              [selectionBoxes.union.x + selectionBoxes.union.w, selectionBoxes.union.y],
+              [selectionBoxes.union.x, selectionBoxes.union.y + selectionBoxes.union.h],
+              [selectionBoxes.union.x + selectionBoxes.union.w, selectionBoxes.union.y + selectionBoxes.union.h],
+            ].map(([cx, cy], index) => (
+              <rect
+                key={index}
+                x={cx - 4}
+                y={cy - 4}
+                width="8"
+                height="8"
+                rx="1.5"
+                fill="#ffffff"
+                stroke="#286b4e"
+                strokeWidth="1.5"
+              />
+            ))}
+          </svg>
+        )}
+        {previewBox && (
+          <svg
+            className="ui-selection-svg ui-preview-highlight-svg"
+            data-export-skip="true"
+            viewBox={`0 0 ${artboard.width} ${Math.max(artboard.height, Math.ceil(previewBox.y + previewBox.h + 16))}`}
+            aria-hidden="true"
+          >
+            <rect
+              x={Math.max(1, previewBox.x - 2)}
+              y={Math.max(1, previewBox.y - 2)}
+              width={Math.max(4, previewBox.w + 4)}
+              height={Math.max(4, previewBox.h + 4)}
+              rx="4"
+              fill="rgba(40, 107, 78, 0.06)"
+              stroke="#286b4e"
+              strokeWidth="2.5"
+              strokeDasharray="7 4"
+            />
+          </svg>
+        )}
+        {refiningBox && (
+          <div
+            className="ui-local-refine-overlay"
+            data-export-skip="true"
+            role="status"
+            aria-label="AI 正在局部优化此区域"
+            style={{
+              left: `${refiningBox.x}px`,
+              top: `${refiningBox.y}px`,
+              width: `${Math.max(40, refiningBox.w)}px`,
+              height: `${Math.max(32, refiningBox.h)}px`,
+            }}
+          >
+            <span className="ui-local-refine-badge" style={{ transform: `scale(${counterScale})` }}>
+              <LoaderCircle className="spin" size={13} aria-hidden="true" />
+              <span>AI 局部优化中…</span>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {showFloatingRefine && selectionBoxes && (
+        <div
+          className="ui-selection-action-bar"
+          data-export-skip="true"
+          style={{
+            left: `${Math.max(0, selectionBoxes.union.x)}px`,
+            top: placeBelow ? `${selectionBoxes.union.y + selectionBoxes.union.h + 8}px` : `${selectionBoxes.union.y - 8}px`,
+            transform: placeBelow
+              ? `scale(${counterScale})`
+              : `translateY(-100%) scale(${counterScale})`,
+            transformOrigin: placeBelow ? 'left top' : 'left bottom',
+          }}
+          onClick={event => event.stopPropagation()}
+          onPointerDown={event => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="ui-selection-refine-btn"
+            onClick={() => onOpenRefine?.()}
+          >
+            <Sparkles size={13} aria-hidden="true" />
+            <span>{activeSelectedIds && activeSelectedIds.length > 1 ? `AI 合并优化 (${activeSelectedIds.length})` : 'AI 优化此区域'}</span>
+          </button>
+        </div>
       )}
     </div>
   </div>

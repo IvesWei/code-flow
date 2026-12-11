@@ -9,6 +9,7 @@ import { createServer } from 'vite'
 import type { UiAsset, UiAssetCandidate, UiDesignDocument, UiStyle } from '../../../shared/ui-design.js'
 import { executionEnvironment } from '../../execution/execution-environment.js'
 import { createBlankArtboard, createStarterLibrary } from '../../ui-design/presets.js'
+import { applyRefinedRegionToArtboard, locateTargetRegion } from '../../ui-design/region.js'
 
 test('UI Design Studio supports documents, expanded filters, style/asset libraries, canvas editing, AI candidate adoption and responsive widths', { timeout: 120_000 }, async () => {
   const screenshots = mkdtempSync(join(tmpdir(), 'codeflow-ui-design-browser-'))
@@ -178,10 +179,24 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
       if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/resolve') && method === 'POST') {
         const docId = path.split('/')[4]
         const candId = path.split('/')[6]
-        const body = route.request().postDataJSON() as { action: 'adopt' | 'discard' }
+        const body = route.request().postDataJSON() as { action: 'adopt' | 'discard'; conflictStrategy?: 'strict' | 'force-replace' | 'insert-as-new' }
         documents = documents.map(d => {
           if (d.id !== docId) return d
           const cand = d.candidates.find(c => c.id === candId)!
+          if (body.action === 'adopt' && cand.mode === 'refine-node' && cand.refinedNodes?.length) {
+            return {
+              ...d,
+              version: d.version + 1,
+              artboards: d.artboards.map(b => b.id !== cand.targetArtboardId ? b : applyRefinedRegionToArtboard(b, {
+                targetNodeIds: cand.targetNodeIds ?? (cand.targetNodeId ? [cand.targetNodeId] : []),
+                targetParentNodeId: cand.targetParentNodeId,
+                expectedFingerprint: cand.targetFingerprint,
+                refinedNodes: cand.refinedNodes!,
+                conflictStrategy: body.conflictStrategy ?? 'strict',
+              }).artboard),
+              candidates: d.candidates.map(c => c.id === candId ? { ...c, status: 'adopted' } : c),
+            }
+          }
           return {
             ...d,
             version: d.version + 1,
@@ -194,7 +209,79 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
 
       if (path.startsWith('/api/ui-design/documents/') && path.endsWith('/generate') && method === 'POST') {
         const docId = path.split('/')[4]
-        const body = route.request().postDataJSON() as { prompt: string }
+        const body = route.request().postDataJSON() as {
+          prompt: string
+          mode?: 'new-artboard' | 'regenerate-artboard' | 'refine-node'
+          targetArtboardId?: string
+          targetNodeIds?: string[]
+          baseCandidateId?: string
+        }
+        if (body.mode === 'refine-node' && body.targetArtboardId && body.targetNodeIds?.length) {
+          const targetDoc = documents.find(d => d.id === docId)!
+          const targetBoard = targetDoc.artboards.find(b => b.id === body.targetArtboardId)!
+          const located = locateTargetRegion(targetBoard, body.targetNodeIds)
+          const baseCand = body.baseCandidateId ? targetDoc.candidates.find(c => c.id === body.baseCandidateId) : undefined
+          const priorHistory = baseCand?.refinementHistory ?? (baseCand ? [{ prompt: baseCand.prompt, at: baseCand.createdAt }] : [])
+          const turnNum = priorHistory.length + 1
+          const refineCandId = `cand-refine-${turnNum}`
+          const refinedNodeId = located.orderedNodeIds.length === 1 ? located.orderedNodeIds[0] : `merged-region-${turnNum}`
+          documents = documents.map(d => d.id !== docId ? d : {
+            ...d,
+            version: d.version + 1,
+            candidates: [
+              {
+                id: refineCandId,
+                jobId: `job-refine-${turnNum}`,
+                mode: 'refine-node',
+                targetArtboardId: targetBoard.id,
+                targetNodeId: located.orderedNodeIds[0],
+                targetNodeIds: located.orderedNodeIds,
+                ...(located.parentNodeId ? { targetParentNodeId: located.parentNodeId } : {}),
+                targetNodeLabel: located.targetLabel,
+                targetFingerprint: baseCand?.targetFingerprint ?? located.targetFingerprint,
+                refinedNodes: [{
+                  id: refinedNodeId,
+                  type: 'text',
+                  name: `优化标题第${turnNum}轮`,
+                  text: `局部优化第 ${turnNum} 轮：${body.prompt.slice(0, 24)}`,
+                  style: { fontSizeToken: 'xl', fontWeight: 700, textToken: 'primary' },
+                }],
+                refinementHistory: [...priorHistory, { prompt: body.prompt, at: now, summary: `第 ${turnNum} 轮局部微调完成` }],
+                ...(baseCand ? { parentCandidateId: baseCand.id } : {}),
+                baseDocumentVersion: d.version,
+                prompt: body.prompt,
+                styleRef: d.styleRef,
+                requiredAssets: [],
+                referenceAssets: [],
+                artboards: [],
+                compliance: { requiredSatisfied: true, usedAssets: [], missingRequiredAssets: [], incompatibleAssets: [], warnings: [] },
+                status: 'pending',
+                createdAt: now,
+              },
+              ...d.candidates.map(c => baseCand && c.id === baseCand.id ? { ...c, status: 'discarded' as const } : c),
+            ],
+            jobs: [{
+              id: `job-refine-${turnNum}`,
+              ownerId: 77,
+              kind: 'generate-design',
+              documentId: docId,
+              baseDocumentVersion: d.version,
+              modelId: 'auto',
+              prompt: body.prompt,
+              styleRef: d.styleRef,
+              requiredAssets: [],
+              referenceAssets: [],
+              status: 'completed',
+              strategy: 'refine-node',
+              targetArtboardId: targetBoard.id,
+              targetNodeIds: located.orderedNodeIds,
+              candidateId: refineCandId,
+              startedAt: now,
+              endedAt: now,
+            }, ...d.jobs],
+          })
+          return route.fulfill({ status: 202, json: documents.find(d => d.id === docId) })
+        }
         const batchJobId = 'job-batch-1'
         const batchCandId = 'cand-batch-1'
         documents = documents.map(d => d.id !== docId ? d : {
@@ -459,6 +546,49 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
     await page.getByRole('button', { name: '仅重试此页' }).click()
     await page.getByText('重试生成的空态提示').waitFor()
     await page.getByRole('button', { name: '丢弃' }).click()
+
+    // 4c. Verify local region refinement (single-node floating CTA -> inline compare -> multi-turn follow-up -> apply & Ctrl+Z undo + Shift multi-select)
+    await page.locator('.ui-layer-select').filter({ hasText: '页面标题' }).click()
+    const floatRefineBtn = page.getByRole('button', { name: 'AI 优化此区域', exact: true })
+    await floatRefineBtn.waitFor()
+    await floatRefineBtn.click()
+    const refineDialog = page.getByRole('dialog', { name: /AI 优化局部区域/ })
+    await refineDialog.waitFor()
+    await refineDialog.getByLabel('局部优化要求').fill('把主标题改为突出数据概览')
+    await refineDialog.getByRole('button', { name: '开始局部优化' }).click()
+    await page.getByText(/局部优化第 1 轮：把主标题改为突出数据概览/).first().waitFor()
+
+    // Toggle inline comparison between original and candidate directly on canvas
+    await page.getByRole('button', { name: '对比原样', exact: true }).click()
+    await page.getByText('订单列表主视图', { exact: true }).first().waitFor()
+    await page.getByRole('button', { name: '预览候选', exact: true }).click()
+    await page.getByText(/局部优化第 1 轮：把主标题改为突出数据概览/).first().waitFor()
+
+    // Multi-turn follow-up on the pending candidate
+    await page.getByRole('button', { name: '继续微调', exact: true }).click()
+    const followUpDialog = page.getByRole('dialog', { name: /继续微调局部候选（第 2 轮）/ })
+    await followUpDialog.waitFor()
+    await followUpDialog.getByText(/把主标题改为突出数据概览/).waitFor()
+    await followUpDialog.getByLabel('局部优化要求').fill('再把语气收紧为专业运营风格')
+    await followUpDialog.getByRole('button', { name: '开始新一轮微调' }).click()
+    await page.getByText(/局部优化第 2 轮：再把语气收紧为专业运营风格/).first().waitFor()
+
+    // Apply to canvas & verify Ctrl+Z undo restores original text!
+    await page.getByRole('button', { name: '应用到画布', exact: true }).click()
+    await page.getByText(/已将局部优化结果应用到画布/).waitFor()
+    await page.getByText(/局部优化第 2 轮：再把语气收紧为专业运营风格/).first().waitFor()
+    await page.locator('.ui-canvas-stage').focus()
+    await page.keyboard.press('Control+z')
+    await page.getByText('订单列表主视图', { exact: true }).first().waitFor()
+    await page.getByRole('button', { name: '保存草稿' }).click()
+
+    // Sibling multi-select via Shift+Click in Layers panel -> shows multi-select inspector & floating merge CTA
+    await page.locator('.ui-layer-select').filter({ hasText: '页面标题' }).click()
+    await page.locator('.ui-layer-select').filter({ hasText: '页面副标题' }).click({ modifiers: ['Shift'] })
+    await page.getByText('已多选 2 个同级节点').waitFor()
+    await page.getByRole('button', { name: 'AI 合并优化 (2)', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'AI 合并 / 优化已选区域', exact: true }).waitFor()
+    await page.getByRole('button', { name: '返回画板属性' }).click()
 
     // 5. Verify responsive layout, bottom floating chrome non-overlap & expanded menu bounds across 1440, 1367, 390 and 320px
     for (const [width, height] of [[1440, 960], [1367, 768], [390, 844], [320, 760]] as const) {

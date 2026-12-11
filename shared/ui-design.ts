@@ -257,11 +257,28 @@ export interface UiComplianceReport {
   warnings: string[]
 }
 
+export type UiDesignGenerationMode = 'new-artboard' | 'regenerate-artboard' | 'refine-node'
+export type UiRefineConflictStrategy = 'strict' | 'force-replace' | 'insert-as-new'
+
+export interface UiRefinementTurn {
+  prompt: string
+  at: string
+  summary?: string
+}
+
 export interface UiDesignCandidate {
   id: string
   jobId: string
-  mode: 'new-artboard' | 'regenerate-artboard'
+  mode: UiDesignGenerationMode
   targetArtboardId?: string
+  targetNodeId?: string
+  targetNodeIds?: string[]
+  targetParentNodeId?: string
+  targetNodeLabel?: string
+  targetFingerprint?: string
+  refinedNodes?: UiDesignNode[]
+  refinementHistory?: UiRefinementTurn[]
+  parentCandidateId?: string
   baseDocumentVersion: number
   prompt: string
   styleRef: UiStyleRef
@@ -308,7 +325,10 @@ export interface UiDesignJob {
   requiredAssets: UiAssetRef[]
   referenceAssets: UiAssetRef[]
   status: UiDesignJobStatus
-  strategy?: 'single' | 'multi-batch'
+  strategy?: 'single' | 'multi-batch' | 'refine-node'
+  targetArtboardId?: string
+  targetNodeIds?: string[]
+  baseCandidateId?: string
   sharedLayout?: string
   slots?: UiDesignJobSlot[]
   startedAt: string

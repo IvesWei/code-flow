@@ -19,7 +19,7 @@ export interface UiDesignRouteOptions {
 type UiDesignRequest = Request<{ id: string; jobId: string; slotId: string; candidateId: string; snapshotId: string; fileId: string }>
 
 function sendError(response: Response, error: unknown) {
-  if (error instanceof UiDesignServiceError) return response.status(error.statusCode).json({ error: error.message })
+  if (error instanceof UiDesignServiceError) return response.status(error.statusCode).json({ error: error.message, ...(error.code ? { code: error.code } : {}) })
   if (error instanceof UiDesignConflictError) return response.status(409).json({ error: '记录已被更新，请刷新后重试' })
   if (error instanceof UiDesignValidationError) return response.status(400).json({ error: error.message })
   if (error instanceof UiDesignStorageUnavailableError) return response.status(503).json({ error: 'UI 设计存储不可用' })

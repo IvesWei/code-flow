@@ -326,6 +326,7 @@
 .ui-topbar-btn:focus-visible, .ui-dock-btn:focus-visible, .ui-float-pill:focus-visible, .ui-zoom-readout-btn:focus-visible, .ui-panel-collapse-btn:focus-visible, .ui-style-pill-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
 .ui-artboard-wrap { position: absolute; }
+.ui-artboard-stage-frame { position: relative; }
 .ui-artboard-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 2px 7px; cursor: move; }
 .ui-artboard-title { font-size: 13px; font-weight: 700; color: #36453e; }
 .ui-artboard-dims { font-size: 11px; font-family: Consolas, monospace; color: #6e7d74; }
@@ -338,6 +339,45 @@
 .ui-node-placeholder { display: inline-flex; flex-direction: column; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; }
 .ui-outdated-badge { position: absolute; top: -8px; right: -8px; padding: 1px 5px; border-radius: 999px; background: #fcf3df; border: 1px solid #d4962a; color: #7a4f0a; font-size: 10px; font-weight: 700; pointer-events: none; }
 .ui-selection-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.ui-preview-highlight-svg { z-index: 6; }
+
+/* Local Refinement Canvas Overlay & Floating Action Pill */
+.ui-selection-action-bar { position: absolute; z-index: 22; pointer-events: auto; }
+.ui-selection-refine-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 10px; border: 1px solid #1f5c41; border-radius: 999px; background: #286b4e; color: #ffffff; font-size: 11.5px; font-weight: 600; white-space: nowrap; box-shadow: 0 6px 18px rgb(18 46 32 / 26%); cursor: pointer; }
+.ui-selection-refine-btn:hover { background: #1e573e; }
+.ui-selection-refine-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ui-local-refine-overlay { position: absolute; z-index: 12; display: grid; place-items: center; border: 2px dashed var(--green); border-radius: 6px; background: linear-gradient(110deg, rgb(238 248 242 / 80%) 15%, rgb(255 255 255 / 92%) 50%, rgb(238 248 242 / 80%) 85%); background-size: 200% 100%; animation: ui-skel-shimmer 1.4s linear infinite; backdrop-filter: blur(2px); pointer-events: none; }
+.ui-local-refine-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border: 1px solid #b5dac4; border-radius: 999px; background: #ffffff; color: #1d573e; font-size: 11.5px; font-weight: 700; box-shadow: 0 6px 16px rgb(18 46 32 / 14%); white-space: nowrap; }
+
+/* Inline Local Refinement Review Strip & Conflict Prompt */
+.ui-floating-strip.is-refine-candidate { background: rgb(238 248 242 / 96%); border-color: #9ecbb1; color: #1a4f38; }
+.ui-compare-toggle { display: inline-flex; border: 1px solid #b8d8c5; border-radius: 5px; overflow: hidden; background: var(--surface); }
+.ui-compare-toggle button { min-height: 28px; padding: 3px 9px; border: 0; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.ui-compare-toggle button + button { border-left: 1px solid #d4e6db; }
+.ui-compare-toggle button[aria-pressed="true"] { background: #286b4e; color: #ffffff; }
+.ui-compare-toggle button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ui-refine-conflict-box { margin-top: 6px; padding: 8px 10px; border: 1px solid #ebc0b5; border-radius: 5px; background: #fff5f2; color: #8c392b; display: grid; gap: 7px; font-size: 11.5px; }
+.ui-refine-conflict-box > span { display: inline-flex; align-items: flex-start; gap: 5px; line-height: 1.45; }
+
+/* Inspector Local Refine CTA & Multi-Select List */
+.ui-inspector-refine-cta { width: 100%; justify-content: center; }
+.ui-multi-select-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.ui-multi-select-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--canvas); font-size: 12px; }
+.ui-multi-select-list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ui-multi-select-list li small { flex: none; font-family: Consolas, monospace; font-size: 10.5px; color: var(--muted); }
+
+/* Refine Region Modal */
+.ui-refine-modal { width: min(640px, 100%); }
+.ui-refine-target-summary { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--green); }
+.ui-refine-target-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.ui-refine-target-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border: 1px solid #c9dfd1; border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 11.5px; }
+.ui-refine-target-chip small { font-family: Consolas, monospace; font-size: 10.5px; color: var(--muted); }
+.ui-refine-history-box { padding: 10px 12px; border: 1px solid #cce0d4; border-radius: 6px; background: #f3faf6; display: grid; gap: 6px; font-size: 12px; }
+.ui-refine-history-head { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color: #1d573e; }
+.ui-refine-history-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--ink); }
+.ui-refine-history-list em { font-style: normal; color: var(--muted); }
+.ui-refine-assets-toggle { display: grid; gap: 8px; }
+.ui-refine-collapse-trigger { justify-content: flex-start; width: 100%; }
 
 /* Right Inspector */
 .ui-inspector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
@@ -415,4 +455,5 @@
 
 @media (prefers-reduced-motion: reduce) {
   .ui-canvas-world.is-smooth, .ui-resize-handle { transition: none; }
+  .ui-local-refine-overlay { animation: none; }
 }

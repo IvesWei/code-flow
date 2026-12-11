@@ -212,3 +212,81 @@ export function cloneArtboardWithFreshIds(artboard: UiArtboard, offsetX = 60, of
     children: artboard.children.map(cloneNodeWithFreshIds),
   }
 }
+
+export function findNodeParentInfo(
+  artboard: UiArtboard,
+  targetId: string,
+): { parentId: string | undefined; index: number; siblingIds: string[] } | undefined {
+  const walk = (nodes: readonly UiDesignNode[], parentId: string | undefined): { parentId: string | undefined; index: number; siblingIds: string[] } | undefined => {
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].id === targetId) {
+        return { parentId, index: i, siblingIds: nodes.map(n => n.id) }
+      }
+      if (nodes[i].children?.length) {
+        const found = walk(nodes[i].children!, nodes[i].id)
+        if (found) return found
+      }
+    }
+    return undefined
+  }
+  return walk(artboard.children, undefined)
+}
+
+export function orderSiblingNodeIds(artboard: UiArtboard, nodeIds: readonly string[]): string[] {
+  if (nodeIds.length <= 1) return [...nodeIds]
+  const first = findNodeParentInfo(artboard, nodeIds[0])
+  if (!first) return [...nodeIds]
+  const selectedSet = new Set(nodeIds)
+  return first.siblingIds.filter(id => selectedSet.has(id))
+}
+
+export function previewRefinedRegionOnArtboard(
+  artboard: UiArtboard,
+  targetNodeIds: readonly string[],
+  targetParentNodeId: string | undefined,
+  refinedNodes: readonly UiDesignNode[],
+): { artboard: UiArtboard; highlightNodeIds: string[] } {
+  if (!refinedNodes.length) return { artboard, highlightNodeIds: [] }
+  const targetSet = new Set(targetNodeIds)
+  const previewNodes = refinedNodes.map(node => structuredClone(node))
+  const highlightNodeIds = previewNodes.map(node => node.id)
+
+  const spliceIn = (nodes: readonly UiDesignNode[]): { next: UiDesignNode[]; spliced: boolean } => {
+    let spliced = false
+    const out: UiDesignNode[] = []
+    for (const node of nodes) {
+      if (targetSet.has(node.id)) {
+        if (!spliced) {
+          out.push(...previewNodes)
+          spliced = true
+        }
+        continue
+      }
+      out.push(node)
+    }
+    return { next: out, spliced }
+  }
+
+  if (!targetParentNodeId) {
+    const res = spliceIn(artboard.children)
+    if (res.spliced) return { artboard: { ...artboard, children: res.next }, highlightNodeIds }
+    return { artboard: { ...artboard, children: [...artboard.children, ...previewNodes] }, highlightNodeIds }
+  }
+
+  let matched = false
+  const walk = (nodes: readonly UiDesignNode[]): UiDesignNode[] => nodes.map(node => {
+    if (node.id === targetParentNodeId && node.type === 'frame') {
+      const res = spliceIn(node.children ?? [])
+      matched = true
+      return { ...node, children: res.spliced ? res.next : [...(node.children ?? []), ...previewNodes] }
+    }
+    if (node.children?.length) {
+      const nextChildren = walk(node.children)
+      if (nextChildren !== node.children) return { ...node, children: nextChildren }
+    }
+    return node
+  })
+  const updatedChildren = walk(artboard.children)
+  if (matched) return { artboard: { ...artboard, children: updatedChildren }, highlightNodeIds }
+  return { artboard: { ...artboard, children: [...artboard.children, ...previewNodes] }, highlightNodeIds }
+}

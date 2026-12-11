@@ -6,8 +6,11 @@ import type {
   UiArtboard,
   UiAsset,
   UiAssetRef,
+  UiColorTokenName,
   UiComponentSpec,
+  UiDesignNode,
   UiDevicePreset,
+  UiRefinementTurn,
   UiStyle,
   UiStyleVersion,
 } from '../../shared/ui-design.js'
@@ -16,11 +19,13 @@ import { executionEnvironment } from '../execution/execution-environment.js'
 import { modelTimeouts } from '../execution/model-timeouts.js'
 import { SessionProgressWaiter, SessionStreamGuardError, type SessionStreamGuard } from '../execution/session-progress.js'
 import { detectDevicePresetFromPrompt, UI_MAX_BATCH_SLOTS, type PlannedScreenSpec } from './planner.js'
+import { deduplicateRefinedNodeIds, type RegionAncestorSummary, type RegionSiblingSummary } from './region.js'
 import {
   colorTokenNames,
   devicePresets,
   evaluateCompliance,
   fontScaleNames,
+  optionalString,
   radiusTokenNames,
   requireRecord,
   requireString,
@@ -29,6 +34,7 @@ import {
   UiDesignValidationError,
   validateArtboards,
   validateComponentSpec,
+  validateDesignNode,
   validateSafeSvg,
 } from './validation.js'
 
@@ -111,6 +117,42 @@ export interface UiAssetGenerationOutput {
   agentRunId: string
 }
 
+export interface UiDesignRegionRefinementInput {
+  resourceId: string
+  revision: number
+  modelId: string
+  prompt: string
+  artboard: {
+    id: string
+    name: string
+    width: number
+    height: number
+    devicePreset?: UiDevicePreset
+    backgroundToken?: UiColorTokenName
+  }
+  ancestorPath: RegionAncestorSummary[]
+  siblings: RegionSiblingSummary[]
+  targetNodes: UiDesignNode[]
+  isMultiSelect: boolean
+  parentDepth: number
+  nonTargetNodeCount: number
+  nonTargetNodeIds: string[]
+  remainingNodeBudget: number
+  remainingDepthBudget: number
+  refinementHistory?: UiRefinementTurn[]
+  style: UiStyle
+  styleVersion: UiStyleVersion
+  requiredAssets: { ref: UiAssetRef; asset: UiAsset }[]
+  referenceAssets: { ref: UiAssetRef; asset: UiAsset }[]
+  catalog: UiAsset[]
+}
+
+export interface UiDesignRegionRefinementOutput {
+  nodes: UiDesignNode[]
+  summary?: string
+  agentRunId: string
+}
+
 export interface UiDesignModelContext {
   token: string
   root: string
@@ -121,6 +163,7 @@ export interface UiDesignModelContext {
 export interface UiDesignModel {
   planDesignScreens?(input: UiDesignPlanInput, context: UiDesignModelContext): Promise<UiDesignPlanOutput>
   generateDesign(input: UiDesignGenerationInput, context: UiDesignModelContext): Promise<UiDesignGenerationOutput>
+  refineDesignRegion?(input: UiDesignRegionRefinementInput, context: UiDesignModelContext): Promise<UiDesignRegionRefinementOutput>
   generateAssets(input: UiAssetGenerationInput, context: UiDesignModelContext): Promise<UiAssetGenerationOutput>
 }
 
@@ -367,6 +410,133 @@ function parseDesignResponse(raw: string, input: UiDesignGenerationInput): UiArt
   return artboards
 }
 
+function buildRegionRefinePrompt(input: UiDesignRegionRefinementInput): string {
+  const schema = input.isMultiSelect
+    ? {
+      summary: '一句话概括对已选同级区域的优化改动',
+      nodes: [
+        {
+          id: 'refined-group-1',
+          type: 'frame',
+          name: '优化后的区块容器',
+          layout: { direction: 'horizontal', gap: 12, padding: { top: 12, right: 16, bottom: 12, left: 16 }, alignItems: 'center' },
+          style: { width: 'fill', height: 'hug', backgroundToken: 'surface', borderToken: 'border', borderWidth: 1, radiusToken: 'md' },
+          children: [],
+        },
+      ],
+    }
+    : {
+      summary: '一句话概括对目标区域的优化改动',
+      node: {
+        id: input.targetNodes[0]?.id ?? 'node-target',
+        type: input.targetNodes[0]?.type ?? 'frame',
+        name: input.targetNodes[0]?.name ?? '优化后的区块',
+        layout: { direction: 'vertical', gap: 12, padding: { top: 16, right: 16, bottom: 16, left: 16 } },
+        style: { width: 'fill', height: 'hug', backgroundToken: 'surface', borderToken: 'border', borderWidth: 1, radiusToken: 'md' },
+        children: [],
+      },
+    }
+
+  const maxRecommendedNodes = Math.min(80, Math.max(1, input.remainingNodeBudget))
+  const payload = {
+    instruction: input.prompt,
+    ...(input.refinementHistory?.length ? { priorRefinementTurns: input.refinementHistory } : {}),
+    artboard: input.artboard,
+    ancestorPath: input.ancestorPath,
+    siblings: input.siblings,
+    targetMode: input.isMultiSelect ? 'sibling-slice' : 'single-node',
+    targetNodes: input.targetNodes,
+    constraints: {
+      maxNodesAllowed: input.remainingNodeBudget,
+      recommendedMaxNodes: maxRecommendedNodes,
+      maxRelativeDepth: input.remainingDepthBudget,
+    },
+    style: {
+      styleId: input.style.id,
+      name: input.style.name,
+      versionNumber: input.styleVersion.versionNumber,
+      summary: input.styleVersion.summary,
+      rules: input.styleVersion.rules,
+      forbiddenRules: input.styleVersion.forbiddenRules,
+      tokens: input.styleVersion.tokens,
+    },
+    requiredAssets: input.requiredAssets.map(item => summarizeAssetForPrompt(item.ref, item.asset)),
+    referenceAssets: input.referenceAssets.map(item => summarizeAssetForPrompt(item.ref, item.asset)),
+  }
+
+  return [
+    input.isMultiSelect
+      ? `Refine ONLY the selected ${input.targetNodes.length} sibling nodes inside artboard "${input.artboard.name}". Return 1 to 12 refined replacement node(s) in "nodes" (you may consolidate them into 1 well-structured frame or return refined sibling nodes) as compact valid JSON matching:`
+      : `Refine ONLY the selected target node ("${input.targetNodes[0]?.name ?? ''}") inside artboard "${input.artboard.name}". Return ONLY the replacement node subtree in "node" as compact valid JSON matching:`,
+    JSON.stringify(schema),
+    '',
+    'Rules:',
+    '- Do NOT output the full artboard or touch sibling nodes outside targetNodes.',
+    '- Respect the immediate parent container layout in ancestorPath (e.g. horizontal vs vertical flex, alignment, sizing mode such as width:"fill" / "hug").',
+    '- Preserve realistic Chinese product copy and stay cohesive with the folded siblings and active style tokens.',
+    `- Keep total nodes in your replacement strictly <= ${maxRecommendedNodes} and relative nesting depth <= ${input.remainingDepthBudget}.`,
+    '- Use unique alphanumeric/dash node ids; avoid colliding with existing sibling ids.',
+    '- Every item in requiredAssets MUST appear visibly inside your returned node(s) with exact assetId, versionId, and kind.',
+    '- Output compact JSON only, no markdown commentary.',
+    '',
+    'INPUT DATA:',
+    JSON.stringify(payload),
+  ].join('\n')
+}
+
+function parseRegionRefineResponse(raw: string, input: UiDesignRegionRefinementInput): { nodes: UiDesignNode[]; summary?: string } {
+  const parsed = safeJsonParse(raw, '局部区域优化结果')
+  const record = requireRecord(parsed, '局部区域优化结果', ['node', 'nodes', 'summary'])
+  const summary = optionalString(record.summary, '优化说明', 240)
+
+  let rawList: unknown[]
+  if (input.isMultiSelect) {
+    if (Array.isArray(record.nodes)) rawList = record.nodes
+    else if (record.node !== undefined) rawList = [record.node]
+    else throw new UiDesignValidationError('多选局部优化必须返回 nodes 数组')
+  } else {
+    if (record.node !== undefined) rawList = [record.node]
+    else if (Array.isArray(record.nodes) && record.nodes.length === 1) rawList = record.nodes
+    else throw new UiDesignValidationError('单节点局部优化必须返回 node 对象')
+  }
+
+  if (rawList.length < 1 || rawList.length > 12) {
+    throw new UiDesignValidationError('局部优化返回的顶层节点数量必须在 1 至 12 之间')
+  }
+
+  const counter = { count: input.nonTargetNodeCount }
+  const seenLocal = new Set<string>()
+  const validated = rawList.map(item => validateDesignNode(item, input.parentDepth, counter, seenLocal))
+
+  const preserveRootId = !input.isMultiSelect && validated.length === 1 ? input.targetNodes[0]?.id : undefined
+  const deduped = deduplicateRefinedNodeIds(validated, new Set(input.nonTargetNodeIds), preserveRootId)
+
+  const syntheticBoard: UiArtboard = {
+    id: input.artboard.id,
+    name: input.artboard.name,
+    x: 0,
+    y: 0,
+    width: input.artboard.width,
+    height: input.artboard.height,
+    devicePreset: input.artboard.devicePreset,
+    backgroundToken: input.artboard.backgroundToken,
+    layout: { direction: 'vertical' },
+    children: deduped,
+  }
+  const compliance = evaluateCompliance(
+    [syntheticBoard],
+    input.style.id,
+    input.requiredAssets.map(item => item.ref),
+    input.referenceAssets.map(item => item.ref),
+    input.catalog,
+  )
+  if (compliance.missingRequiredAssets.length > 0) {
+    throw new UiDesignValidationError(`局部优化未完整使用必用资产：${compliance.missingRequiredAssets.map(item => `${item.name}(${item.assetId}@${item.versionId})`).join('、')}`)
+  }
+
+  return { nodes: deduped, ...(summary ? { summary } : {}) }
+}
+
 function parseAssetResponse(raw: string, kind: 'icon' | 'logo' | 'component'): GeneratedAssetProposal[] {
   const parsed = safeJsonParse(raw, '资产候选生成结果')
   const record = requireRecord(parsed, '资产候选生成结果', ['candidates'])
@@ -518,6 +688,20 @@ export class CopilotUiDesignModel implements UiDesignModel {
       { maxTotalMs: isSingle ? 150_000 : 180_000, maxOutputChars: isSingle ? 120_000 : 180_000, maxReasoningChars: 48_000, maxTurns: 1 },
     )
     return { artboards: value, agentRunId }
+  }
+
+  async refineDesignRegion(input: UiDesignRegionRefinementInput, context: UiDesignModelContext): Promise<UiDesignRegionRefinementOutput> {
+    const prompt = buildRegionRefinePrompt(input)
+    const { value, agentRunId } = await this.invokeJson(
+      `ui-design:refine:${input.resourceId}`,
+      input.revision,
+      input.modelId,
+      prompt,
+      raw => parseRegionRefineResponse(raw, input),
+      context,
+      { maxTotalMs: 90_000, maxOutputChars: 48_000, maxReasoningChars: 24_000, maxTurns: 1 },
+    )
+    return { ...value, agentRunId }
   }
 
   async generateAssets(input: UiAssetGenerationInput, context: UiDesignModelContext): Promise<UiAssetGenerationOutput> {

@@ -10,12 +10,15 @@ import type {
   UiDesignCandidate,
   UiDesignDocument,
   UiDesignExportPackage,
+  UiDesignGenerationMode,
   UiDesignJob,
   UiDesignJobSlot,
   UiDesignNode,
   UiDesignRepository,
   UiDocumentSnapshot,
   UiRecordStatus,
+  UiRefineConflictStrategy,
+  UiRefinementTurn,
   UiStyle,
   UiStyleRef,
 } from '../../shared/ui-design.js'
@@ -30,6 +33,12 @@ import {
   UI_MAX_BATCH_SLOTS,
 } from './planner.js'
 import { buildAssetVersion, buildStyleVersion, createBlankArtboard, createStarterLibrary } from './presets.js'
+import {
+  applyRefinedRegionToArtboard,
+  locateTargetRegion,
+  type LocatedTargetRegion,
+  UiDesignRegionConflictError,
+} from './region.js'
 import { readUiDesignImageFile, saveUiDesignImageFile, UiDesignConflictError } from './repository.js'
 import {
   assetKinds,
@@ -54,7 +63,7 @@ import {
 } from './validation.js'
 
 export class UiDesignServiceError extends Error {
-  constructor(readonly statusCode: number, message: string) {
+  constructor(readonly statusCode: number, message: string, readonly code?: string) {
     super(message)
     this.name = 'UiDesignServiceError'
   }
@@ -879,20 +888,64 @@ export class UiDesignService {
   }
 
   async startDesignGeneration(ownerId: number, documentId: string, body: unknown, token: string): Promise<UiDesignDocument> {
-    const input = requireRecord(body, 'AI 生成设计稿', ['version', 'prompt', 'mode', 'targetArtboardId', 'styleId', 'styleVersionId', 'requiredAssets', 'referenceAssets', 'modelId'])
+    const input = requireRecord(body, 'AI 生成设计稿', [
+      'version', 'prompt', 'mode', 'targetArtboardId', 'targetNodeId', 'targetNodeIds', 'baseCandidateId',
+      'styleId', 'styleVersionId', 'requiredAssets', 'referenceAssets', 'modelId',
+    ])
     const expectedVersion = requireExpectedVersion(input.version)
     const current = await this.getDocument(ownerId, documentId)
     if (this.runningDocJobs.has(documentId) || current.jobs.some(j => j.status === 'running')) {
       throw new UiDesignServiceError(409, '当前设计稿已有正在执行的 AI 生成任务，请等待完成或取消后再试')
     }
     const prompt = requireString(input.prompt, '设计需求描述', 4000)
-    const mode = input.mode === undefined ? 'new-artboard' : input.mode
-    if (mode !== 'new-artboard' && mode !== 'regenerate-artboard') throw new UiDesignValidationError('mode 必须为 new-artboard 或 regenerate-artboard')
+    const rawMode = input.mode === undefined ? 'new-artboard' : input.mode
+    if (rawMode !== 'new-artboard' && rawMode !== 'regenerate-artboard' && rawMode !== 'refine-node') {
+      throw new UiDesignValidationError('mode 必须为 new-artboard、regenerate-artboard 或 refine-node')
+    }
+    const mode: UiDesignGenerationMode = rawMode
+
     let targetArtboard: UiArtboard | undefined
-    if (mode === 'regenerate-artboard') {
+    let locatedRegion: LocatedTargetRegion | undefined
+    let baseRefineCandidate: UiDesignCandidate | undefined
+    if (mode === 'regenerate-artboard' || mode === 'refine-node') {
       const targetId = requireId(input.targetArtboardId, 'targetArtboardId')
       targetArtboard = current.artboards.find(b => b.id === targetId)
-      if (!targetArtboard) throw new UiDesignServiceError(404, '要重生成的目标画板不存在')
+      if (!targetArtboard) throw new UiDesignServiceError(404, mode === 'refine-node' ? '要优化的目标画板不存在' : '要重生成的目标画板不存在')
+    }
+    if (mode === 'refine-node') {
+      if (typeof this.model.refineDesignRegion !== 'function') {
+        throw new UiDesignServiceError(503, '当前模型适配器不支持局部区域优化')
+      }
+      if (input.baseCandidateId !== undefined) {
+        const baseId = requireId(input.baseCandidateId, 'baseCandidateId')
+        baseRefineCandidate = current.candidates.find(c => c.id === baseId)
+        if (!baseRefineCandidate || baseRefineCandidate.status !== 'pending' || baseRefineCandidate.mode !== 'refine-node' || !baseRefineCandidate.refinedNodes?.length) {
+          throw new UiDesignServiceError(409, '用于继续微调的候选结果不存在或已处理')
+        }
+        if (baseRefineCandidate.targetArtboardId !== targetArtboard!.id) {
+          throw new UiDesignServiceError(400, '继续微调的目标画板与原候选不一致')
+        }
+      }
+      let rawNodeIds: string[]
+      if (input.targetNodeIds !== undefined) {
+        rawNodeIds = requireStringArray(input.targetNodeIds, 'targetNodeIds', 12, 80)
+      } else if (input.targetNodeId !== undefined) {
+        rawNodeIds = [requireId(input.targetNodeId, 'targetNodeId')]
+      } else if (baseRefineCandidate?.targetNodeIds?.length) {
+        rawNodeIds = baseRefineCandidate.targetNodeIds
+      } else if (baseRefineCandidate?.targetNodeId) {
+        rawNodeIds = [baseRefineCandidate.targetNodeId]
+      } else {
+        throw new UiDesignValidationError('局部优化模式必须指定至少 1 个目标节点 (targetNodeId / targetNodeIds)')
+      }
+      try {
+        locatedRegion = locateTargetRegion(targetArtboard!, rawNodeIds)
+      } catch (error) {
+        if (error instanceof UiDesignRegionConflictError) {
+          throw new UiDesignServiceError(404, error.message, error.code)
+        }
+        throw error
+      }
     }
 
     const { style, styleRef } = input.styleId !== undefined
@@ -921,9 +974,12 @@ export class UiDesignService {
     const resolvedRequired = resolveBoundAssets(requiredAssetRefs, true)
     const resolvedReference = resolveBoundAssets(referenceAssetRefs, false)
 
-    const assessment = shouldUseMultiPageBatch(prompt, mode)
+    const assessment = mode === 'refine-node'
+      ? { multiPage: false, estimatedCount: 1, reason: 'local-refine' }
+      : shouldUseMultiPageBatch(prompt, mode)
     const remainingRoom = Math.max(0, UI_MAX_ARTBOARDS - current.artboards.length)
-    const useBatch = assessment.multiPage
+    const useBatch = mode !== 'refine-node'
+      && assessment.multiPage
       && typeof this.model.planDesignScreens === 'function'
       && remainingRoom >= 2
 
@@ -941,7 +997,10 @@ export class UiDesignService {
       requiredAssets: requiredAssetRefs,
       referenceAssets: referenceAssetRefs,
       status: 'running',
-      strategy: useBatch ? 'multi-batch' : 'single',
+      strategy: mode === 'refine-node' ? 'refine-node' : (useBatch ? 'multi-batch' : 'single'),
+      ...(targetArtboard ? { targetArtboardId: targetArtboard.id } : {}),
+      ...(locatedRegion ? { targetNodeIds: locatedRegion.orderedNodeIds } : {}),
+      ...(baseRefineCandidate ? { baseCandidateId: baseRefineCandidate.id } : {}),
       startedAt,
     }
     const nextJobs = [job, ...current.jobs].slice(0, UI_MAX_JOBS)
@@ -960,6 +1019,113 @@ export class UiDesignService {
 
     const controller = new AbortController()
     const promise = (async () => {
+      if (mode === 'refine-node') {
+        const board = targetArtboard!
+        const region = locatedRegion!
+        try {
+          const priorHistory: UiRefinementTurn[] = baseRefineCandidate
+            ? (baseRefineCandidate.refinementHistory?.length
+              ? baseRefineCandidate.refinementHistory
+              : [{ prompt: baseRefineCandidate.prompt, at: baseRefineCandidate.createdAt }])
+            : []
+          const effectiveTargetNodes = baseRefineCandidate?.refinedNodes?.length
+            ? structuredClone(baseRefineCandidate.refinedNodes)
+            : region.targetNodes
+
+          const output = await this.model.refineDesignRegion!({
+            resourceId: `${documentId}:${jobId}:refine:${region.orderedNodeIds[0]}`,
+            revision: queued.version,
+            modelId,
+            prompt,
+            artboard: {
+              id: board.id,
+              name: board.name,
+              width: board.width,
+              height: board.height,
+              devicePreset: board.devicePreset,
+              backgroundToken: board.backgroundToken,
+            },
+            ancestorPath: region.ancestorPath,
+            siblings: region.siblings,
+            targetNodes: effectiveTargetNodes,
+            isMultiSelect: region.orderedNodeIds.length > 1,
+            parentDepth: region.parentDepth,
+            nonTargetNodeCount: region.nonTargetNodeCount,
+            nonTargetNodeIds: [...region.nonTargetNodeIds],
+            remainingNodeBudget: region.remainingNodeBudget,
+            remainingDepthBudget: region.remainingDepthBudget,
+            ...(priorHistory.length ? { refinementHistory: priorHistory } : {}),
+            style,
+            styleVersion,
+            requiredAssets: resolvedRequired,
+            referenceAssets: resolvedReference,
+            catalog,
+          }, { token, root: this.root, signal: controller.signal })
+
+          const syntheticBoard: UiArtboard = {
+            ...board,
+            children: output.nodes,
+          }
+          const compliance = evaluateCompliance([syntheticBoard], style.id, requiredAssetRefs, referenceAssetRefs, catalog)
+          const candidateId = randomUUID()
+          const finishedAt = nowIso()
+          const nextHistory: UiRefinementTurn[] = [
+            ...priorHistory,
+            { prompt, at: finishedAt, ...(output.summary ? { summary: output.summary } : {}) },
+          ]
+          const candidate: UiDesignCandidate = {
+            id: candidateId,
+            jobId,
+            mode: 'refine-node',
+            targetArtboardId: board.id,
+            targetNodeId: region.orderedNodeIds[0],
+            targetNodeIds: region.orderedNodeIds,
+            ...(region.parentNodeId ? { targetParentNodeId: region.parentNodeId } : {}),
+            targetNodeLabel: region.targetLabel,
+            targetFingerprint: baseRefineCandidate?.targetFingerprint ?? region.targetFingerprint,
+            refinedNodes: output.nodes,
+            refinementHistory: nextHistory,
+            ...(baseRefineCandidate ? { parentCandidateId: baseRefineCandidate.id } : {}),
+            baseDocumentVersion: expectedVersion,
+            prompt,
+            styleRef,
+            requiredAssets: requiredAssetRefs,
+            referenceAssets: referenceAssetRefs,
+            artboards: [],
+            compliance,
+            status: 'pending',
+            createdAt: finishedAt,
+          }
+          await this.updateDocumentWithRetry(ownerId, documentId, latest => ({
+            ...latest,
+            candidates: [
+              candidate,
+              ...latest.candidates.map(existing => baseRefineCandidate && existing.id === baseRefineCandidate.id && existing.status === 'pending'
+                ? { ...existing, status: 'discarded' as const, resolvedAt: finishedAt }
+                : existing),
+            ].slice(0, UI_MAX_CANDIDATES),
+            jobs: latest.jobs.map(item => item.id === jobId
+              ? { ...item, status: 'completed', endedAt: finishedAt, candidateId, agentRunId: output.agentRunId }
+              : item),
+            updatedAt: finishedAt,
+          }))
+        } catch (error) {
+          const finishedAt = nowIso()
+          const message = error instanceof Error ? error.message : 'AI 局部区域优化失败'
+          await this.updateDocumentWithRetry(ownerId, documentId, latest => ({
+            ...latest,
+            jobs: latest.jobs.map(item => item.id === jobId
+              ? { ...item, status: controller.signal.aborted ? 'cancelled' : 'failed', endedAt: finishedAt, error: message }
+              : item),
+            updatedAt: finishedAt,
+          })).catch(() => {})
+        } finally {
+          if (this.runningDocJobs.get(documentId)?.jobId === jobId) {
+            this.runningDocJobs.delete(documentId)
+          }
+        }
+        return
+      }
       if (useBatch) {
         await this.executeMultiBatchGeneration({
           ownerId,
@@ -1557,9 +1723,15 @@ export class UiDesignService {
   }
 
   async resolveCandidate(ownerId: number, documentId: string, candidateId: string, body: unknown): Promise<UiDesignDocument> {
-    const input = requireRecord(body, '处理设计候选', ['version', 'action', 'adoptStyle'])
+    const input = requireRecord(body, '处理设计候选', ['version', 'action', 'adoptStyle', 'conflictStrategy'])
     const expectedVersion = requireExpectedVersion(input.version)
     if (input.action !== 'adopt' && input.action !== 'discard') throw new UiDesignValidationError('action 必须为 adopt 或 discard')
+    const rawStrategy = input.conflictStrategy === undefined ? 'strict' : input.conflictStrategy
+    if (rawStrategy !== 'strict' && rawStrategy !== 'force-replace' && rawStrategy !== 'insert-as-new') {
+      throw new UiDesignValidationError('conflictStrategy 必须为 strict、force-replace 或 insert-as-new')
+    }
+    const conflictStrategy: UiRefineConflictStrategy = rawStrategy
+
     const current = await this.getDocument(ownerId, documentId)
     const candidate = current.candidates.find(item => item.id === candidateId)
     if (!candidate) throw new UiDesignServiceError(404, '候选设计稿不存在')
@@ -1567,8 +1739,14 @@ export class UiDesignService {
     if (candidate.inProgress || current.jobs.some(j => j.id === candidate.jobId && j.status === 'running')) {
       throw new UiDesignServiceError(409, '批量生成任务仍在执行中，请等待完成或先取消后再处理候选稿')
     }
-    if (input.action === 'adopt' && candidate.artboards.length === 0) {
-      throw new UiDesignServiceError(400, '当前候选设计稿没有已完成的画板可供采纳')
+    const isLocalRefine = candidate.mode === 'refine-node'
+    if (input.action === 'adopt') {
+      if (isLocalRefine && (!candidate.refinedNodes || candidate.refinedNodes.length === 0)) {
+        throw new UiDesignServiceError(400, '当前局部优化候选不包含可应用的节点')
+      }
+      if (!isLocalRefine && candidate.artboards.length === 0) {
+        throw new UiDesignServiceError(400, '当前候选设计稿没有已完成的画板可供采纳')
+      }
     }
 
     const now = nowIso()
@@ -1584,7 +1762,30 @@ export class UiDesignService {
     }
 
     let nextArtboards: UiArtboard[]
-    if (candidate.mode === 'regenerate-artboard' && candidate.targetArtboardId && current.artboards.some(b => b.id === candidate.targetArtboardId)) {
+    if (isLocalRefine) {
+      const targetBoard = current.artboards.find(board => board.id === candidate.targetArtboardId)
+      if (!targetBoard) {
+        throw new UiDesignServiceError(409, '原目标画板已被删除，无法应用局部优化结果', 'TARGET_ARTBOARD_MISSING')
+      }
+      const targetNodeIds = candidate.targetNodeIds?.length
+        ? candidate.targetNodeIds
+        : (candidate.targetNodeId ? [candidate.targetNodeId] : [])
+      try {
+        const merged = applyRefinedRegionToArtboard(targetBoard, {
+          targetNodeIds,
+          targetParentNodeId: candidate.targetParentNodeId,
+          expectedFingerprint: candidate.targetFingerprint,
+          refinedNodes: candidate.refinedNodes!,
+          conflictStrategy,
+        })
+        nextArtboards = current.artboards.map(board => board.id === targetBoard.id ? merged.artboard : board)
+      } catch (error) {
+        if (error instanceof UiDesignRegionConflictError) {
+          throw new UiDesignServiceError(409, error.message, error.code)
+        }
+        throw error
+      }
+    } else if (candidate.mode === 'regenerate-artboard' && candidate.targetArtboardId && current.artboards.some(b => b.id === candidate.targetArtboardId)) {
       const replacement = candidate.artboards[0]
       nextArtboards = current.artboards.map(board => board.id === candidate.targetArtboardId
         ? { ...structuredClone(replacement), id: board.id, x: board.x, y: board.y }
@@ -1597,7 +1798,9 @@ export class UiDesignService {
       nextArtboards = [...current.artboards, ...appended]
     }
 
-    const nextStyleRef = input.adoptStyle === false ? current.styleRef : { ...candidate.styleRef }
+    const nextStyleRef = isLocalRefine
+      ? (input.adoptStyle === true ? { ...candidate.styleRef } : current.styleRef)
+      : (input.adoptStyle === false ? current.styleRef : { ...candidate.styleRef })
     const updated: UiDesignDocument = {
       ...current,
       styleRef: nextStyleRef,
