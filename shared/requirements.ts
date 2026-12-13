@@ -165,6 +165,74 @@ export interface RequirementStageState {
   prdRevisionId?: string
   prdClarificationJobId?: string
 }
+export interface RequirementDocCommentAnchor {
+  kind: 'prd' | 'requirement' | 'spec-item' | 'ui-link'
+  requirementId?: string
+  itemId?: string
+  label: string
+}
+export interface RequirementDocCommentReply {
+  id: string
+  authorLogin: string
+  body: string
+  createdAt: string
+}
+export interface RequirementDocComment {
+  id: string
+  anchor: RequirementDocCommentAnchor
+  authorLogin: string
+  body: string
+  status: 'open' | 'resolved'
+  replies: RequirementDocCommentReply[]
+  createdAt: string
+  updatedAt: string
+  resolvedAt?: string
+}
+export interface RequirementUiDesignLink {
+  id: string
+  requirementId: string
+  documentId: string
+  artboardId: string
+  snapshotId?: string
+  snapshotVersionNumber?: number
+  pinnedNodeIds?: string[]
+  caption?: string
+  linkedAt: string
+}
+export interface RequirementUiDesignPreviewItem {
+  link: RequirementUiDesignLink
+  available: boolean
+  unavailableReason?: string
+  documentTitle?: string
+  artboard?: import('./ui-design.js').UiArtboard
+  style?: import('./ui-design.js').UiStyle
+  styleVersion?: import('./ui-design.js').UiStyleVersion
+  assets?: import('./ui-design.js').UiAsset[]
+  hasNewerSnapshot?: boolean
+  latestSnapshotId?: string
+  latestSnapshotVersionNumber?: number
+  latestSnapshotLabel?: string
+}
+export interface RequirementPrdRefinementTurn {
+  instruction: string
+  at: string
+  summary?: string
+}
+export interface RequirementPrdRefinementCandidate {
+  id: string
+  targetRequirementId: string
+  targetTitle: string
+  targetFingerprint: string
+  instruction: string
+  summary?: string
+  refinedRequirement: PrdRequirement
+  history: RequirementPrdRefinementTurn[]
+  commentIds?: string[]
+  parentCandidateId?: string
+  status: 'pending' | 'adopted' | 'discarded'
+  createdAt: string
+  resolvedAt?: string
+}
 export interface RequirementRevision {
   id: string
   createdAt: string
@@ -179,6 +247,9 @@ export interface RequirementRevision {
   validation?: { at: string; errors: string[] }
   existingPages?: { blockId: string; viewId?: string; path: string; capturedAt: string; fingerprint: string; image: RequirementSource; structure: string }[]
   capturePlan?: RequirementCapturePlan
+  comments?: RequirementDocComment[]
+  uiDesignLinks?: RequirementUiDesignLink[]
+  prdRefinements?: RequirementPrdRefinementCandidate[]
 }
 export type RequirementJobStage = 'analyze' | 'prd' | 'design' | 'validate' | 'reconstruct' | 'business-review'
 export interface RequirementJob {
@@ -287,6 +358,21 @@ export interface RequirementTracePage {
 }
 export const requirementReplyPageSize = 4000
 export interface RequirementReplyPage { text: string; nextOffset?: number }
+export type RequirementContextSourceKind = 'requirement-prd' | 'ui-design' | 'testing-package'
+export interface RequirementContextCatalogItem {
+  kind: RequirementContextSourceKind
+  id: string
+  title: string
+  subtitle: string
+  updatedAt: string
+  revisionId?: string
+  snapshotId?: string
+}
+export interface RequirementContextCatalog {
+  requirementPrds: RequirementContextCatalogItem[]
+  uiDesigns: RequirementContextCatalogItem[]
+  testingPackages: RequirementContextCatalogItem[]
+}
 export interface RequirementModelResult {
   businessReview?: BusinessReview
   evidence?: RequirementProject['evidence']
@@ -312,8 +398,29 @@ export interface RequirementDesignAdjustment {
   instruction: string
   validationFeedback?: RequirementDesignValidationFeedback
 }
+export interface RequirementPrdLocalRefineInput {
+  project: RequirementProject
+  revision: RequirementRevision
+  targetRequirement: PrdRequirement
+  targetIndex: number
+  blockTitle: string
+  moduleName: string
+  instruction: string
+  comments?: RequirementDocComment[]
+  history?: RequirementPrdRefinementTurn[]
+  existingCodes: string[]
+}
+export interface RequirementPrdLocalRefineOutput {
+  requirement: PrdRequirement
+  summary?: string
+}
 export interface RequirementModel {
   prepareBusinessReview?(project: RequirementProject, context: Parameters<RequirementModel['generate']>[2]): Promise<BusinessReview>
+  refinePrdRequirement?(input: RequirementPrdLocalRefineInput, context: {
+    root: string
+    token: string
+    signal: AbortSignal
+  }): Promise<RequirementPrdLocalRefineOutput>
   generate(stage: 'analyze' | 'prd' | 'design', project: RequirementProject, context: {
     root: string
     token: string

@@ -1,5 +1,27 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { RequirementDesignAdjustment, RequirementDesignValidationFeedback, RequirementJobStage, RequirementLoginControls, RequirementModel, RequirementProject, RequirementRepository, RequirementRevision } from '../../shared/requirements.js'
+import type {
+  RequirementContextCatalog,
+  RequirementContextCatalogItem,
+  RequirementContextSourceKind,
+  RequirementDesignAdjustment,
+  RequirementDesignValidationFeedback,
+  RequirementDocComment,
+  RequirementDocCommentAnchor,
+  RequirementJobStage,
+  RequirementLoginControls,
+  RequirementModel,
+  RequirementPrdRefinementCandidate,
+  RequirementPrdRefinementTurn,
+  RequirementProject,
+  RequirementRepository,
+  RequirementRevision,
+  RequirementUiDesignLink,
+  RequirementUiDesignPreviewItem,
+  StructuredPrd,
+} from '../../shared/requirements.js'
+import type { TestingRepository } from '../../shared/testing.js'
+import type { UiDesignRepository } from '../../shared/ui-design.js'
+import { buildRequirementPrdContext, buildTestingPackageContext, buildUiDesignContext } from './context-import.js'
 import { prototypeScreens } from '../../shared/requirement-prototypes.js'
 import { readBusinessReview } from '../../shared/business-review.js'
 import { jsonDigest } from '../storage/json-digest.js'
@@ -9,20 +31,21 @@ import { CopilotRequirementModel, requirementAgentFingerprint } from './model.js
 import { AgentBoundaryError } from '../agents/runtime.js'
 import { RequirementConflictError } from './repository.js'
 import { readSourceFile, SOURCE_MAX_BYTES, storeSourceFile, validateSourceFile, validateSourceUrl } from './sources.js'
-import { validateEvidence, validatePrd, validateQuestions, validateScreens, validateSourceAnchors } from './validation.js'
+import { analysisLimits, RequirementOutputError, validateEvidence, validatePrd, validateQuestions, validateScreens, validateSourceAnchors } from './validation.js'
 import { RequirementDiagnosticError, requirementDiagnostic, type RequirementFailurePhase } from './diagnostics.js'
 import { createCodeSnapshot } from './code-snapshot.js'
 import { loadRemoteCode, RemoteCodeError, remoteCodeSnapshotLimits, validateRemoteCodeInput } from './remote-code.js'
 import { requirementPreviewEntry, requirementPreviewOrigin } from '../../shared/requirement-preview.js'
-import { captureFingerprintMatches, scopeFingerprint, validateScopeCheckpoint } from './capture-plan.js'
+import { captureFingerprint, captureFingerprintMatches, scopeFingerprint, validateScopeCheckpoint } from './capture-plan.js'
 import { renderSourceReconstruction, sourceReconstructionInput } from './source-reconstruction.js'
 import { validatePrototypeDesign } from './prototype-design.js'
 import { requirementAnalysisCurrent, requirementAnalysisSignature, requirementPrdClarification, requirementPrdCurrent, requirementPrdSignature } from '../../shared/requirement-progress.js'
 import { prototypeConversationKey } from './prototype-adjustment.js'
 import { backendOnlyInputs, currentRepositorySources, isRepositoryRole } from '../../shared/code-repositories.js'
+import { collectOtherPrdCodes } from './prd-local-refine.js'
 
 export class RequirementServiceError extends Error {
-  constructor(readonly statusCode: number, message: string) { super(message) }
+  constructor(readonly statusCode: number, message: string, readonly code?: string) { super(message) }
 }
 export function requirementObject(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Object.keys(value).some(key => !keys.includes(key))) throw new RequirementServiceError(400, 'Invalid request fields')
@@ -44,7 +67,7 @@ function remoteCodeConfig(value: unknown) {
   catch { throw new RequirementServiceError(400, '请输入 GitHub HTTPS 或 code.sunmi.com 仓库地址，以及有效分支和相对模块目录') }
 }
 function roleFor(value: unknown) {
-  if (value !== undefined && !isRepositoryRole(value)) throw new RequirementServiceError(400, '请选择前端或后端仓库')
+  if (value !== undefined && !isRepositoryRole(value)) throw new RequirementServiceError(400, '请选择前端、后端或全栈仓库')
   return value
 }
 function staticValidationError(error: string): string {
@@ -59,6 +82,8 @@ export interface RequirementServiceOptions {
   availableModels?: typeof availableModels
   validatePrototype?: typeof validatePrototypeRevision
   exportRevision?: typeof exportRequirementRevision
+  uiDesign?: UiDesignRepository
+  testing?: Pick<TestingRepository, 'list' | 'get'>
 }
 
 export class RequirementService {
@@ -158,8 +183,9 @@ export class RequirementService {
     const project: RequirementProject = { schemaVersion: 1, id: randomUUID(), ownerId, version: 1, title, description, modelId, createdAt: at, updatedAt: at, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], revisions: [], jobs: [], events: [] }
     if (body.remoteCodeConfig !== undefined) project.remoteCodeConfig = remoteCodeConfig(body.remoteCodeConfig)
     if (body.repositories !== undefined) {
-      const configs = requirementObject(body.repositories, ['frontend', 'backend'])
+      const configs = requirementObject(body.repositories, ['frontend', 'backend', 'fullstack'])
       if (project.remoteCodeConfig || !Object.keys(configs).length) throw new RequirementServiceError(400, '仓库配置不明确')
+      if (configs.fullstack && (configs.frontend || configs.backend)) throw new RequirementServiceError(400, '全栈单仓与前后端分仓不可同时配置')
       project.repositories = Object.fromEntries(Object.entries(configs).map(([role, config]) => [role, remoteCodeConfig(config)]))
     }
     await this.repository.create(project)
@@ -169,7 +195,7 @@ export class RequirementService {
     const body = requirementObject(value, ['expectedVersion', 'url'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
     if (!Array.isArray(files) || files.length > 7 || (!files.length && body.url === undefined) || (files.length && body.url !== undefined)) throw new RequirementServiceError(400, 'Supply files or one URL')
-    if (project.sources.length + (files.length || 1) > 100) throw new RequirementServiceError(400, 'Source count exceeds 100')
+    if (project.sources.length + (files.length || 1) > analysisLimits.sources) throw new RequirementServiceError(400, `Source count exceeds ${analysisLimits.sources}`)
     let bytes = project.sources.reduce((total, source) => total + source.sizeBytes, 0)
     for (const file of files) {
       requirementObject(file, ['name', 'buffer'])
@@ -190,6 +216,99 @@ export class RequirementService {
     this.invalidate(project)
     return this.save(project)
   }
+  async listContextCatalog(ownerId: number, currentProjectId: string): Promise<RequirementContextCatalog> {
+    await this.detail(ownerId, currentProjectId)
+    const [reqProjects, uiDocs, testPackages, testProjects] = await Promise.all([
+      this.repository.list(ownerId).catch(() => [] as RequirementProject[]),
+      this.options.uiDesign ? this.options.uiDesign.listDocuments(ownerId).catch(() => []) : Promise.resolve([]),
+      this.options.testing ? this.options.testing.list('package', ownerId).catch(() => []) : Promise.resolve([]),
+      this.options.testing ? this.options.testing.list('project', ownerId).catch(() => []) : Promise.resolve([]),
+    ])
+
+    const requirementPrds: RequirementContextCatalogItem[] = []
+    for (const item of reqProjects) {
+      if (item.id === currentProjectId) continue
+      const confirmed = [...item.revisions].reverse().find(rev => !!rev.confirmedAt)
+      if (!confirmed) continue
+      const revNumber = item.revisions.findIndex(r => r.id === confirmed.id) + 1
+      requirementPrds.push({
+        kind: 'requirement-prd',
+        id: item.id,
+        revisionId: confirmed.id,
+        title: `${item.title} · R${revNumber}`,
+        subtitle: `${confirmed.prd.requirements.length} 项功能 · ${confirmed.prd.title}`,
+        updatedAt: confirmed.confirmedAt ?? item.updatedAt,
+      })
+    }
+
+    const uiDesigns: RequirementContextCatalogItem[] = uiDocs
+      .filter(doc => doc.status === 'active')
+      .map(doc => {
+        const latestSnap = doc.snapshots.at(-1)
+        return {
+          kind: 'ui-design' as const,
+          id: doc.id,
+          ...(latestSnap ? { snapshotId: latestSnap.snapshotId } : {}),
+          title: doc.title,
+          subtitle: `${doc.artboards.length} 屏画板${latestSnap ? ` · 最新快照 v${latestSnap.versionNumber}` : ' · 实时草稿'}`,
+          updatedAt: doc.updatedAt,
+        }
+      })
+
+    const planningTitles = new Map(testProjects.map(p => [p.id, p.input.title]))
+    const testingPackages: RequirementContextCatalogItem[] = testPackages.map(pkg => ({
+      kind: 'testing-package' as const,
+      id: pkg.id,
+      title: `${planningTitles.get(pkg.projectId) ?? '用例规划'} · v${pkg.revision}`,
+      subtitle: `${pkg.cases.length} 条已发布用例 · ${pkg.baseline.length} 项验收基线`,
+      updatedAt: pkg.createdAt,
+    }))
+
+    return { requirementPrds, uiDesigns, testingPackages }
+  }
+  async importContextSource(ownerId: number, id: string, value: unknown): Promise<RequirementProject> {
+    const body = requirementObject(value, ['expectedVersion', 'kind', 'targetId', 'revisionId', 'snapshotId'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    if (project.sources.length >= analysisLimits.sources || project.events.length >= 10000) throw new RequirementServiceError(400, 'Project source or event limit reached')
+    const kind = String(body.kind) as RequirementContextSourceKind
+    if (!['requirement-prd', 'ui-design', 'testing-package'].includes(kind)) throw new RequirementServiceError(400, '无效的站内上下文类型')
+    const targetId = requirementText(body.targetId, 120)
+
+    let artifact: { filename: string; buffer: Buffer }
+    if (kind === 'requirement-prd') {
+      if (targetId === id) throw new RequirementServiceError(400, '不能将当前需求项目自身导入为外部上下文')
+      const sourceProject = await this.repository.get(targetId, ownerId)
+      if (!sourceProject || sourceProject.ownerId !== ownerId) throw new RequirementServiceError(404, '目标需求项目不存在或无权访问')
+      const requestedRevId = body.revisionId !== undefined ? requirementText(body.revisionId, 80) : undefined
+      const rev = requestedRevId
+        ? sourceProject.revisions.find(r => r.id === requestedRevId && !!r.confirmedAt)
+        : [...sourceProject.revisions].reverse().find(r => !!r.confirmedAt)
+      if (!rev) throw new RequirementServiceError(400, '仅支持导入已确认 PRD 的修订')
+      artifact = buildRequirementPrdContext(sourceProject, rev)
+    } else if (kind === 'ui-design') {
+      if (!this.options.uiDesign) throw new RequirementServiceError(503, 'UI 设计工作室存储不可用')
+      const doc = await this.options.uiDesign.getDocument(targetId, ownerId)
+      if (!doc || doc.ownerId !== ownerId) throw new RequirementServiceError(404, '目标 UI 设计稿不存在或无权访问')
+      const snapshotId = body.snapshotId !== undefined && String(body.snapshotId).trim() ? requirementText(body.snapshotId, 80) : undefined
+      if (snapshotId && !doc.snapshots.some(s => s.snapshotId === snapshotId)) throw new RequirementServiceError(404, '指定 UI 设计快照不存在')
+      const style = await this.options.uiDesign.getStyle(doc.styleRef.styleId, ownerId).catch(() => undefined)
+      const styleVersion = style?.versions.find(v => v.versionId === doc.styleRef.styleVersionId) ?? style?.versions.at(-1)
+      artifact = buildUiDesignContext(doc, { snapshotId, styleVersion })
+    } else {
+      if (!this.options.testing) throw new RequirementServiceError(503, '用例规划存储不可用')
+      const pkg = await this.options.testing.get('package', targetId, ownerId)
+      if (!pkg) throw new RequirementServiceError(404, '目标用例包不存在或无权访问')
+      const planningProject = await this.options.testing.get('project', pkg.projectId, ownerId).catch(() => undefined)
+      artifact = buildTestingPackageContext(pkg, planningProject?.input.title)
+    }
+
+    const totalBytes = project.sources.reduce((sum, item) => sum + item.sizeBytes, 0) + artifact.buffer.length
+    if (totalBytes > 30 * 1024 * 1024 || artifact.buffer.length > SOURCE_MAX_BYTES) throw new RequirementServiceError(400, 'Sources exceed 30 MiB')
+    const source = await storeSourceFile(this.root, ownerId, id, artifact.filename, artifact.buffer)
+    project.sources.push(source)
+    this.invalidate(project)
+    return this.save(project)
+  }
   async configureRepository(ownerId: number, id: string, value: unknown) {
     const body = requirementObject(value, ['expectedVersion', 'repository', 'branch', 'directory', 'role'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
@@ -197,7 +316,10 @@ export class RequirementService {
     const target = roleFor(role), config = remoteCodeConfig(settings)
     if (target) {
       const previous = currentRepositorySources(project.sources, project.repositories)
-      ;(project.repositories ??= {})[target] = config
+      const repos = (project.repositories ??= {})
+      if (target === 'fullstack') { delete repos.frontend; delete repos.backend }
+      else delete repos.fullstack
+      repos[target] = config
       const next = currentRepositorySources(project.sources, project.repositories)
       if (next.length !== previous.length || next.some((source, index) => source.id !== previous[index].id)) this.invalidate(project)
     }
@@ -264,7 +386,7 @@ export class RequirementService {
     let buffer: Buffer
     try { buffer = createCodeSnapshot(body.files) }
     catch { throw new RequirementServiceError(400, 'Invalid or unsafe code snapshot') }
-    if (project.sources.length >= 100 || buffer.length > SOURCE_MAX_BYTES || project.sources.reduce((total, source) => total + source.sizeBytes, buffer.length) > 30 * 1024 * 1024) throw new RequirementServiceError(400, 'Source count or byte limit exceeded')
+    if (project.sources.length >= analysisLimits.sources || buffer.length > SOURCE_MAX_BYTES || project.sources.reduce((total, source) => total + source.sizeBytes, buffer.length) > 30 * 1024 * 1024) throw new RequirementServiceError(400, 'Source count or byte limit exceeded')
     if (project.events.length >= 10000) conflict('Project event limit reached')
     const source = await storeSourceFile(this.root, ownerId, id, 'existing-project-code.md', buffer)
     project.sources.push(source)
@@ -274,7 +396,7 @@ export class RequirementService {
   async addRemoteCodeSnapshot(ownerId: number, id: string, value: unknown, signal?: AbortSignal) {
     const body = requirementObject(value, ['expectedVersion', 'repository', 'branch', 'directory', 'role'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
-    if (project.sources.length >= 100 || project.events.length >= 10000) throw new RequirementServiceError(400, 'Project source or event limit reached')
+    if (project.sources.length >= analysisLimits.sources || project.events.length >= 10000) throw new RequirementServiceError(400, 'Project source or event limit reached')
     const { expectedVersion: _expectedVersion, role, ...reference } = body
     const target = roleFor(role)
     const input = remoteCodeConfig(reference)
@@ -289,8 +411,12 @@ export class RequirementService {
     const current = await this.editable(ownerId, id, body.expectedVersion)
     if (current.sources.reduce((total, source) => total + source.sizeBytes, snapshot.length) > 30 * 1024 * 1024) throw new RequirementServiceError(400, 'Source byte limit exceeded')
     const source = await storeSourceFile(this.root, ownerId, id, 'existing-project-code.md', snapshot)
-    if (target) (current.repositories ??= {})[target] = input
-    else current.remoteCodeConfig = input
+    if (target) {
+      const repos = (current.repositories ??= {})
+      if (target === 'fullstack') { delete repos.frontend; delete repos.backend }
+      else delete repos.fullstack
+      repos[target] = input
+    } else current.remoteCodeConfig = input
     current.sources.push({ ...source, ...(target ? { repositoryRole: target } : {}), remoteCode: { ...input, commit: remote.commit } })
     this.invalidate(current)
     return this.save(current)
@@ -298,7 +424,7 @@ export class RequirementService {
   async answers(ownerId: number, id: string, value: unknown) {
     const body = requirementObject(value, ['expectedVersion', 'answers'])
     const project = await this.editable(ownerId, id, body.expectedVersion)
-    if (!Array.isArray(body.answers) || !body.answers.length || body.answers.length > 9) throw new RequirementServiceError(400, 'Supply 1 to 9 answers')
+    if (!Array.isArray(body.answers) || !body.answers.length || body.answers.length > analysisLimits.questions) throw new RequirementServiceError(400, `Supply 1 to ${analysisLimits.questions} answers`)
     const pending = this.unresolved(project), seen = new Set<string>()
     const decisions = body.answers.map(item => {
       const answer = requirementObject(item, ['questionId', 'answer'])
@@ -323,17 +449,446 @@ export class RequirementService {
     project.status = this.unresolved(project).length ? 'needs_input' : 'draft'
     return this.save(project)
   }
+  private preserveCaptureBaseline(project: RequirementProject, revision: RequirementRevision, nextPrd: StructuredPrd): Pick<RequirementRevision, 'capturePlan' | 'existingPages'> {
+    if (!revision.capturePlan) return {}
+    const plan = revision.capturePlan
+    if (nextPrd.blocks.length !== plan.blocks.length || !nextPrd.blocks.every(block => plan.blocks.some(entry => entry.blockId === block.id))) {
+      return {}
+    }
+    const nextFp = captureFingerprint(project, nextPrd, plan.blocks)
+    return {
+      capturePlan: { ...structuredClone(plan), fingerprint: nextFp },
+      ...(revision.existingPages ? { existingPages: revision.existingPages.map(page => ({ ...structuredClone(page), fingerprint: nextFp })) } : {}),
+    }
+  }
   async editPrd(ownerId: number, id: string, value: unknown) {
-    const body = requirementObject(value, ['expectedVersion', 'prd'])
+    const body = requirementObject(value, ['expectedVersion', 'prd', 'editMode'])
+    const editMode = body.editMode === undefined ? 'new-revision' : body.editMode
+    if (editMode !== 'in-place' && editMode !== 'new-revision') throw new RequirementServiceError(400, 'Invalid editMode')
     const project = await this.editable(ownerId, id, body.expectedVersion)
     const revision = project.revisions.at(-1)
     if (!revision || revision.confirmedAt || !this.analyzed(project) || this.unresolved(project).length) conflict('An unconfirmed analyzed PRD is required')
-    let prd
-    try { prd = validatePrd(body.prd, project.sources.map(source => source.id)) } catch { throw new RequirementServiceError(400, 'Invalid structured PRD') }
+    let prd: StructuredPrd
+    try { prd = validatePrd(body.prd, project.sources.map(source => source.id)) }
+    catch (error) {
+      if (error instanceof RequirementOutputError) {
+        const detail = error.context ? `${error.rule}：${error.context}` : error.rule
+        throw new RequirementServiceError(400, detail)
+      }
+      throw new RequirementServiceError(400, 'Invalid structured PRD')
+    }
     if (revision.prd.templateVersion === 2 && prd.templateVersion !== 2) throw new RequirementServiceError(400, '双模板 PRD 不能移除 templateVersion 或降级为旧格式')
-    this.appendRevision(project, { id: randomUUID(), createdAt: now(), prd, screens: [] })
+    const baseline = this.preserveCaptureBaseline(project, revision, prd)
+    const validReqIds = new Set(prd.requirements.map(req => req.id))
+    const preservedLinks = revision.uiDesignLinks?.filter(link => validReqIds.has(link.requirementId))
+    if (editMode === 'in-place') {
+      revision.prd = prd
+      revision.screens = []
+      delete revision.prototypes
+      delete revision.screenshots
+      delete revision.validation
+      delete revision.businessReview
+      if (baseline.capturePlan) revision.capturePlan = baseline.capturePlan
+      else delete revision.capturePlan
+      if (baseline.existingPages) revision.existingPages = baseline.existingPages
+      else delete revision.existingPages
+      if (preservedLinks?.length) revision.uiDesignLinks = preservedLinks
+      else delete revision.uiDesignLinks
+      if (project.stageState?.analysisFingerprint) {
+        project.stageState = {
+          ...project.stageState,
+          prdRevisionId: revision.id,
+          prdInputFingerprint: requirementPrdSignature(project),
+        }
+        delete project.stageState.prdClarificationJobId
+      }
+      this.event(project, `prd:edited:${revision.id}`)
+    } else {
+      this.appendRevision(project, {
+        id: randomUUID(),
+        createdAt: now(),
+        prd,
+        screens: [],
+        ...baseline,
+        ...(preservedLinks?.length ? { uiDesignLinks: preservedLinks.map(link => ({ ...structuredClone(link), id: randomUUID() })) } : {}),
+      })
+    }
     project.status = 'prd_review'
     return this.save(project)
+  }
+  async forkDraftRevision(ownerId: number, id: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = project.revisions.at(-1)
+    if (!revision) conflict('A PRD revision is required')
+    if (!revision.confirmedAt) conflict('当前修订已处于可编辑草稿状态，可直接在线编辑')
+    if (!this.analyzed(project) || this.unresolved(project).length) conflict('请先完成当前资料分析并回答待补充问题')
+    const prd = structuredClone(revision.prd)
+    const baseline = this.preserveCaptureBaseline(project, revision, prd)
+    const clonedLinks = revision.uiDesignLinks?.length
+      ? revision.uiDesignLinks.map(link => ({ ...structuredClone(link), id: randomUUID() }))
+      : undefined
+    this.appendRevision(project, {
+      id: randomUUID(),
+      createdAt: now(),
+      prd,
+      screens: [],
+      ...baseline,
+      ...(clonedLinks ? { uiDesignLinks: clonedLinks } : {}),
+    })
+    project.status = 'prd_review'
+    this.event(project, '已基于已确认修订派生可编辑草稿修订')
+    return this.save(project)
+  }
+  async refinePrdRequirement(ownerId: number, id: string, value: unknown, token: string, signal: AbortSignal) {
+    const body = requirementObject(value, ['expectedVersion', 'requirementId', 'instruction', 'commentIds', 'baseCandidateId'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = project.revisions.at(-1)
+    if (!revision || revision.confirmedAt || !this.analyzed(project) || this.unresolved(project).length) {
+      conflict('局部 AI 改写仅支持未确认的当前草稿 PRD；若修订已确认，请先派生可编辑修订')
+    }
+    if (!this.model.refinePrdRequirement) throw new RequirementServiceError(503, '当前模型适配器不支持局部 PRD 改写')
+    const requirementId = requirementText(body.requirementId, 80)
+    const targetIndex = revision.prd.requirements.findIndex(req => req.id === requirementId)
+    if (targetIndex < 0) throw new RequirementServiceError(404, '目标功能需求不存在')
+    const currentReq = revision.prd.requirements[targetIndex]
+    const instruction = requirementText(body.instruction, 4000)
+
+    let baseCandidate: RequirementPrdRefinementCandidate | undefined
+    if (body.baseCandidateId !== undefined) {
+      const baseId = requirementText(body.baseCandidateId, 80)
+      baseCandidate = revision.prdRefinements?.find(c => c.id === baseId && c.status === 'pending' && c.targetRequirementId === requirementId)
+      if (!baseCandidate) conflict('用于继续微调的候选结果不存在或已处理')
+    }
+
+    let commentIds: string[] | undefined
+    let selectedComments: RequirementDocComment[] | undefined
+    if (body.commentIds !== undefined) {
+      if (!Array.isArray(body.commentIds) || body.commentIds.length > 50 || body.commentIds.some(item => typeof item !== 'string')) {
+        throw new RequirementServiceError(400, 'commentIds 格式无效')
+      }
+      commentIds = [...new Set(body.commentIds as string[])]
+      selectedComments = (revision.comments ?? []).filter(c => commentIds!.includes(c.id))
+    }
+
+    const block = revision.prd.blocks.find(entry => entry.requirementIds.includes(requirementId))
+    const priorHistory: RequirementPrdRefinementTurn[] = baseCandidate ? structuredClone(baseCandidate.history) : []
+    const effectiveTarget = baseCandidate ? structuredClone(baseCandidate.refinedRequirement) : structuredClone(currentReq)
+    const targetFingerprint = baseCandidate?.targetFingerprint ?? jsonDigest(currentReq)
+
+    const refined = await this.model.refinePrdRequirement({
+      project: structuredClone(project),
+      revision: structuredClone(revision),
+      targetRequirement: effectiveTarget,
+      targetIndex,
+      blockTitle: block?.title ?? '功能模块',
+      moduleName: block?.module ?? '核心模块',
+      instruction,
+      ...(selectedComments?.length ? { comments: selectedComments } : {}),
+      ...(priorHistory.length ? { history: priorHistory } : {}),
+      existingCodes: collectOtherPrdCodes(revision.prd, requirementId),
+    }, { root: this.root, token, signal })
+
+    signal.throwIfAborted()
+    const finishedAt = now()
+    const nextCandidate: RequirementPrdRefinementCandidate = {
+      id: randomUUID(),
+      targetRequirementId: requirementId,
+      targetTitle: currentReq.title,
+      targetFingerprint,
+      instruction,
+      ...(refined.summary ? { summary: refined.summary } : {}),
+      refinedRequirement: refined.requirement,
+      history: [...priorHistory, { instruction, at: finishedAt, ...(refined.summary ? { summary: refined.summary } : {}) }],
+      ...(commentIds?.length ? { commentIds } : {}),
+      ...(baseCandidate ? { parentCandidateId: baseCandidate.id } : {}),
+      status: 'pending',
+      createdAt: finishedAt,
+    }
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const latest = await this.detail(ownerId, id)
+      const latestRev = latest.revisions.find(r => r.id === revision.id)
+      if (!latestRev || latestRev.confirmedAt) conflict('修订状态已变化，无法保存局部改写候选')
+      const existingList = (latestRev.prdRefinements ?? []).map(item =>
+        baseCandidate && item.id === baseCandidate.id && item.status === 'pending'
+          ? { ...item, status: 'discarded' as const, resolvedAt: finishedAt }
+          : item,
+      )
+      latestRev.prdRefinements = [nextCandidate, ...existingList].slice(0, 40)
+      this.event(latest, `prd:refine:${requirementId}`)
+      try { return await this.save(latest) }
+      catch (error) { if (!(error instanceof RequirementConflictError) || attempt === 4) throw error }
+    }
+    throw new RequirementConflictError()
+  }
+  async resolvePrdRefinement(ownerId: number, id: string, candidateId: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'action', 'force', 'resolveComments'])
+    if (body.action !== 'adopt' && body.action !== 'discard') throw new RequirementServiceError(400, 'action 必须为 adopt 或 discard')
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = project.revisions.at(-1)
+    if (!revision || revision.confirmedAt) conflict('仅未确认的当前草稿修订可处理局部改写候选')
+    const candidate = revision.prdRefinements?.find(item => item.id === candidateId)
+    if (!candidate) throw new RequirementServiceError(404, '局部改写候选不存在')
+    if (candidate.status !== 'pending') conflict('该局部改写候选已处理')
+
+    const at = now()
+    if (body.action === 'discard') {
+      candidate.status = 'discarded'
+      candidate.resolvedAt = at
+      return this.save(project)
+    }
+
+    const reqIndex = revision.prd.requirements.findIndex(req => req.id === candidate.targetRequirementId)
+    if (reqIndex < 0) throw new RequirementServiceError(409, '原目标功能已被删除，无法应用局部改写', 'TARGET_MISSING')
+    const currentReq = revision.prd.requirements[reqIndex]
+    if (jsonDigest(currentReq) !== candidate.targetFingerprint && body.force !== true) {
+      throw new RequirementServiceError(409, '目标功能在 AI 改写期间已被手动修改。确认强制覆盖替换，或丢弃后重新发起改写。', 'TARGET_MODIFIED')
+    }
+
+    const mergedPrd: StructuredPrd = {
+      ...structuredClone(revision.prd),
+      requirements: revision.prd.requirements.map(req =>
+        req.id === candidate.targetRequirementId ? structuredClone(candidate.refinedRequirement) : req,
+      ),
+    }
+    let validatedPrd: StructuredPrd
+    try { validatedPrd = validatePrd(mergedPrd, project.sources.map(s => s.id)) }
+    catch (error) {
+      if (error instanceof RequirementOutputError) {
+        throw new RequirementServiceError(400, error.context ? `${error.rule}：${error.context}` : error.rule)
+      }
+      throw new RequirementServiceError(400, '合并后的 PRD 未通过模板校验')
+    }
+
+    const baseline = this.preserveCaptureBaseline(project, revision, validatedPrd)
+    revision.prd = validatedPrd
+    delete revision.businessReview
+    if (baseline.capturePlan) revision.capturePlan = baseline.capturePlan
+    else delete revision.capturePlan
+    if (baseline.existingPages) revision.existingPages = baseline.existingPages
+    else delete revision.existingPages
+
+    candidate.status = 'adopted'
+    candidate.resolvedAt = at
+    if (body.resolveComments !== false && candidate.commentIds?.length && revision.comments?.length) {
+      const targetIds = new Set(candidate.commentIds)
+      for (const comment of revision.comments) {
+        if (targetIds.has(comment.id) && comment.status === 'open') {
+          comment.status = 'resolved'
+          comment.resolvedAt = at
+          comment.updatedAt = at
+        }
+      }
+    }
+    this.event(project, `prd:refine:adopted:${candidate.targetRequirementId}`)
+    return this.save(project)
+  }
+  async addComment(ownerId: number, id: string, authorLogin: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'revisionId', 'anchor', 'body'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.at(-1)
+    if (!revision) throw new RequirementServiceError(404, '指定修订不存在')
+    const anchorInput = requirementObject(body.anchor, ['kind', 'requirementId', 'itemId', 'label'])
+    const kind = String(anchorInput.kind)
+    if (!['prd', 'requirement', 'spec-item', 'ui-link'].includes(kind)) throw new RequirementServiceError(400, '批注锚点类型无效')
+    const anchor: RequirementDocCommentAnchor = {
+      kind: kind as RequirementDocCommentAnchor['kind'],
+      label: requirementText(anchorInput.label, 200),
+      ...(anchorInput.requirementId !== undefined ? { requirementId: requirementText(anchorInput.requirementId, 80) } : {}),
+      ...(anchorInput.itemId !== undefined ? { itemId: requirementText(anchorInput.itemId, 80) } : {}),
+    }
+    if (anchor.requirementId && !revision.prd.requirements.some(req => req.id === anchor.requirementId)) {
+      throw new RequirementServiceError(400, '批注关联的功能需求不存在')
+    }
+    const textBody = requirementText(body.body, 4000)
+    const list = revision.comments ?? []
+    if (list.length >= 300) conflict('单修订批注数量已达上限 (300)')
+    const at = now()
+    const comment: RequirementDocComment = {
+      id: randomUUID(),
+      anchor,
+      authorLogin: authorLogin.slice(0, 120) || `user-${ownerId}`,
+      body: textBody,
+      status: 'open',
+      replies: [],
+      createdAt: at,
+      updatedAt: at,
+    }
+    revision.comments = [comment, ...list]
+    return this.save(project)
+  }
+  async replyComment(ownerId: number, id: string, commentId: string, authorLogin: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'revisionId', 'body'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.find(r => r.comments?.some(c => c.id === commentId))
+    const comment = revision?.comments?.find(c => c.id === commentId)
+    if (!comment) throw new RequirementServiceError(404, '批注不存在')
+    if (comment.replies.length >= 50) conflict('单条批注回复数已达上限 (50)')
+    const at = now()
+    comment.replies.push({
+      id: randomUUID(),
+      authorLogin: authorLogin.slice(0, 120) || `user-${ownerId}`,
+      body: requirementText(body.body, 4000),
+      createdAt: at,
+    })
+    comment.updatedAt = at
+    return this.save(project)
+  }
+  async updateCommentStatus(ownerId: number, id: string, commentId: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'revisionId', 'status'])
+    if (body.status !== 'open' && body.status !== 'resolved') throw new RequirementServiceError(400, '批注状态必须为 open 或 resolved')
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.find(r => r.comments?.some(c => c.id === commentId))
+    const comment = revision?.comments?.find(c => c.id === commentId)
+    if (!comment) throw new RequirementServiceError(404, '批注不存在')
+    const at = now()
+    comment.status = body.status
+    comment.updatedAt = at
+    if (body.status === 'resolved') comment.resolvedAt = at
+    else delete comment.resolvedAt
+    return this.save(project)
+  }
+  async setUiDesignLinks(ownerId: number, id: string, value: unknown) {
+    if (!this.options.uiDesign) throw new RequirementServiceError(503, 'UI 设计工作室存储不可用')
+    const body = requirementObject(value, ['expectedVersion', 'revisionId', 'links'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.at(-1)
+    if (!revision) throw new RequirementServiceError(404, '指定修订不存在')
+    if (!Array.isArray(body.links) || body.links.length > 120) throw new RequirementServiceError(400, '设计画板关联数量无效')
+
+    const validReqIds = new Set(revision.prd.requirements.map(req => req.id))
+    const validatedLinks: RequirementUiDesignLink[] = []
+    const at = now()
+
+    for (const raw of body.links) {
+      const item = requirementObject(raw, ['id', 'requirementId', 'documentId', 'artboardId', 'snapshotId', 'pinnedNodeIds', 'caption'])
+      const requirementId = requirementText(item.requirementId, 80)
+      if (!validReqIds.has(requirementId)) throw new RequirementServiceError(400, `关联的需求不存在：${requirementId}`)
+      const documentId = requirementText(item.documentId, 80)
+      if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(documentId)) {
+        throw new RequirementServiceError(400, '设计稿 ID 格式无效')
+      }
+      const uiDoc = await this.options.uiDesign.getDocument(documentId, ownerId)
+      if (!uiDoc) throw new RequirementServiceError(404, '指定的 UI 设计稿不存在或不属于当前用户')
+      const artboardId = requirementText(item.artboardId, 80)
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(artboardId)) throw new RequirementServiceError(400, '画板 ID 格式无效')
+
+      let snapshotId: string | undefined
+      let snapshotVersionNumber: number | undefined
+      let artboardsToCheck = uiDoc.artboards
+      if (item.snapshotId !== undefined && item.snapshotId !== '') {
+        snapshotId = requirementText(item.snapshotId, 80)
+        const snap = uiDoc.snapshots.find(s => s.snapshotId === snapshotId)
+        if (!snap) throw new RequirementServiceError(404, '指定的 UI 设计快照不存在')
+        snapshotVersionNumber = snap.versionNumber
+        artboardsToCheck = snap.artboards
+      }
+      if (!artboardsToCheck.some(board => board.id === artboardId)) {
+        throw new RequirementServiceError(404, '指定画板不存在于该设计稿或快照中')
+      }
+
+      let pinnedNodeIds: string[] | undefined
+      if (item.pinnedNodeIds !== undefined) {
+        if (!Array.isArray(item.pinnedNodeIds) || item.pinnedNodeIds.length > 24 || item.pinnedNodeIds.some(n => typeof n !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(n))) {
+          throw new RequirementServiceError(400, '锚定节点列表格式无效')
+        }
+        pinnedNodeIds = [...new Set(item.pinnedNodeIds as string[])]
+      }
+      const caption = item.caption !== undefined && String(item.caption).trim() ? requirementText(item.caption, 300) : undefined
+      const existingId = typeof item.id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(item.id)
+        ? item.id
+        : randomUUID()
+      const existing = revision.uiDesignLinks?.find(entry => entry.id === existingId)
+      validatedLinks.push({
+        id: existingId,
+        requirementId,
+        documentId,
+        artboardId,
+        ...(snapshotId ? { snapshotId, snapshotVersionNumber } : {}),
+        ...(pinnedNodeIds?.length ? { pinnedNodeIds } : {}),
+        ...(caption ? { caption } : {}),
+        linkedAt: existing?.linkedAt ?? at,
+      })
+    }
+
+    revision.uiDesignLinks = validatedLinks
+    return this.save(project)
+  }
+  async listUiDesignPreviews(ownerId: number, id: string, revisionId?: string): Promise<RequirementUiDesignPreviewItem[]> {
+    const project = await this.detail(ownerId, id)
+    const revision = revisionId ? project.revisions.find(r => r.id === revisionId) : project.revisions.at(-1)
+    if (!revision) throw new RequirementServiceError(404, '指定修订不存在')
+    const links = revision.uiDesignLinks ?? []
+    if (!links.length) return []
+    if (!this.options.uiDesign) {
+      return links.map(link => ({ link, available: false, unavailableReason: 'UI 设计工作室存储暂不可用' }))
+    }
+
+    const [styles, assets] = await Promise.all([
+      this.options.uiDesign.listStyles(ownerId),
+      this.options.uiDesign.listAssets(ownerId),
+    ])
+    const styleById = new Map(styles.map(s => [s.id, s]))
+    const docCache = new Map<string, Awaited<ReturnType<UiDesignRepository['getDocument']>>>()
+
+    const results: RequirementUiDesignPreviewItem[] = []
+    for (const link of links) {
+      let uiDoc = docCache.get(link.documentId)
+      if (!docCache.has(link.documentId)) {
+        uiDoc = await this.options.uiDesign.getDocument(link.documentId, ownerId)
+        docCache.set(link.documentId, uiDoc)
+      }
+      if (!uiDoc) {
+        results.push({ link, available: false, unavailableReason: '绑定的 UI 设计稿不存在或无权访问' })
+        continue
+      }
+      const latestSnap = uiDoc.snapshots.at(-1)
+      const lockedSnap = link.snapshotId ? uiDoc.snapshots.find(s => s.snapshotId === link.snapshotId) : undefined
+      if (link.snapshotId && !lockedSnap) {
+        results.push({ link, available: false, documentTitle: uiDoc.title, unavailableReason: '绑定的不可变设计快照已失效' })
+        continue
+      }
+      const sourceBoards = lockedSnap ? lockedSnap.artboards : uiDoc.artboards
+      const artboard = sourceBoards.find(board => board.id === link.artboardId)
+      if (!artboard) {
+        results.push({ link, available: false, documentTitle: uiDoc.title, unavailableReason: '设计稿中未找到绑定的画板' })
+        continue
+      }
+      const styleRef = lockedSnap ? lockedSnap.styleRef : uiDoc.styleRef
+      const style = styleById.get(styleRef.styleId)
+      const styleVersion = style?.versions.find(v => v.versionId === styleRef.styleVersionId) ?? style?.versions.at(-1)
+      const hasNewerSnapshot = Boolean(
+        latestSnap && (
+          (lockedSnap && latestSnap.versionNumber > lockedSnap.versionNumber)
+          || (!lockedSnap && uiDoc.snapshots.length > 0)
+        ),
+      )
+      results.push({
+        link,
+        available: true,
+        documentTitle: uiDoc.title,
+        artboard,
+        ...(style ? { style } : {}),
+        ...(styleVersion ? { styleVersion } : {}),
+        assets,
+        hasNewerSnapshot,
+        ...(latestSnap ? {
+          latestSnapshotId: latestSnap.snapshotId,
+          latestSnapshotVersionNumber: latestSnap.versionNumber,
+          latestSnapshotLabel: latestSnap.label,
+        } : {}),
+      })
+    }
+    return results
   }
   async editDesign(ownerId: number, id: string, value: unknown) {
     const body = requirementObject(value, ['expectedVersion', 'screens'])

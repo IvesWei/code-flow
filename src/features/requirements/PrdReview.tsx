@@ -1,8 +1,18 @@
 import * as React from 'react'
-import { ListTree, Pencil, Save, X } from 'lucide-react'
-import type { RequirementRevision, StructuredPrd } from '../../../shared/requirements'
+import { AlertTriangle, Check, FileEdit, Layers, Link2, ListTree, MessageSquare, Pencil, Save, Sparkles, X } from 'lucide-react'
+import type {
+  PrdRequirement,
+  RequirementDocComment,
+  RequirementPrdRefinementCandidate,
+  RequirementRevision,
+  RequirementUiDesignPreviewItem,
+  StructuredPrd,
+} from '../../../shared/requirements'
+import { diffSingleRequirement } from '../../../shared/prd-diff'
 import { prdSections, prdTextItems as textItems } from '../../../shared/prd-sections'
 import { prdEditionNames, validatePrdTemplate, type PrdEdition } from '../../../shared/prd-template'
+import { EmbeddedUiDesignCard } from './EmbeddedUiDesignCard'
+import { PrdOnlineEditor } from './PrdOnlineEditor'
 import { PrdTemplateReview } from './PrdTemplateReview'
 
 export function parsePrd(text: string): StructuredPrd {
@@ -27,7 +37,35 @@ export function parsePrd(text: string): StructuredPrd {
   return value
 }
 
-export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 0, reviewMode = false, onRead, onSelect, onSave, onEditing, revision, projectId, edition = 'business', onEditionChange, activeNote, onNote }: {
+export function PrdReview({
+  prd,
+  readOnly,
+  busy,
+  selectedId,
+  selectionVersion = 0,
+  reviewMode = false,
+  onRead,
+  onSelect,
+  onSave,
+  onEditing,
+  revision,
+  projectId,
+  edition = 'business',
+  onEditionChange,
+  activeNote,
+  onNote,
+  comments = [],
+  pendingRefinements = [],
+  uiPreviews = [],
+  sourceIds = [],
+  onOpenComments,
+  onOpenRefine,
+  onResolveRefinement,
+  onOpenBindUi,
+  onSyncUiSnapshot,
+  onRemoveUiLink,
+  onOpenUiStudio,
+}: {
   prd: StructuredPrd
   readOnly: boolean
   busy: boolean
@@ -36,7 +74,7 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
   reviewMode?: boolean
   onRead?: (id: string) => void
   onSelect: (id: string) => void
-  onSave: (prd: StructuredPrd) => Promise<void>
+  onSave: (prd: StructuredPrd, editMode?: 'in-place' | 'new-revision') => Promise<void>
   onEditing: (editing: boolean) => void
   revision?: RequirementRevision
   projectId?: string
@@ -44,10 +82,30 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
   onEditionChange?(value: PrdEdition): void
   activeNote?: string
   onNote?(key: string): void
+  comments?: RequirementDocComment[]
+  pendingRefinements?: RequirementPrdRefinementCandidate[]
+  uiPreviews?: RequirementUiDesignPreviewItem[]
+  sourceIds?: string[]
+  onOpenComments?: (requirementId: string) => void
+  onOpenRefine?: (requirement: PrdRequirement, baseCandidate?: RequirementPrdRefinementCandidate) => void
+  onResolveRefinement?: (
+    candidateId: string,
+    action: 'adopt' | 'discard',
+    options?: { force?: boolean; resolveComments?: boolean },
+  ) => Promise<{ conflict?: boolean; error?: string }>
+  onOpenBindUi?: (requirement: PrdRequirement) => void
+  onSyncUiSnapshot?: (linkId: string, latestSnapshotId: string) => void
+  onRemoveUiLink?: (linkId: string) => void
+  onOpenUiStudio?: (href: string) => void
 }) {
-  const [editing, setEditing] = React.useState(false)
+  const [editMode, setEditMode] = React.useState<'none' | 'online' | 'json'>('none')
+  const editing = editMode !== 'none'
   const [text, setText] = React.useState('')
   const [error, setError] = React.useState('')
+  const [copiedAnchorId, setCopiedAnchorId] = React.useState('')
+  const [refineViewByCand, setRefineViewByCand] = React.useState<Record<string, 'diff' | 'candidate' | 'original'>>({})
+  const [resolveCommentsByCand, setResolveCommentsByCand] = React.useState<Record<string, boolean>>({})
+  const [conflictByCand, setConflictByCand] = React.useState<Record<string, string>>({})
   const content = React.useRef<HTMLDivElement>(null)
   const editor = React.useRef<HTMLTextAreaElement>(null)
   const [directoryOpen, setDirectoryOpen] = React.useState(false)
@@ -122,7 +180,200 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
   }
   React.useEffect(() => { setDirectoryOpen(false); setDirectoryTarget('') }, [reviewMode, prd, editing])
   const directoryNode = (label: string, attribute: string, value: string) => <button type="button" aria-current={directoryTarget === `${attribute}:${value}` ? 'location' : undefined} onClick={event => locate(attribute, value, event.detail > 0)}>{label}</button>
-  const renderRequirement = (item: StructuredPrd['requirements'][number]) => <li key={item.id} className="requirements-prd-function"><article tabIndex={-1} data-prd-requirement={item.id} data-selected={selectedId === item.id}>
+
+  const copyAnchorLink = (requirementId: string) => {
+    const url = new URL(window.location.href)
+    url.hash = requirementId
+    window.history.replaceState(null, '', url.toString())
+    void navigator.clipboard?.writeText(url.toString()).catch(() => {})
+    setCopiedAnchorId(requirementId)
+    window.setTimeout(() => setCopiedAnchorId(prev => prev === requirementId ? '' : prev), 1800)
+  }
+
+  const renderRequirementExtras = (item: PrdRequirement) => {
+    const openCount = comments.filter(c => c.status === 'open' && c.anchor.requirementId === item.id).length
+    const totalCount = comments.filter(c => c.anchor.requirementId === item.id).length
+    const candidate = pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === item.id)
+    const linkedUis = uiPreviews.filter(preview => preview.link.requirementId === item.id)
+    const hasActions = !reviewMode && !!(onOpenComments || (!readOnly && (onOpenRefine || onOpenBindUi)))
+
+    if (!hasActions && !candidate && !linkedUis.length) return null
+
+    const candView = candidate ? (refineViewByCand[candidate.id] ?? 'diff') : 'diff'
+    const candDiff = candidate ? diffSingleRequirement(item, candidate.refinedRequirement, { moduleName: '', blockTitle: '' }) : undefined
+    const candCommentCount = candidate?.commentIds?.length ?? 0
+    const autoResolve = candidate ? (resolveCommentsByCand[candidate.id] ?? candCommentCount > 0) : false
+    const candConflict = candidate ? conflictByCand[candidate.id] : undefined
+
+    const handleResolve = async (cand: RequirementPrdRefinementCandidate, decision: 'adopt' | 'discard', force = false) => {
+      if (!onResolveRefinement) return
+      const result = await onResolveRefinement(cand.id, decision, {
+        force,
+        resolveComments: decision === 'adopt' ? autoResolve : false,
+      })
+      if (result.conflict) {
+        setConflictByCand(prev => ({ ...prev, [cand.id]: result.error || '当前功能内容已被他人或手动编辑修改' }))
+      } else {
+        setConflictByCand(prev => {
+          const next = { ...prev }
+          delete next[cand.id]
+          return next
+        })
+      }
+    }
+
+    return <div className="prd-req-extras">
+      {hasActions && (
+        <div className="prd-req-action-strip" role="toolbar" aria-label={`${item.title} 协作与设计操作`}>
+          <button type="button" className="prd-mini-action" title="复制本功能锚点链接" onClick={() => copyAnchorLink(item.id)}>
+            {copiedAnchorId === item.id ? <Check size={12} aria-hidden="true" /> : <Link2 size={12} aria-hidden="true" />}
+            <span>{copiedAnchorId === item.id ? '已复制链接' : '复制链接'}</span>
+          </button>
+          {onOpenComments && (
+            <button type="button" className={`prd-mini-action${openCount > 0 ? ' is-attention' : ''}`} onClick={() => onOpenComments(item.id)}>
+              <MessageSquare size={12} aria-hidden="true" />
+              <span>{openCount > 0 ? `批注 (${openCount} 未解决)` : totalCount > 0 ? `批注 (${totalCount})` : '批注'}</span>
+            </button>
+          )}
+          {!readOnly && onOpenRefine && (
+            <button type="button" className="prd-mini-action is-ai" disabled={busy} onClick={() => onOpenRefine(item, candidate)}>
+              <Sparkles size={12} aria-hidden="true" />
+              <span>{candidate ? '继续 AI 微调' : 'AI 局部优化'}</span>
+            </button>
+          )}
+          {!readOnly && onOpenBindUi && (
+            <button type="button" className="prd-mini-action" disabled={busy} onClick={() => onOpenBindUi(item)}>
+              <Layers size={12} aria-hidden="true" />
+              <span>{linkedUis.length > 0 ? `关联 UI (${linkedUis.length})` : '关联 UI 画板'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {candidate && (
+        <section className="prd-refine-candidate-card" aria-label={`${item.title} AI 局部改写建议`}>
+          <header className="prd-refine-candidate-head">
+            <div>
+              <strong><Sparkles size={13} aria-hidden="true" /> AI 局部改写建议 · 第 {candidate.history.length} 轮</strong>
+              {candidate.summary && <p>{candidate.summary}</p>}
+            </div>
+            <div className="prd-refine-view-switch" role="group" aria-label="切换候选对比视图">
+              {(['diff', 'candidate', 'original'] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={candView === mode}
+                  onClick={() => setRefineViewByCand(prev => ({ ...prev, [candidate.id]: mode }))}
+                >
+                  {mode === 'diff' ? 'Diff 对比' : mode === 'candidate' ? '改写后' : '改写前'}
+                </button>
+              ))}
+            </div>
+          </header>
+
+          {candView === 'diff' && candDiff && (
+            <div className="prd-refine-diff-preview">
+              {candDiff.narrativeChanges.length === 0 && candDiff.specChanges.length === 0 && (
+                <p className="prd-diff-empty">候选改写与当前内容完全一致。</p>
+              )}
+              {candDiff.narrativeChanges.map(change => (
+                <div key={change.field} className="prd-diff-inline-row">
+                  <span className="prd-diff-field-tag">{change.label}</span>
+                  <div className="prd-diff-pair">
+                    <div className="prd-diff-before">{change.before || '（空）'}</div>
+                    <div className="prd-diff-after">{change.after || '（空）'}</div>
+                  </div>
+                </div>
+              ))}
+              {candDiff.specChanges.length > 0 && (
+                <div className="prd-diff-table-group">
+                  <strong>规格条目变更 ({candDiff.specChanges.length})</strong>
+                  <ul>
+                    {candDiff.specChanges.map(entry => (
+                      <li key={`${entry.section}:${entry.itemId}:${entry.status}`} className={`is-${entry.status}`}>
+                        <span className="prd-diff-badge">{entry.status === 'added' ? '新增' : entry.status === 'removed' ? '删除' : '变更'}</span>
+                        <span>{entry.sectionLabel} · {entry.title}：{entry.after ?? entry.before}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          {candView === 'candidate' && (
+            <div className="prd-refine-text-preview">
+              <p><strong>功能名称：</strong>{candidate.refinedRequirement.title}</p>
+              <p><strong>对应场景：</strong>{candidate.refinedRequirement.scenario || '--'}</p>
+              <p className="requirements-prewrap"><strong>功能描述：</strong>{candidate.refinedRequirement.description}</p>
+            </div>
+          )}
+
+          {candView === 'original' && (
+            <div className="prd-refine-text-preview">
+              <p><strong>功能名称：</strong>{item.title}</p>
+              <p><strong>对应场景：</strong>{item.scenario || '--'}</p>
+              <p className="requirements-prewrap"><strong>功能描述：</strong>{item.description}</p>
+            </div>
+          )}
+
+          {candConflict && (
+            <div className="prd-refine-conflict" role="alert">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>{candConflict}</span>
+              <button type="button" disabled={busy} onClick={() => void handleResolve(candidate, 'adopt', true)}>
+                强制覆盖采纳
+              </button>
+            </div>
+          )}
+
+          <footer className="prd-refine-candidate-foot">
+            {candCommentCount > 0 && (
+              <label className="prd-refine-resolve-check">
+                <input
+                  type="checkbox"
+                  checked={autoResolve}
+                  onChange={e => setResolveCommentsByCand(prev => ({ ...prev, [candidate.id]: e.target.checked }))}
+                />
+                <span>采纳时自动解决关联的 {candCommentCount} 条批注</span>
+              </label>
+            )}
+            <div className="prd-refine-candidate-actions">
+              {onOpenRefine && !readOnly && (
+                <button type="button" disabled={busy} onClick={() => onOpenRefine(item, candidate)}>
+                  <Sparkles size={13} aria-hidden="true" /> 继续微调
+                </button>
+              )}
+              <button type="button" disabled={busy} onClick={() => void handleResolve(candidate, 'discard')}>
+                <X size={13} aria-hidden="true" /> 放弃
+              </button>
+              <button type="button" className="requirements-primary-action" disabled={busy} onClick={() => void handleResolve(candidate, 'adopt')}>
+                <Check size={13} aria-hidden="true" /> 采纳到草稿
+              </button>
+            </div>
+          </footer>
+        </section>
+      )}
+
+      {linkedUis.length > 0 && (
+        <div className="prd-req-ui-embeds">
+          {linkedUis.map(preview => (
+            <EmbeddedUiDesignCard
+              key={preview.link.id}
+              item={preview}
+              highlighted={selectedId === item.id}
+              busy={busy}
+              onSyncLatestSnapshot={!readOnly ? onSyncUiSnapshot : undefined}
+              onRemoveLink={!readOnly ? onRemoveUiLink : undefined}
+              onOpenStudio={onOpenUiStudio}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  }
+
+  const renderRequirement = (item: StructuredPrd['requirements'][number]) => <li key={item.id} className="requirements-prd-function"><article id={item.id} tabIndex={-1} data-prd-requirement={item.id} data-selected={selectedId === item.id}>
     <ul className="requirements-function-outline">
       <li>功能名称：<button aria-pressed={selectedId === item.id} onClick={event => selectFromButton(item.id, event.detail > 0)}>{item.title}</button></li>
       <li>对应场景：{item.scenario || '--'}</li>
@@ -133,6 +384,7 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
       </ul></li>
     </ul>
     {item.sourceIds.length > 0 && <details><summary>需求来源</summary><small>{item.sourceIds.join('、')}</small></details>}
+    {renderRequirementExtras(item)}
   </article></li>
   React.useEffect(() => {
     if (!selectedId) return
@@ -147,8 +399,8 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
     element?.focus({ preventScroll: true })
     pointerSelection.current = false
   }, [selectedId, selectionVersion])
-  React.useEffect(() => { if (editing) editor.current?.focus() }, [editing])
-  function finish() { setEditing(false); onEditing(false); setError('') }
+  React.useEffect(() => { if (editMode === 'json') editor.current?.focus() }, [editMode])
+  function finish() { setEditMode('none'); onEditing(false); setError('') }
   return <div className="requirements-prd" ref={content}>
     {reviewMode && !business && !editing && <div className="requirements-prd-directory" data-open={directoryOpen} onPointerEnter={event => { if (event.pointerType === 'mouse') setDirectoryOpen(true) }} onPointerLeave={event => { if (event.pointerType === 'mouse') setDirectoryOpen(false) }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && !event.currentTarget.matches(':hover')) setDirectoryOpen(false) }} onKeyDown={event => {
       if (event.key === 'Escape' && directoryOpen) { event.preventDefault(); event.stopPropagation(); setDirectoryOpen(false); directoryTrigger.current?.focus() }
@@ -160,19 +412,27 @@ export function PrdReview({ prd, readOnly, busy, selectedId, selectionVersion = 
         {unassigned.length > 0 && <li>{directoryNode('其他功能', 'data-prd-unassigned', 'true')}<ul>{unassigned.map(item => <li key={item.id}>{directoryNode(item.title, 'data-prd-requirement', item.id)}</li>)}</ul></li>}</ul>
       </nav>
     </div>}
-    {!(business && reviewMode) && <div className="requirements-toolbar"><h2>PRD</h2>{prd.templateVersion === 2 && !editing && <fieldset className="requirements-segments requirements-prd-editions" disabled={busy}><legend className="requirements-sr-only">PRD 版本</legend>{(['business', 'development'] as const).map(value => <label key={value}><input type="radio" name={editionId} checked={edition === value} onChange={() => changeEdition(value)} />{prdEditionNames[value]}</label>)}</fieldset>}{!readOnly && !editing && <button disabled={busy} onClick={() => { setText(JSON.stringify(prd, null, 2)); setEditing(true); onEditing(true) }}><Pencil size={15} />编辑 JSON</button>}</div>}
-    {editing ? <form onSubmit={event => {
+    {!(business && reviewMode) && <div className="requirements-toolbar"><h2>PRD</h2>{prd.templateVersion === 2 && !editing && <fieldset className="requirements-segments requirements-prd-editions" disabled={busy}><legend className="requirements-sr-only">PRD 版本</legend>{(['business', 'development'] as const).map(value => <label key={value}><input type="radio" name={editionId} checked={edition === value} onChange={() => changeEdition(value)} />{prdEditionNames[value]}</label>)}</fieldset>}{!readOnly && !editing && <div className="prd-edit-triggers"><button type="button" className="requirements-primary-action" disabled={busy} onClick={() => { setEditMode('online'); onEditing(true) }}><FileEdit size={15} />在线编辑</button><button type="button" disabled={busy} onClick={() => { setText(JSON.stringify(prd, null, 2)); setEditMode('json'); onEditing(true) }}><Pencil size={15} />编辑 JSON</button></div>}</div>}
+    {editMode === 'online' ? (
+      <PrdOnlineEditor
+        initialPrd={prd}
+        sourceIds={sourceIds}
+        busy={busy}
+        onSave={async (next, saveMode) => { await onSave(next, saveMode); finish() }}
+        onCancel={finish}
+      />
+    ) : editMode === 'json' ? <form onSubmit={event => {
       event.preventDefault(); setError('')
       void (async () => { try {
         const next = parsePrd(text)
         if (prd.templateVersion === 2 && next.templateVersion !== 2) throw new Error('双模板 PRD 不能移除 templateVersion 或降级为旧格式')
-        await onSave(next); finish()
+        await onSave(next, 'new-revision'); finish()
       } catch (caught) { setError(caught instanceof Error ? caught.message : '保存失败') } })()
     }}>
       <label>PRD JSON<textarea ref={editor} spellCheck={false} rows={25} value={text} disabled={busy} onChange={event => setText(event.target.value)} /></label>
       {error && <p role="alert" className="requirements-error">{error}</p>}
       <div className="requirements-toolbar"><button disabled={busy} type="submit"><Save size={15} />保存 PRD</button><button type="button" disabled={busy} onClick={finish}><X size={15} />放弃编辑</button></div>
-    </form> : prd.templateVersion === 2 ? <PrdTemplateReview prd={prd} edition={edition} selectedId={selectedId} onSelect={selectFromButton} revision={revision} projectId={projectId} focused={reviewMode} activeNote={activeNote} onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }} /> : <>
+    </form> : prd.templateVersion === 2 ? <PrdTemplateReview prd={prd} edition={edition} selectedId={selectedId} onSelect={selectFromButton} revision={revision} projectId={projectId} focused={reviewMode} activeNote={activeNote} onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }} renderRequirementExtras={renderRequirementExtras} /> : <>
       <h3>{prd.title}</h3><p className="requirements-prewrap">{prd.summary}</p>
       <ul className="requirements-module-outline">{Array.from(modules, ([name, pages]) => <li key={name}><section className="requirements-prd-module" aria-label={name} data-prd-module={name} tabIndex={-1}>
         <h3>模块：{name}</h3>

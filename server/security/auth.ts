@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { Request, Response } from 'express'
 import { oauthCredentials } from './oauth-config.js'
 
-interface Session { token: string; ownerId: number }
+interface Session { token: string; ownerId: number; login?: string }
 const sessions = new Map<string, Session>()
 const pending = new Map<string, number>()
 const cookieName = 'codeflow_session'
@@ -43,8 +43,9 @@ export async function authenticatedUser(request: Request): Promise<Session | und
     return undefined
   }
   if (!result.ok) throw new Error('无法检查 GitHub 登录状态，请稍后重试')
-  const user = await result.json() as { id: number }
+  const user = await result.json() as { id: number; login?: string }
   if (user.id !== session.ownerId) throw new Error('GitHub 登录身份不匹配，请重新登录')
+  if (typeof user.login === 'string' && user.login.trim()) session.login = user.login.trim()
   return session
 }
 
@@ -91,10 +92,10 @@ export async function authCallback(request: Request, response: Response): Promis
       signal: AbortSignal.timeout(10_000),
     })
     if (!profile.ok) throw new Error('无法读取 GitHub 用户身份')
-    const user = await profile.json() as { id?: number }
+    const user = await profile.json() as { id?: number; login?: string }
     if (!Number.isSafeInteger(user.id) || !user.id || user.id <= 0) throw new Error('GitHub 用户身份无效')
     const id = randomBytes(32).toString('hex')
-    sessions.set(id, { token: data.access_token, ownerId: user.id })
+    sessions.set(id, { token: data.access_token, ownerId: user.id, ...(typeof user.login === 'string' && user.login.trim() ? { login: user.login.trim() } : {}) })
     response.cookie(cookieName, id, { httpOnly: true, sameSite: 'lax', path: '/api', maxAge: 8 * 60 * 60_000 })
     response.redirect('http://127.0.0.1:5174/')
   } catch {

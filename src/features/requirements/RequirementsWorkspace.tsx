@@ -1,7 +1,19 @@
 import * as React from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Download, FileText, FolderOpen, GitBranch, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
-import type { RequirementCodingResult, RequirementProject, RequirementJobStage, StructuredPrd } from '../../../shared/requirements'
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Copy, Download, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
+import type {
+  PrdRequirement,
+  RequirementCodingResult,
+  RequirementContextCatalog,
+  RequirementDocCommentAnchor,
+  RequirementJobStage,
+  RequirementPrdRefinementCandidate,
+  RequirementProject,
+  RequirementUiDesignLink,
+  RequirementUiDesignPreviewItem,
+  StructuredPrd,
+} from '../../../shared/requirements'
+import type { UiDesignDocument } from '../../../shared/ui-design'
 import { businessReviewSections, type BusinessNote } from '../../../shared/business-review'
 import type { PrdEdition } from '../../../shared/prd-template'
 import { requirementAnalysisCurrent, requirementPrdClarification, requirementPrdCurrent, requirementPrdResumeReady } from '../../../shared/requirement-progress'
@@ -12,13 +24,19 @@ import { WorkbenchHeader } from '../../components/WorkbenchHeader'
 import { RecordSidebar, useRecordSidebar } from '../../components/RecordSidebar'
 import { useNavigation } from '../../app/navigation'
 import { invalidateAuth } from '../auth/auth-session'
+import { uiDesignApi } from '../ui-design/api'
 import { PrdReview } from './PrdReview'
+import { PrdDiffView } from './PrdDiffView'
+import { PrdRefineModal } from './PrdRefineModal'
+import { PrdCommentsDrawer } from './PrdCommentsDrawer'
+import { BindUiDesignModal, EmbeddedUiDesignCard } from './EmbeddedUiDesignCard'
 import { DesignReview } from './DesignReview'
 import { BusinessPreview } from './BusinessReview'
 import { CodeDirectoryInput } from './CodeDirectoryInput.tsx'
 import { RemoteCodeInput } from './RemoteCodeInput'
+import { WorkspaceContextImporter } from './WorkspaceContextImporter'
 import { configuredRepositories, RepositoryFields, repositoryFieldsValid } from '../../components/RepositoryFields'
-import { currentRepositorySources, repositoryLabels, repositoryRoles, sameSource, type RepositoryConfigs } from '../../../shared/code-repositories'
+import { currentRepositorySources, repositoryConfigsConflict, repositoryLabels, repositoryRoles, sameSource, type RepositoryConfigs } from '../../../shared/code-repositories'
 import { CodingHandoff } from './CodingHandoff'
 import { readCodeSnapshot } from './code-directory'
 import { ExecutionFeedback } from './ExecutionFeedback'
@@ -55,10 +73,16 @@ const feedbackActions = {
   'capture-preview': { area: 'capture', pending: '正在保存修正后的取证地址…', success: '取证地址已保存' },
   'capture-note': { area: 'capture', pending: '正在提交访问补充说明…', success: '访问补充说明已保存' },
   upload: { area: 'sources', pending: '正在上传并保存资料…', success: '资料已上传，原始资料列表已更新' },
+  'context-import': { area: 'sources', pending: '正在导入站内上下文资料…', success: '站内上下文已导入，原始资料列表已更新' },
   link: { area: 'sources', pending: '正在读取并保存链接资料…', success: '链接资料已添加' },
   preview: { area: 'preview', pending: '正在保存取证配置…', success: '取证配置已保存；页面取证将在后续生成任务中执行' },
   answers: { area: 'answers', pending: '正在提交澄清答案…', success: '已填写的澄清答案已保存' },
   'save-prd': { area: 'prd', pending: '正在保存 PRD…', success: 'PRD 已保存' },
+  'fork-draft': { area: 'prd', pending: '正在基于当前修订派生新草稿…', success: '已创建可编辑草稿修订' },
+  'refine-prd': { area: 'prd', pending: '正在按要求局部改写该功能…', success: 'AI 局部改写建议已生成，请在对应功能下方审阅并采纳' },
+  'resolve-refine': { area: 'prd', pending: '正在处理 AI 改写建议…', success: '局部改写建议已处理' },
+  comment: { area: 'prd', pending: '正在保存评审批注…', success: '评审批注已更新' },
+  'ui-links': { area: 'prd', pending: '正在更新 UI 画板关联…', success: 'UI 设计画板关联已更新' },
   revision: { area: 'revision', pending: '正在创建修订…', success: '修订意见已保存' },
   export: { area: 'export', pending: '正在导出 PRD…', success: 'PRD 已开始下载' },
 } as const
@@ -92,7 +116,7 @@ export default function RequirementsWorkspace() {
 function RequirementsPage({ projectId }: { projectId: string }) {
   const navigate = useNavigation()
   const navigateWithState = useNavigate()
-  const { state: routeState } = useLocation()
+  const { state: routeState, hash: routeHash } = useLocation()
   const sidebar = useRecordSidebar()
   const [historySearch, setHistorySearch] = React.useState('')
   const [historyStatus, setHistoryStatus] = React.useState('all')
@@ -130,6 +154,18 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [adjustedPage, setAdjustedPage] = React.useState<{ title: string; state: string }>()
   const [reading, setReading] = React.useState({ revisionId: '', requirementId: '' })
   const [editing, setEditing] = React.useState(false)
+  const [docView, setDocView] = React.useState<'doc' | 'diff'>('doc')
+  const [commentsOpen, setCommentsOpen] = React.useState(false)
+  const [commentsFocusReqId, setCommentsFocusReqId] = React.useState<string | undefined>(undefined)
+  const [refineModalState, setRefineModalState] = React.useState<{
+    requirement: PrdRequirement
+    baseCandidate?: RequirementPrdRefinementCandidate
+    initialCommentIds?: string[]
+  } | null>(null)
+  const [bindUiReq, setBindUiReq] = React.useState<PrdRequirement | null>(null)
+  const [uiDocuments, setUiDocuments] = React.useState<UiDesignDocument[]>([])
+  const [uiPreviews, setUiPreviews] = React.useState<RequirementUiDesignPreviewItem[]>([])
+  const [designPaneMode, setDesignPaneMode] = React.useState<'prototype' | 'ui-studio'>('prototype')
   const [section, setSection] = React.useState<DetailSection>()
   const sectionTabs = React.useRef<HTMLDivElement>(null)
   const [split, setSplit] = React.useState(56)
@@ -231,12 +267,56 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   React.useEffect(() => {
     if (!selectedId) return
     const clearSelection = (event: MouseEvent) => {
-      if (!(event.target instanceof Element) || event.target.closest('.requirements-preview, .requirements-prd-pane, .requirements-mobile-switch, .requirements-detail-tabs, .requirements-attention, [data-review-toggle]')) return
+      if (!(event.target instanceof Element) || event.target.closest('.requirements-preview, .requirements-prd-pane, .requirements-mobile-switch, .requirements-detail-tabs, .requirements-attention, .prd-modal-backdrop, .prd-comments-drawer, .prd-ui-embed-card, [data-review-toggle]')) return
       setSelectedId('')
     }
     document.addEventListener('click', clearSelection)
     return () => document.removeEventListener('click', clearSelection)
   }, [selectedId])
+
+  // Deep-link to requirement anchor (#REQ-xx) when navigating from shared link or UI Design Studio
+  React.useEffect(() => {
+    const hashId = decodeURIComponent(routeHash.replace(/^#/, '')).trim()
+    if (!hashId || !revision) return
+    if (revision.prd.requirements.some(item => item.id === hashId)) {
+      setSection('artifacts')
+      if (revision.prd.templateVersion === 2 && edition === 'business') setEdition('development')
+      setSelectedId(hashId)
+    }
+  }, [routeHash, revision?.id])
+
+  // Load live UI Design Studio previews bound to the active revision
+  const uiLinksFingerprint = React.useMemo(
+    () => JSON.stringify(revision?.uiDesignLinks ?? []),
+    [revision?.uiDesignLinks],
+  )
+  const reloadUiPreviews = React.useCallback(async (signal?: AbortSignal) => {
+    if (!projectId || !revision?.id) { setUiPreviews([]); return }
+    if (!revision.uiDesignLinks?.length) { setUiPreviews([]); return }
+    try {
+      const items = await request<RequirementUiDesignPreviewItem[]>(
+        `${endpoint}/ui-design-previews?revision=${encodeURIComponent(revision.id)}`,
+        signal ?? new AbortController().signal,
+      )
+      if (!signal?.aborted) setUiPreviews(items)
+    } catch {
+      if (!signal?.aborted) setUiPreviews([])
+    }
+  }, [projectId, revision?.id, revision?.uiDesignLinks?.length, endpoint])
+
+  React.useEffect(() => {
+    const controller = new AbortController()
+    void reloadUiPreviews(controller.signal)
+    return () => controller.abort()
+  }, [reloadUiPreviews, uiLinksFingerprint])
+
+  React.useEffect(() => {
+    if (!uiPreviews.length && designPaneMode === 'ui-studio') setDesignPaneMode('prototype')
+  }, [uiPreviews.length, designPaneMode])
+
+  React.useEffect(() => {
+    if ((project?.revisions.length ?? 0) < 2 && docView === 'diff') setDocView('doc')
+  }, [project?.revisions.length, docView])
 
   const acceptProject = React.useCallback((value: RequirementProject) => {
     if (value.id !== projectId) throw new Error('服务端项目与当前地址不匹配')
@@ -376,7 +456,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const currentProgress = project?.events.filter(event => !runningJob || event.at >= runningJob.startedAt).at(-1)
   const taskFeedback = running && <ExecutionFeedback state={loginInteraction ? 'waiting' : 'pending'} title={loginInteraction ? '页面取证等待人工登录' : runningJob ? `${stages[runningJob.stage]}进行中…` : '任务正在执行…'} detail={loginInteraction ? '请处理登录请求，后台任务尚未完成。' : `${currentProgress?.text || '任务已接收，等待后台进度更新。'}${runningJob ? `\n开始于 ${new Date(runningJob.startedAt).toLocaleString()}` : ''}\n耗时操作仍在后台执行，可切换分区查看，请勿重复提交。`} />
   const createRepoInvalid = !repositoryFieldsValid(initialRepositories)
-  const visualPreview = !!initialPreviewOrigin.trim() && (!initialRepositories.backend?.repository.trim() || !!initialRepositories.frontend?.repository.trim())
+  const visualPreview = !!initialPreviewOrigin.trim() && (!initialRepositories.backend?.repository.trim() || !!initialRepositories.frontend?.repository.trim() || !!initialRepositories.fullstack?.repository.trim())
   const currentSources = project ? currentRepositorySources(project.sources, project.repositories) : []
   const roleForms = (settings: boolean) => project && repositoryRoles.map(role => {
     const saved = project.repositories?.[role], source = project.sources.findLast(source => source.repositoryRole === role && source.remoteCode && saved && sameSource(saved, source.remoteCode))
@@ -420,6 +500,119 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const codingLink = revision ? project?.codingHandoffs?.find(link => link.revisionId === revision.id) : undefined
   const planningLink = revision ? project?.planningHandoffs?.find(link => link.revisionId === revision.id) : undefined
   const showDownstream = !!revision && (!!revision.confirmedAt || !!revision.designConfirmedAt || !!revision.noDesignConfirmedAt || !!codingLink || !!planningLink)
+  const revisionComments = revision?.comments ?? []
+  const openCommentsCount = revisionComments.filter(item => item.status === 'open').length
+  const pendingRefinements = (revision?.prdRefinements ?? []).filter(item => item.status === 'pending')
+  const prdReadOnly = focusedBusiness || historical || !!revision?.confirmedAt || !analyzed || unresolved.length > 0
+
+  async function saveUiLinks(nextLinks: RequirementUiDesignLink[]) {
+    if (!revision) return
+    const payloadLinks = nextLinks.map(item => ({
+      ...(item.id ? { id: item.id } : {}),
+      requirementId: item.requirementId,
+      documentId: item.documentId,
+      artboardId: item.artboardId,
+      ...(item.snapshotId ? { snapshotId: item.snapshotId } : {}),
+      ...(item.pinnedNodeIds?.length ? { pinnedNodeIds: item.pinnedNodeIds } : {}),
+      ...(item.caption ? { caption: item.caption } : {}),
+    }))
+    await action(signal => mutate('/ui-design-links', { revisionId: revision.id, links: payloadLinks }, signal, 'PUT'), 'ui-links')
+  }
+  async function handleBindUi(link: Omit<RequirementUiDesignLink, 'id' | 'linkedAt'>) {
+    if (!revision) return
+    const next: RequirementUiDesignLink[] = [
+      ...(revision.uiDesignLinks ?? []),
+      {
+        ...link,
+        id: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ui-link-${Date.now()}`,
+        linkedAt: new Date().toISOString(),
+      },
+    ]
+    await saveUiLinks(next)
+  }
+  async function handleCreateAndBindUi(req: PrdRequirement) {
+    if (!project || !revision) return
+    const created = revision.confirmedAt
+      ? await uiDesignApi.createDocumentFromRequirement({ projectId: project.id, revisionId: revision.id, modelId: project.modelId })
+      : await uiDesignApi.createDocument({
+        title: `${req.title} · UI 设计稿`.slice(0, 120),
+        description: (req.description || req.scenario || project.description).slice(0, 1000),
+        modelId: project.modelId,
+      })
+    setUiDocuments(prev => [created, ...prev.filter(item => item.id !== created.id)])
+    const firstBoard = created.artboards[0]
+    if (!firstBoard) throw new Error('新建的设计稿未包含画板')
+    await handleBindUi({
+      requirementId: req.id,
+      documentId: created.id,
+      artboardId: firstBoard.id,
+      caption: `${req.title} 关联画板`,
+    })
+  }
+  function handleSyncUiSnapshot(linkId: string, latestSnapshotId: string) {
+    if (!revision) return
+    const preview = uiPreviews.find(item => item.link.id === linkId)
+    const next = (revision.uiDesignLinks ?? []).map(item => item.id === linkId ? {
+      ...item,
+      snapshotId: latestSnapshotId,
+      ...(preview?.latestSnapshotVersionNumber ? { snapshotVersionNumber: preview.latestSnapshotVersionNumber } : {}),
+    } : item)
+    void saveUiLinks(next).catch(() => {})
+  }
+  function handleRemoveUiLink(linkId: string) {
+    if (!revision) return
+    const next = (revision.uiDesignLinks ?? []).filter(item => item.id !== linkId)
+    void saveUiLinks(next).catch(() => {})
+  }
+  function handleOpenBindUi(req: PrdRequirement) {
+    setBindUiReq(req)
+    void uiDesignApi.listDocuments().then(setUiDocuments).catch(() => {})
+  }
+  async function handleResolveRefinement(
+    candidateId: string,
+    decision: 'adopt' | 'discard',
+    options?: { force?: boolean; resolveComments?: boolean },
+  ): Promise<{ conflict?: boolean; error?: string }> {
+    if (!project || !scope.current || lock.current) return {}
+    lock.current = true; setBusy(true); setError('')
+    setOperation({ id: 'resolve-refine', state: 'pending' })
+    const signal = scope.current.signal
+    try {
+      const response = await fetch(`${endpoint}/prd/refine/${encodeURIComponent(candidateId)}/resolve`, {
+        method: 'POST',
+        signal,
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          version: project.version,
+          action: decision,
+          ...(options?.force ? { force: true } : {}),
+          ...(options?.resolveComments !== undefined ? { resolveComments: options.resolveComments } : {}),
+        }),
+      })
+      if (response.status === 401) invalidateAuth()
+      const data = await response.json().catch(() => null)
+      if (response.status === 409 && data?.code === 'TARGET_MODIFIED') {
+        setOperation({ id: 'resolve-refine', state: 'error', error: data.error || '目标功能已变化' })
+        await refresh(signal).catch(() => {})
+        return { conflict: true, error: typeof data.error === 'string' ? data.error : '目标功能已变化，请确认是否强制覆盖' }
+      }
+      if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : `处理失败 (${response.status})`)
+      acceptProject(data as RequirementProject)
+      if (!signal.aborted) setOperation({ id: 'resolve-refine', state: 'success' })
+      return {}
+    } catch (caught) {
+      if (!signal.aborted) {
+        const message = caught instanceof Error ? caught.message : '处理局部改写建议失败'
+        setError(message)
+        setOperation({ id: 'resolve-refine', state: 'error', error: message })
+      }
+      return { error: caught instanceof Error ? caught.message : '处理局部改写建议失败' }
+    } finally {
+      lock.current = false
+      if (!signal.aborted) setBusy(false)
+    }
+  }
   return <div className="workbench-shell">
     <RecordSidebar
       ariaLabel="需求项目"
@@ -508,8 +701,8 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                         <span>初始需求文件（可选，最多 7 个）</span>
                         <input ref={initialFileInput} type="file" multiple onChange={event => setInitialFiles(Array.from(event.target.files || []).slice(0, 7))} />
                         <Upload size={20} aria-hidden="true" />
-                        <strong>{initialFiles.length ? `已选 ${initialFiles.length} 个文件` : '点击选择需求文档或截图'}</strong>
-                        <small>支持 MD、TXT、PDF、PNG、JPG、WebP</small>
+                        <strong aria-hidden="true">{initialFiles.length ? `已选 ${initialFiles.length} 个文件` : '点击选择需求文档、技术契约或截图'}</strong>
+                        <small>支持 MD、TXT、PDF、DOCX、OpenAPI (JSON/YAML)、SQL、GraphQL、Proto、PNG/JPG/WebP</small>
                       </label>
                       {initialFiles.length > 0 && <ul className="requirements-file-pills">{initialFiles.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span><button type="button" aria-label={`移除 ${file.name}`} onClick={() => { setInitialFiles(previous => previous.filter((_, itemIndex) => itemIndex !== index)); if (initialFileInput.current && initialFiles.length === 1) initialFileInput.current.value = '' }}><X size={13} /></button></li>)}</ul>}
                     </div>
@@ -520,6 +713,8 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                   </div>
                   <div className="requirements-subcard">
                     <h4><GitBranch size={15} aria-hidden="true" />代码仓库（可选）</h4>
+                    <p className="requirements-card-description">全栈/Monorepo 项目推荐直接填写「全栈仓库」；前后端分离项目请分别填写「前端 / 后端仓库」（两种模式请二选一）。分析时平台会自动生成代码结构地图（Repo Map）并按真实文件路径查阅源码。</p>
+                    {repositoryConfigsConflict(initialRepositories) && <p className="requirements-error" role="alert">全栈单仓与前后端分仓不可同时填写，请保留其中一种仓库模式。</p>}
                     {repositoryRoles.map(role => <RepositoryFields key={role} role={role} config={initialRepositories[role]} onChange={config => setInitialRepositories(previous => ({ ...previous, [role]: config }))} />)}
                     <label className="repository-read-option"><input type="checkbox" checked={readOnCreate} onChange={event => setReadOnCreate(event.target.checked)} />创建时同时读取已填写仓库的快照</label>
                   </div>
@@ -627,9 +822,14 @@ function RequirementsPage({ projectId }: { projectId: string }) {
             {!project.sources.length && <p className="requirements-empty">暂无补充资料，可添加文件、链接或已有项目代码。</p>}
             {project.sources.length > 0 && <ul className="requirements-source-list" aria-label="原始资料列表" tabIndex={0}>{project.sources.map(source => <li key={source.id}>{source.kind === 'url' ? <Globe size={17} aria-hidden="true" /> : <FileText size={17} aria-hidden="true" />}<div><strong>{source.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码快照 · ${currentSources.includes(source) ? '当前' : '历史'}` : source.name}</strong><p>{source.kind === 'file' && source.name === 'existing-project-code.md' ? '代码快照（只读） · ' : ''}{source.kind === 'file' ? `${source.sizeBytes} B` : source.url}</p>{source.remoteCode && <><p>仓库地址：{source.remoteCode.repository}</p><p>分支：{source.remoteCode.branch || '默认分支'} · 模块目录：{source.remoteCode.directory || '仓库根目录'}</p></>}<details><summary>来源标识</summary><small>{source.id}</small>{source.remoteCode && <p>提交：{source.remoteCode.commit}</p>}</details></div><span className="requirements-badge">{source.kind === 'file' ? '文件' : '链接'}</span></li>)}</ul>}
             <details className="requirements-source-additions"><summary><Upload size={15} aria-hidden="true" />补充文件与链接<ChevronDown size={14} aria-hidden="true" /></summary>
-            <form onSubmit={event => { event.preventDefault(); run('upload', async signal => { const form = new FormData(); form.set('version', String(project.version)); files.forEach(file => form.append('files', file)); try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught } await refresh(signal); setFiles([]); if (fileInput.current) fileInput.current.value = '' }) }}><fieldset disabled={disabled}><label className={`requirements-upload-drop${files.length ? ' has-file' : ''}`}><span>补充文件</span><input ref={fileInput} type="file" multiple aria-label="补充文件" onChange={event => setFiles(Array.from(event.target.files || []))} /><strong aria-hidden="true">{files.length ? `已选 ${files.length} 个文件` : '选择要上传的资料文件'}</strong><small aria-hidden="true">单次最多 7 个文件 · 累计上限 30 MiB</small></label>{files.length > 0 && <ul className="requirements-file-pills">{files.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span></li>)}</ul>}<button disabled={!files.length}><Upload size={15} />上传资料</button></fieldset></form>
+            <form onSubmit={event => { event.preventDefault(); run('upload', async signal => { const form = new FormData(); form.set('version', String(project.version)); files.forEach(file => form.append('files', file)); try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught } await refresh(signal); setFiles([]); if (fileInput.current) fileInput.current.value = '' }) }}><fieldset disabled={disabled}><label className={`requirements-upload-drop${files.length ? ' has-file' : ''}`}><span>补充文件</span><input ref={fileInput} type="file" multiple aria-label="补充文件" onChange={event => setFiles(Array.from(event.target.files || []))} /><strong aria-hidden="true">{files.length ? `已选 ${files.length} 个文件` : '选择要上传的资料文件或技术契约'}</strong><small aria-hidden="true">支持 MD/TXT/PDF/DOCX、OpenAPI (JSON/YAML)、SQL、GraphQL、Proto 及截图 · 单次最多 7 个 · 累计 30 MiB</small></label>{files.length > 0 && <ul className="requirements-file-pills">{files.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span></li>)}</ul>}<button disabled={!files.length}><Upload size={15} />上传资料</button></fieldset></form>
             <form onSubmit={event => { event.preventDefault(); run('link', async signal => { await mutate('/sources', { url: url.trim() }, signal); setUrl('') }) }}><fieldset disabled={disabled}><label>补充链接<input type="url" placeholder="https://example.com/requirement" required value={url} onChange={event => setUrl(event.target.value)} /></label><button disabled={!/^https?:\/\//i.test(url.trim())}><Plus size={15} />添加链接</button></fieldset></form>
             </details>
+            <WorkspaceContextImporter
+              disabled={disabled}
+              loadCatalog={signal => request<RequirementContextCatalog>(`${endpoint}/context-catalog`, signal)}
+              onImport={payload => action(signal => mutate('/context-sources', payload, signal), 'context-import')}
+            />
             {feedback('sources')}
             {project.remoteCodeConfig && <p className="requirements-prewrap" style={{ overflowWrap: 'anywhere' }}>已保存的仓库配置：{project.remoteCodeConfig.repository} · {project.remoteCodeConfig.branch || '默认分支'} · {project.remoteCodeConfig.directory || '仓库根目录'}</p>}
             {repositoryRoles.map(role => { const config = project.repositories?.[role]; return config && <p key={role} className="repo-access-note">{repositoryLabels[role]}仓库：{config.repository} · {config.branch || '默认分支'} · {config.directory || '仓库根目录'}</p> })}
@@ -711,9 +911,50 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                 <span className="requirements-badge" data-confirmed={!!revision.confirmedAt || undefined}>PRD：{revision.confirmedAt ? '已确认' : '未确认'}</span>
                 <span className="requirements-badge" data-confirmed={!!(revision.designConfirmedAt || revision.noDesignConfirmedAt) || undefined}>设计：{revision.noDesignConfirmedAt ? '已确认无需界面' : revision.designConfirmedAt ? '已确认' : '未确认'}</span>
                 <details className="requirements-scope-disclosure"><summary>验证边界说明</summary><p className="requirements-limitations">验证范围：仅静态页面、映射与截图检查；未验证业务交互、接口或端到端流程。确认设计不代表交互验收通过，HTML 导出也是静态截图原型。</p></details>
+                {project.revisions.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={editing}
+                    aria-pressed={docView === 'diff'}
+                    onClick={() => setDocView(prev => prev === 'diff' ? 'doc' : 'diff')}
+                  >
+                    <GitCompareArrows size={15} aria-hidden="true" />
+                    {docView === 'diff' ? '返回在线文档' : '版本对比'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-pressed={commentsOpen}
+                  onClick={() => { setCommentsFocusReqId(selectedId || undefined); setCommentsOpen(prev => !prev) }}
+                >
+                  <MessageSquare size={15} aria-hidden="true" />
+                  {openCommentsCount > 0 ? `批注 (${openCommentsCount})` : `批注${revisionComments.length ? ` (${revisionComments.length})` : ''}`}
+                </button>
+                {revision.confirmedAt && !historical && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    title="基于当前已确认修订创建一份可在线编辑的新草稿修订，保留已有 UI 画板关联"
+                    onClick={() => run('fork-draft', async signal => {
+                      await mutate('/revisions/draft', {}, signal)
+                      setRevisionId('')
+                      setDocView('doc')
+                    })}
+                  >
+                    <Copy size={15} aria-hidden="true" />
+                    派生可编辑草稿
+                  </button>
+                )}
                 <button ref={reviewTrigger} data-review-toggle type="button" disabled={editing} onClick={() => setWideReview(true)}><Maximize2 size={15} />宽屏评审</button>
               </div>
             </div>
+            {docView === 'diff' && project.revisions.length > 1 && (
+              <PrdDiffView
+                revisions={project.revisions}
+                currentRevisionId={revision.id}
+                onClose={() => setDocView('doc')}
+              />
+            )}
             {validation && <details className="requirements-validation-strip" open><summary role="status"><span className="requirements-status-dot" data-status={validation.errors.length ? 'failed' : staticValidated ? 'completed' : 'needs_input'} aria-hidden="true" /><strong>静态设计检查：</strong><span>{validation.errors.length ? `发现 ${validation.errors.length} 项问题` : staticValidated ? '静态检查未报告错误 · 交互未验证' : '静态验证证据不完整，请重新检查设计 · 交互未验证'}</span><time dateTime={validation.at}>{formatTime(validation.at)}</time></summary><div className="requirements-validation-detail">{validation.errors.length > 0 && <ul>{validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}{Array.isArray(validation.limitations) && <ul aria-label="验证局限">{validation.limitations.filter((item): item is string => typeof item === 'string').map((item, index) => <li key={index}>{item}</li>)}</ul>}</div></details>}
             <dialog ref={reviewDialog} open className="requirements-review-dialog" data-business-focus={focusedBusiness || undefined} aria-label="审阅模式" onCancel={event => { event.preventDefault(); setWideReview(false) }}>
             {focusedBusiness ? <button className="business-close" data-review-toggle type="button" aria-label="关闭宽屏评审" title="关闭宽屏评审" onClick={() => setWideReview(false)}><X size={20} /></button> : <div className={`requirements-review-controls${wideReview ? ' requirements-review-dialog-heading' : ''}`}>
@@ -726,15 +967,125 @@ function RequirementsPage({ projectId }: { projectId: string }) {
             </div>}
             <fieldset className="requirements-mobile-switch requirements-segments"><legend className="requirements-sr-only">评审视图</legend>{[{ id: 'design', title: '设计' }, { id: 'prd', title: 'PRD' }].map(view => <label key={view.id}><input type="radio" name="requirements-mobile-view" checked={mobileView === view.id} onChange={() => setMobileView(view.id)} />{view.title}</label>)}</fieldset>
             <div className="requirements-review" data-mobile-view={mobileView} style={{ '--requirements-split': `${split}%` } as React.CSSProperties}>
-              <div className="requirements-prd-pane" tabIndex={0} role="region" aria-label="PRD 评审">{feedback('prd')}<PrdReview key={revision.id} prd={revision.prd} revision={revision} projectId={project.id} selectedId={selectedId} reviewMode={wideReview} edition={edition} onEditionChange={setEdition} activeNote={activeNote?.key} onNote={key => setNoteSelection({ revisionId: revision.id, key })} onRead={requirementId => setReading({ revisionId: revision.id, requirementId })} onSelect={setSelectedId} busy={busy || running || !synced} readOnly={focusedBusiness || historical || !!revision.confirmedAt || !analyzed || unresolved.length > 0} onEditing={setEditing} onSave={async (prd: StructuredPrd) => { await action(signal => mutate('/prd', { prd }, signal, 'PATCH'), 'save-prd'); setEditing(false) }} />
+              <div className="requirements-prd-pane" tabIndex={0} role="region" aria-label="PRD 评审">{feedback('prd')}<PrdReview
+                key={revision.id}
+                prd={revision.prd}
+                revision={revision}
+                projectId={project.id}
+                selectedId={selectedId}
+                reviewMode={wideReview}
+                edition={edition}
+                onEditionChange={setEdition}
+                activeNote={activeNote?.key}
+                onNote={key => setNoteSelection({ revisionId: revision.id, key })}
+                onRead={requirementId => setReading({ revisionId: revision.id, requirementId })}
+                onSelect={setSelectedId}
+                busy={busy || running || !synced}
+                readOnly={prdReadOnly}
+                onEditing={setEditing}
+                comments={revisionComments}
+                pendingRefinements={pendingRefinements}
+                uiPreviews={uiPreviews}
+                sourceIds={project.sources.map(item => item.id)}
+                onOpenComments={reqId => { setCommentsFocusReqId(reqId); setCommentsOpen(true) }}
+                onOpenRefine={(req, baseCandidate) => setRefineModalState({ requirement: req, baseCandidate })}
+                onResolveRefinement={handleResolveRefinement}
+                onOpenBindUi={handleOpenBindUi}
+                onSyncUiSnapshot={handleSyncUiSnapshot}
+                onRemoveUiLink={handleRemoveUiLink}
+                onOpenUiStudio={href => navigate(href)}
+                onSave={async (prd: StructuredPrd, saveMode: 'in-place' | 'new-revision' = 'new-revision') => {
+                  await action(signal => mutate('/prd', saveMode === 'in-place' ? { prd, editMode: 'in-place' } : { prd }, signal, 'PATCH'), 'save-prd')
+                  setEditing(false)
+                }}
+              />
                 {business && !historical && <>{(!revision.businessReview || revision.businessReview.changes.some(change => change.scope === 'ui' && !change.screenIds.length && revision.screens.length > 0)) && <button type="button" disabled={disabled || !currentPrd || !!unresolved.length} onClick={() => job('business-review')}><RefreshCw size={15} />整理业务变更</button>}
                   {(!reviewJob || operation?.state !== 'success') && feedback('business-review')}
                   {reviewJob && (!focusedBusiness || reviewJob.status !== 'succeeded') && <p role={reviewJob.status === 'failed' ? 'alert' : 'status'}>整理业务变更：{jobStatuses[reviewJob.status]}{reviewJob.error && ` · ${reviewJob.error}`}{reviewJob.status === 'running' && <button type="button" disabled={busy} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(reviewJob.id)}/cancel`, {}, signal))}>取消整理</button>}</p>}
                 </>}
               </div>
-              <div className="requirements-design-pane" tabIndex={0} role="region" aria-label="设计评审">{runningJob?.stage === 'design' || runningJob?.stage === 'validate' ? taskFeedback : null}{business ? <BusinessPreview key={`${revision.id}:${activeNote?.key}`} note={activeNote} revision={revision} projectId={project.id} /> : <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />}</div>
+              <div className="requirements-design-pane" tabIndex={0} role="region" aria-label="设计评审">
+                {!business && uiPreviews.length > 0 && (
+                  <div className="prd-design-pane-switcher" role="tablist" aria-label="设计视图来源">
+                    <button type="button" role="tab" aria-selected={designPaneMode === 'prototype'} onClick={() => setDesignPaneMode('prototype')}>
+                      静态原型 ({revision.screens.length})
+                    </button>
+                    <button type="button" role="tab" aria-selected={designPaneMode === 'ui-studio'} onClick={() => setDesignPaneMode('ui-studio')}>
+                      <Layers size={13} aria-hidden="true" /> UI 工作室活体画板 ({uiPreviews.length})
+                    </button>
+                  </div>
+                )}
+                {runningJob?.stage === 'design' || runningJob?.stage === 'validate' ? taskFeedback : null}
+                {business ? (
+                  <BusinessPreview key={`${revision.id}:${activeNote?.key}`} note={activeNote} revision={revision} projectId={project.id} />
+                ) : designPaneMode === 'ui-studio' && uiPreviews.length > 0 ? (
+                  <div className="prd-design-studio-stack">
+                    {uiPreviews.map(preview => (
+                      <EmbeddedUiDesignCard
+                        key={preview.link.id}
+                        item={preview}
+                        highlighted={selectedId === preview.link.requirementId || (reading.revisionId === revision.id && reading.requirementId === preview.link.requirementId)}
+                        busy={busy}
+                        onSyncLatestSnapshot={!prdReadOnly ? handleSyncUiSnapshot : undefined}
+                        onRemoveLink={!prdReadOnly ? handleRemoveUiLink : undefined}
+                        onOpenStudio={href => navigate(href)}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />
+                )}
+              </div>
             </div>
             </dialog>
+            <PrdCommentsDrawer
+              open={commentsOpen}
+              busy={busy}
+              canRefine={!prdReadOnly}
+              comments={revisionComments}
+              requirements={revision.prd.requirements}
+              focusRequirementId={commentsFocusReqId}
+              onClose={() => setCommentsOpen(false)}
+              onAddComment={async (anchor: RequirementDocCommentAnchor, body: string) => {
+                await action(signal => mutate('/comments', { revisionId: revision.id, anchor, body }, signal), 'comment')
+              }}
+              onReplyComment={async (commentId: string, body: string) => {
+                await action(signal => mutate(`/comments/${encodeURIComponent(commentId)}/replies`, { revisionId: revision.id, body }, signal), 'comment')
+              }}
+              onToggleStatus={async (commentId: string, status: 'open' | 'resolved') => {
+                await action(signal => mutate(`/comments/${encodeURIComponent(commentId)}`, { revisionId: revision.id, status }, signal, 'PATCH'), 'comment')
+              }}
+              onRefineWithComments={(reqId, commentIds) => {
+                const targetReq = revision.prd.requirements.find(item => item.id === reqId)
+                if (!targetReq) return
+                const existingCand = pendingRefinements.find(c => c.targetRequirementId === reqId)
+                setRefineModalState({ requirement: targetReq, baseCandidate: existingCand, initialCommentIds: commentIds })
+              }}
+            />
+            <PrdRefineModal
+              open={!!refineModalState}
+              busy={busy}
+              requirement={refineModalState?.requirement}
+              baseCandidate={refineModalState?.baseCandidate}
+              initialSelectedCommentIds={refineModalState?.initialCommentIds}
+              openComments={refineModalState
+                ? revisionComments.filter(c => c.status === 'open' && c.anchor.requirementId === refineModalState.requirement.id)
+                : []}
+              onClose={() => setRefineModalState(null)}
+              onSubmit={async payload => {
+                await action(signal => mutate('/prd/refine', payload, signal), 'refine-prd')
+                setRefineModalState(null)
+              }}
+            />
+            <BindUiDesignModal
+              open={!!bindUiReq}
+              busy={busy}
+              requirement={bindUiReq ?? undefined}
+              uiDocuments={uiDocuments}
+              onClose={() => setBindUiReq(null)}
+              onBind={handleBindUi}
+              onCreateAndBind={handleCreateAndBindUi}
+            />
             <details className="requirements-revision-feedback"><summary><MessageSquare size={16} aria-hidden="true" />修订意见<ChevronDown size={14} aria-hidden="true" /></summary><p>需求内容的修改走修订流程；单页设计调整请使用“调整原型”。</p>
             <form onSubmit={event => { event.preventDefault(); run('revision', async signal => { await mutate('/revisions', { instruction: instruction.trim() }, signal); setRevisionId(''); setSelectedId(''); setInstruction('') }) }}><fieldset disabled={disabled}><label>修订意见<textarea rows={3} placeholder="说明需要新增、修改或精简的业务规则，提交后将基于该修订重新分析…" required value={instruction} onChange={event => setInstruction(event.target.value)} /></label><button disabled={!instruction.trim()}><Plus size={15} />创建修订</button></fieldset></form>
             </details>

@@ -119,8 +119,10 @@ function validate(value: unknown): asserts value is RequirementProject {
   const project = value as unknown as RequirementProject
   if (project.repositories !== undefined) {
     object(project.repositories)
+    const keys = Object.keys(project.repositories)
+    requireValue(!(keys.includes('fullstack') && (keys.includes('frontend') || keys.includes('backend'))))
     for (const [role, config] of Object.entries(project.repositories)) {
-      requireValue(role === 'frontend' || role === 'backend')
+      requireValue(role === 'frontend' || role === 'backend' || role === 'fullstack')
       try { validateRemoteCodeInput(config) } catch { throw new RequirementContractError() }
     }
   }
@@ -163,7 +165,7 @@ function validate(value: unknown): asserts value is RequirementProject {
   }
   for (const source of project.sources) {
     object(source); text(source.id); text(source.name)
-    if (source.repositoryRole !== undefined) requireValue((source.repositoryRole === 'frontend' || source.repositoryRole === 'backend') && !!source.remoteCode && source.kind === 'file')
+    if (source.repositoryRole !== undefined) requireValue((source.repositoryRole === 'frontend' || source.repositoryRole === 'backend' || source.repositoryRole === 'fullstack') && !!source.remoteCode && source.kind === 'file')
     requireValue(['file', 'url'].includes(source.kind) && typeof source.sha256 === 'string' && /^[a-f0-9]{64}$/.test(source.sha256))
     requireValue(Number.isSafeInteger(source.sizeBytes) && source.sizeBytes >= 0)
     if (source.storageKey !== undefined) text(source.storageKey)
@@ -246,6 +248,72 @@ function validate(value: unknown): asserts value is RequirementProject {
         try { requirementPreviewPath(page.path) } catch { throw new RequirementContractError() }
         requireValue(/^[a-f0-9]{64}$/.test(page.fingerprint))
         object(page.image); text(page.image.id); text(page.image.storageKey); requireValue(page.image.kind === 'file' && /^[a-f0-9]{64}$/.test(page.image.sha256))
+      }
+    }
+    if (revision.comments !== undefined) {
+      requireValue(Array.isArray(revision.comments) && revision.comments.length <= 300)
+      const commentIds = new Set<string>()
+      for (const comment of revision.comments) {
+        object(comment); identifier(comment.id); requireValue(!commentIds.has(comment.id)); commentIds.add(comment.id)
+        text(comment.authorLogin); requireValue(comment.authorLogin.length > 0 && comment.authorLogin.length <= 120)
+        text(comment.body); requireValue(comment.body.trim().length > 0 && comment.body.length <= 4000)
+        requireValue(comment.status === 'open' || comment.status === 'resolved')
+        timestamp(comment.createdAt); timestamp(comment.updatedAt); requireValue(comment.updatedAt >= comment.createdAt)
+        if (comment.resolvedAt !== undefined) timestamp(comment.resolvedAt)
+        object(comment.anchor)
+        requireValue(['prd', 'requirement', 'spec-item', 'ui-link'].includes(String(comment.anchor.kind)))
+        text(comment.anchor.label); requireValue(comment.anchor.label.length > 0 && comment.anchor.label.length <= 200)
+        if (comment.anchor.requirementId !== undefined) { text(comment.anchor.requirementId); requireValue(comment.anchor.requirementId.length <= 80) }
+        if (comment.anchor.itemId !== undefined) { text(comment.anchor.itemId); requireValue(comment.anchor.itemId.length <= 80) }
+        requireValue(Array.isArray(comment.replies) && comment.replies.length <= 50)
+        const replyIds = new Set<string>()
+        for (const reply of comment.replies) {
+          object(reply); identifier(reply.id); requireValue(!replyIds.has(reply.id)); replyIds.add(reply.id)
+          text(reply.authorLogin); requireValue(reply.authorLogin.length > 0 && reply.authorLogin.length <= 120)
+          text(reply.body); requireValue(reply.body.trim().length > 0 && reply.body.length <= 4000)
+          timestamp(reply.createdAt)
+        }
+      }
+    }
+    if (revision.uiDesignLinks !== undefined) {
+      requireValue(Array.isArray(revision.uiDesignLinks) && revision.uiDesignLinks.length <= 120)
+      const linkIds = new Set<string>()
+      for (const entry of revision.uiDesignLinks) {
+        object(entry); identifier(entry.id); requireValue(!linkIds.has(entry.id)); linkIds.add(entry.id)
+        text(entry.requirementId); requireValue(entry.requirementId.length > 0 && entry.requirementId.length <= 80)
+        identifier(entry.documentId)
+        text(entry.artboardId); requireValue(/^[A-Za-z0-9_-]{1,80}$/.test(entry.artboardId))
+        if (entry.snapshotId !== undefined) identifier(entry.snapshotId)
+        if (entry.snapshotVersionNumber !== undefined) positive(entry.snapshotVersionNumber)
+        if (entry.pinnedNodeIds !== undefined) {
+          strings(entry.pinnedNodeIds)
+          requireValue(entry.pinnedNodeIds.length <= 24 && entry.pinnedNodeIds.every(nodeId => /^[A-Za-z0-9_-]{1,80}$/.test(nodeId)))
+        }
+        if (entry.caption !== undefined) { text(entry.caption); requireValue(entry.caption.length <= 300) }
+        timestamp(entry.linkedAt)
+      }
+    }
+    if (revision.prdRefinements !== undefined) {
+      requireValue(Array.isArray(revision.prdRefinements) && revision.prdRefinements.length <= 40)
+      const candIds = new Set<string>()
+      for (const cand of revision.prdRefinements) {
+        object(cand); identifier(cand.id); requireValue(!candIds.has(cand.id)); candIds.add(cand.id)
+        text(cand.targetRequirementId); requireValue(cand.targetRequirementId.length > 0 && cand.targetRequirementId.length <= 80)
+        text(cand.targetTitle); requireValue(cand.targetTitle.length <= 300)
+        text(cand.targetFingerprint); requireValue(/^[a-f0-9]{64}$/.test(cand.targetFingerprint))
+        text(cand.instruction); requireValue(cand.instruction.length > 0 && cand.instruction.length <= 4000)
+        if (cand.summary !== undefined) { text(cand.summary); requireValue(cand.summary.length <= 300) }
+        object(cand.refinedRequirement); text(cand.refinedRequirement.id); text(cand.refinedRequirement.title); text(cand.refinedRequirement.description)
+        requireValue(Array.isArray(cand.history) && cand.history.length >= 1 && cand.history.length <= 20)
+        for (const turn of cand.history) {
+          object(turn); text(turn.instruction); timestamp(turn.at)
+          if (turn.summary !== undefined) text(turn.summary)
+        }
+        if (cand.commentIds !== undefined) { strings(cand.commentIds); requireValue(cand.commentIds.length <= 50) }
+        if (cand.parentCandidateId !== undefined) identifier(cand.parentCandidateId)
+        requireValue(['pending', 'adopted', 'discarded'].includes(String(cand.status)))
+        timestamp(cand.createdAt)
+        if (cand.resolvedAt !== undefined) timestamp(cand.resolvedAt)
       }
     }
   }

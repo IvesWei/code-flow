@@ -81,7 +81,7 @@ const designHandoff = testingStorage.repository ? new DesignHandoff(testingStora
 registerTestingRoutes(app, testingStorage.repository, { root, authenticate: authenticatedUser, unavailableReason: testingStorage.error, codingStore: store, design: designHandoff })
 const launchGate = new CodingLaunchGate()
 const coding = new RequirementCodingHandoff(root, store, launchGate, (...args) => { void worker.execute(...args) })
-const requirementsService = registerRequirementsRoutes(app, requirementsStorage.repository, { root, coding, design: designHandoff, authenticate: authenticatedUser, unavailableReason: requirementsStorage.error })
+const requirementsService = registerRequirementsRoutes(app, requirementsStorage.repository, { root, coding, design: designHandoff, uiDesign: uiDesignStorage.repository, testing: testingStorage.repository, authenticate: authenticatedUser, unavailableReason: requirementsStorage.error })
 const uiDesignService = registerUiDesignRoutes(app, uiDesignStorage.repository, { root, authenticate: authenticatedUser, requirements: requirementsStorage.repository, unavailableReason: uiDesignStorage.error })
 app.use('/api', storageResponse(store))
 app.get('/api/copilot/models', async (request, response) => {

@@ -10,7 +10,8 @@ import type { RequirementSource } from '../../shared/requirements.js'
 
 export const SOURCE_MAX_BYTES = 10 * 1024 * 1024
 export const LINK_MAX_BYTES = 5 * 1024 * 1024
-const extensions = new Set(['md', 'txt', 'pdf', 'docx', 'png', 'jpg', 'jpeg', 'webp'])
+const textExtensions = new Set(['md', 'txt', 'json', 'yaml', 'yml', 'sql', 'graphql', 'gql', 'proto'])
+const extensions = new Set([...textExtensions, 'pdf', 'docx', 'png', 'jpg', 'jpeg', 'webp'])
 const decoder = new TextDecoder('utf-8', { fatal: true })
 export function validateSourceFile(name: string, buffer: Buffer): string {
   if (typeof name !== 'string' || name.length > 240 || /[\x00-\x1f\\/:]/.test(name) || !name.trim()) throw new Error('Invalid source filename')
@@ -18,10 +19,13 @@ export function validateSourceFile(name: string, buffer: Buffer): string {
   if (!extensions.has(ext) || !buffer.length || buffer.length > SOURCE_MAX_BYTES) throw new Error('Unsupported source type or size')
   const starts = (hex: string) => buffer.subarray(0, hex.length / 2).equals(Buffer.from(hex, 'hex'))
   let valid = false
-  if (ext === 'md' || ext === 'txt') {
+  if (textExtensions.has(ext)) {
     let text: string
     try { text = decoder.decode(buffer) } catch { throw new Error('Source text must be UTF-8') }
     valid = !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text) && !!text.trim() && !/^\s*(?:<!doctype\s+html|<html\b)/i.test(text)
+    if (valid && ext === 'json') {
+      try { JSON.parse(text) } catch { valid = false }
+    }
   } else if (ext === 'pdf') valid = buffer.subarray(0, 5).toString('ascii') === '%PDF-' && buffer.subarray(-1024).includes(Buffer.from('%%EOF'))
   else if (ext === 'png') valid = starts('89504e470d0a1a0a') && buffer.length >= 45 && buffer.subarray(12, 16).toString() === 'IHDR' && buffer.subarray(-8, -4).toString() === 'IEND'
   else if (ext === 'jpg' || ext === 'jpeg') valid = starts('ffd8ff') && buffer.subarray(-2).equals(Buffer.from('ffd9', 'hex'))
@@ -97,7 +101,7 @@ export async function readSourceFile(root: string, ownerId: number, projectId: s
   const prefix = `requirements/sources/${ownerSegment(ownerId)}/${projectSegment(projectId)}/`
   if (!source.storageKey?.startsWith(prefix)) throw new Error('Source outside owned storage')
   const filename = source.storageKey.slice(prefix.length)
-  if (!/^[a-f0-9-]{36}\.(md|txt|pdf|docx|png|jpg|jpeg|webp)$/.test(filename)) throw new Error('Invalid source storage key')
+  if (!/^[a-f0-9-]{36}\.(md|txt|json|yaml|yml|sql|graphql|gql|proto|pdf|docx|png|jpg|jpeg|webp)$/.test(filename)) throw new Error('Invalid source storage key')
   const path = resolve(directory, filename)
   if ((await lstat(path)).isSymbolicLink() || await realpath(path) !== path) throw new Error('Unsafe source file')
   const handle = await open(path, 'r')

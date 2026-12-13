@@ -23,6 +23,21 @@ test('questions and evidence reject unsafe, missing and malformed data', () => {
   assert.throws(() => validateEvidence([], [{ id: 'SRC-1' } as never]))
   assert.throws(() => validateEvidence([{ sourceId: 'other', summary: 'text', limitations: '' }], []))
 })
+test('analysis array diagnostics identify the offending list and counts without copying question contents', () => {
+  const question = { id: 'Q1', priority: 'P0', text: 'PRIVATE', impact: 'Data', choices: ['a', 'b'], recommendation: 'a' }
+  for (const [questions, expected] of [
+    [Array(10).fill(question), /questions.*实际 10 条，最多 9 条/],
+    [[question, { ...question, id: 'Q2', choices: ['a', 'b', 'c', 'd', 'e'] }], /questions\[1\]\.choices.*实际 5 条，最多 4 条/],
+    [[{ ...question, choices: ['a'] }], /questions\[0\]\.choices.*实际 1 条，至少 2 条/],
+  ] as const) {
+    assert.throws(() => validateQuestions(questions), error => {
+      const diagnostic = requirementDiagnostic(error, 'parse')
+      assert.match(diagnostic.message, expected)
+      assert.doesNotMatch(diagnostic.message, /PRIVATE/)
+      return true
+    })
+  }
+})
 test('screens require actual mapping, coverage and standalone local content', () => {
   const screen = { id: 'S1', title: 'List', state: 'normal', requirementIds: ['REQ-1'], acceptanceIds: ['AC-1'], html: '<!doctype html><html><body><main data-requirement-id="REQ-1">Records</main><script>document.querySelector("main").onclick = () => {};</script></body></html>' }
   assert.equal(validateScreens([screen], prdFixture).length, 1)

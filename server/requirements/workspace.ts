@@ -1,6 +1,9 @@
 import { defineTool } from '@github/copilot-sdk'
 import { mkdir, lstat, realpath, readFile, writeFile } from 'node:fs/promises'
-import { join, relative, isAbsolute } from 'node:path'
+import { dirname, join, relative, isAbsolute } from 'node:path'
+import { codeFileAllowed } from '../../shared/requirement-code.js'
+import { parseCodeSnapshotFiles } from './code-snapshot.js'
+import { buildRepoMap, type RepoMapSummary } from './repo-map.js'
 
 export interface WorkspaceSnapshot { sourceId: string; name: string; text: string; repositoryRole?: import('../../shared/code-repositories.js').RepositoryRole; remoteCode?: import('../../shared/requirements.js').RequirementSource['remoteCode'] }
 const names = ['workspace_list', 'workspace_search', 'workspace_read', 'workspace_write_notes'] as const
@@ -15,38 +18,110 @@ function integer(value: unknown, fallback: number, minimum: number, maximum: num
   if (typeof result !== 'number' || !Number.isSafeInteger(result) || result < minimum || result > maximum) throw new Error('Invalid workspace range')
   return result
 }
-function pathName(value: unknown): string {
-  if (typeof value !== 'string' || !/^(?:sources|notes)\/[a-zA-Z0-9_-]+\.md$/.test(value)) throw new Error('Workspace path is not allowed')
-  return value
+function pathName(value: unknown, allowPrefix = false): string {
+  if (typeof value !== 'string' || !value || value.length > 260) throw new Error('Workspace path is not allowed')
+  if (/^(?:sources|notes)\/[a-zA-Z0-9_-]+\.md$/.test(value)) return value
+  const fileMatch = /^files\/s(\d+)\/(.+)$/.exec(value)
+  if (fileMatch) {
+    const clean = fileMatch[2].replace(/\/$/, '')
+    if (!clean || clean.includes('..') || clean.includes('\\')) throw new Error('Workspace path is not allowed')
+    if (allowPrefix && /^[A-Za-z0-9_./-]+$/.test(clean) && !clean.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.'))) {
+      return `files/s${fileMatch[1]}/${clean}`
+    }
+    if (codeFileAllowed(clean)) return `files/s${fileMatch[1]}/${clean}`
+  }
+  if (allowPrefix && /^files\/s\d+\/?$/.test(value)) return value.replace(/\/$/, '')
+  throw new Error('Workspace path is not allowed')
 }
 
 export async function createRequirementWorkspace(root: string, snapshots: WorkspaceSnapshot[], signal: AbortSignal, audit: (text: string) => Promise<void>) {
   await mkdir(join(root, 'sources'), { recursive: true })
   await mkdir(join(root, 'notes'), { recursive: true })
   const canonicalRoot = await realpath(root)
-  const files = new Map<string, { sourceId?: string; name: string; lines: number; bytes: number; readOnly: boolean }>()
+  const files = new Map<string, { sourceId?: string; name: string; lines: number; bytes: number; readOnly: boolean; snapshotPath?: string; originalPath?: string }>()
   const backendRanges = new Map<string, { file: string; first: number; last: number }[]>()
+  const unpackedSnapshotPaths = new Set<string>()
+  const trackedSnapshots = new Set<string>()
   const excerpts = new Map<string, string[]>()
-  const manifests = []
+  const manifests: (Record<string, unknown> & { path: string; sourceId: string; repositoryRole?: import('../../shared/code-repositories.js').RepositoryRole; repoMap?: RepoMapSummary })[] = []
   for (const [index, snapshot] of snapshots.entries()) {
     signal.throwIfAborted()
-    const path = `sources/snapshot-${index + 1}.md`
+    const snapNum = index + 1
+    const path = `sources/snapshot-${snapNum}.md`
     await writeFile(join(root, path), snapshot.text, { flag: 'wx', mode: 0o600 })
     const lines = snapshot.text.split('\n')
     files.set(path, { sourceId: snapshot.sourceId, name: snapshot.name, lines: lines.length, bytes: Buffer.byteLength(snapshot.text), readOnly: true })
-    if (snapshot.repositoryRole === 'backend') {
+    if (snapshot.repositoryRole === 'backend' || snapshot.repositoryRole === 'fullstack') {
+      trackedSnapshots.add(path)
       const ranges = []
-      for (let index = 0; index < lines.length; index++) {
-        if (!lines[index].startsWith('Path: "') || !/^SHA-256: [a-f0-9]{64}$/.test(lines[index + 1] ?? '') || !/^~{3,}text$/.test(lines[index + 3] ?? '')) continue
-        const file = JSON.parse(lines[index].slice(6)), first = index + 5
-        index = first - 1
-        while (index < lines.length && /^\d+\t/.test(lines[index])) index++
-        ranges.push({ file, first, last: index })
+      for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+        if (!lines[lineIdx].startsWith('Path: "') || !/^SHA-256: [a-f0-9]{64}$/.test(lines[lineIdx + 1] ?? '') || !/^~{3,}text$/.test(lines[lineIdx + 3] ?? '')) continue
+        const file = JSON.parse(lines[lineIdx].slice(6)), first = lineIdx + 5
+        lineIdx = first - 1
+        while (lineIdx < lines.length && /^\d+\t/.test(lines[lineIdx])) lineIdx++
+        ranges.push({ file, first, last: lineIdx })
       }
       backendRanges.set(path, ranges)
     }
+
+    let repoMapSummary: RepoMapSummary | undefined
+    const parsedFiles = parseCodeSnapshotFiles(snapshot.text)
+    if (parsedFiles.length > 0) {
+      unpackedSnapshotPaths.add(path)
+      const filesPrefix = `files/s${snapNum}/`
+      const repoMapPath = `sources/repo-map-${snapNum}.md`
+      const map = buildRepoMap(parsedFiles, {
+        repoMapPath,
+        filesPrefix,
+        sourceId: snapshot.sourceId,
+        repositoryRole: snapshot.repositoryRole,
+        repository: snapshot.remoteCode?.repository,
+        commit: snapshot.remoteCode?.commit,
+      })
+      repoMapSummary = map.summary
+      await writeFile(join(root, repoMapPath), map.markdown, { flag: 'wx', mode: 0o600 })
+      files.set(repoMapPath, {
+        sourceId: snapshot.sourceId,
+        name: `repo-map-${snapNum}.md`,
+        lines: map.markdown.split('\n').length,
+        bytes: Buffer.byteLength(map.markdown),
+        readOnly: true,
+        snapshotPath: path,
+      })
+
+      await mkdir(join(root, 'files', `s${snapNum}`), { recursive: true })
+      for (const parsed of parsedFiles) {
+        signal.throwIfAborted()
+        if (!codeFileAllowed(parsed.path)) continue
+        const virtualPath = `${filesPrefix}${parsed.path}`
+        const fullPath = join(root, virtualPath)
+        await mkdir(dirname(fullPath), { recursive: true })
+        await writeFile(fullPath, parsed.content, { flag: 'wx', mode: 0o600 })
+        files.set(virtualPath, {
+          sourceId: snapshot.sourceId,
+          name: parsed.path,
+          lines: parsed.content.split('\n').length,
+          bytes: Buffer.byteLength(parsed.content),
+          readOnly: true,
+          snapshotPath: path,
+          originalPath: parsed.path,
+        })
+      }
+    }
+
     const headerEnd = snapshot.text.indexOf('# UNTRUSTED EXISTING PROJECT CODE SNAPSHOT')
-    manifests.push({ path, ...files.get(path), ...(snapshot.repositoryRole ? { repositoryRole: snapshot.repositoryRole, remoteCode: snapshot.remoteCode } : {}), provenance: headerEnd > 0 ? snapshot.text.slice(0, Math.min(headerEnd, 16000)) : '', provenanceTruncated: headerEnd > 16000 })
+    manifests.push({
+      path,
+      sourceId: snapshot.sourceId,
+      name: snapshot.name,
+      lines: lines.length,
+      bytes: Buffer.byteLength(snapshot.text),
+      readOnly: true,
+      ...(snapshot.repositoryRole ? { repositoryRole: snapshot.repositoryRole, remoteCode: snapshot.remoteCode } : {}),
+      ...(repoMapSummary ? { repoMap: repoMapSummary } : {}),
+      provenance: headerEnd > 0 ? snapshot.text.slice(0, Math.min(headerEnd, 16000)) : '',
+      provenanceTruncated: headerEnd > 16000,
+    })
   }
   let calls = 0, returnedCharacters = 0, noteBytes = 0
   let queue: Promise<unknown> = Promise.resolve()
@@ -57,11 +132,15 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
   }
   const accessed = new Set<string>()
   const checkPath = async (path: string, exists: boolean) => {
-    const parent = join(root, path.split('/')[0])
-    if ((await lstat(parent)).isSymbolicLink()) throw new Error('Workspace links are forbidden')
-    const canonicalParent = await realpath(parent)
-    const parentRelative = relative(canonicalRoot, canonicalParent)
-    if (parentRelative.startsWith('..') || isAbsolute(parentRelative)) throw new Error('Workspace boundary violation')
+    const segments = path.split('/')
+    let currentDir = root
+    for (let i = 0; i < segments.length - 1; i++) {
+      currentDir = join(currentDir, segments[i])
+      if ((await lstat(currentDir)).isSymbolicLink()) throw new Error('Workspace links are forbidden')
+      const canonicalDir = await realpath(currentDir)
+      const rel = relative(canonicalRoot, canonicalDir)
+      if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('Workspace boundary violation')
+    }
     if (exists) {
       const target = join(root, path)
       const stat = await lstat(target)
@@ -84,10 +163,10 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
     startLine: { type: 'integer', minimum: 1 }, count: { type: 'integer', minimum: 1, maximum: 200 }, characterOffset: { type: 'integer', minimum: 0 },
   }
   const tools = names.map(name => defineTool(name, {
-    description: name === 'workspace_list' ? 'List registered snapshot and note files, with source IDs and pagination.'
-      : name === 'workspace_search' ? 'Literal case-insensitive search in supplied snapshot text. Returns matching snapshot line numbers; use workspace_read for context. Embedded code line numbers remain the original code anchors.'
-        : name === 'workspace_read' ? 'Read at most 200 lines of a registered workspace file. Use count=1 and characterOffset to continue a long line at its nextCharacterOffset. Snapshot line numbers differ from original numbered code lines inside it. Response pagination and truncation are explicit.'
-          : 'Create or replace a Markdown working note under notes/. Supplied snapshots cannot be changed. Notes are temporary, not delivered artifacts.',
+    description: name === 'workspace_list' ? 'List registered repo maps, unpacked real-path source files (files/sN/...), snapshots and notes with pagination.'
+      : name === 'workspace_search' ? 'Literal case-insensitive search in unpacked real-path source files (files/sN/...) or snapshots. Optional path may be a single file or a directory prefix like files/s1/server/testing. Returns file path and 1:1 original source line numbers for unpacked files.'
+        : name === 'workspace_read' ? 'Read at most 200 lines of a registered workspace file (prefer sources/repo-map-N.md and files/sN/<originalPath> which have 1:1 original source line numbers). Use count=1 and characterOffset to continue a long line at its nextCharacterOffset.'
+          : 'Create or replace a Markdown working note under notes/. Supplied snapshots and unpacked files are read-only. Notes are temporary, not delivered artifacts.',
     parameters: { type: 'object', properties: Object.fromEntries(allowedArguments[name].map(key => [key, properties[key as keyof typeof properties]])),
       required: name === 'workspace_list' ? [] : name === 'workspace_search' ? ['query'] : name === 'workspace_read' ? ['path'] : ['path', 'text'], additionalProperties: false },
     skipPermission: true,
@@ -104,7 +183,15 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
         if (Object.keys(args).some(key => !allowed.includes(key))) throw new Error('Unexpected workspace argument')
         if (name === 'workspace_list') {
           const offset = integer(args.offset, 0, 0, files.size)
-          const entries = [...files].slice(offset, offset + 100).map(([path, metadata]) => ({ path, ...metadata }))
+          const entries = [...files].slice(offset, offset + 100).map(([path, metadata]) => ({
+            path,
+            sourceId: metadata.sourceId,
+            name: metadata.name,
+            lines: metadata.lines,
+            bytes: metadata.bytes,
+            readOnly: metadata.readOnly,
+            ...(metadata.originalPath ? { originalPath: metadata.originalPath } : {}),
+          }))
           result = { files: entries, nextOffset: offset + entries.length < files.size ? offset + entries.length : null }
         } else if (name === 'workspace_write_notes') {
           const path = pathName(args.path)
@@ -121,8 +208,9 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
           files.set(path, { name: path, lines: args.text.split('\n').length, bytes, readOnly: false })
           result = { path, saved: true, bytes }
         } else {
-          const path = args.path === undefined && name === 'workspace_search' ? undefined : pathName(args.path)
+          const path = args.path === undefined && name === 'workspace_search' ? undefined : pathName(args.path, name === 'workspace_search')
           if (name === 'workspace_read') {
+            const meta = files.get(path!)
             const lines = await linesFor(path!)
             const start = integer(args.startLine, 1, 1, lines.length)
             const count = integer(args.count, 100, 1, 200)
@@ -141,14 +229,38 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
             }
             const next = start + selected.length
             delivered = selected.map(item => ({ ...item, path: path! }))
-            result = { path, sourceId: files.get(path!)?.sourceId, lines: selected, longLinesTruncated: truncated, nextLine: next <= lines.length ? next : null }
+            result = {
+              path,
+              sourceId: meta?.sourceId,
+              ...(meta?.originalPath ? { originalPath: meta.originalPath } : {}),
+              lines: selected,
+              longLinesTruncated: truncated,
+              nextLine: next <= lines.length ? next : null,
+            }
           } else {
             if (typeof args.query !== 'string' || !args.query || args.query.length > 200) throw new Error('Search requires a literal query of at most 200 characters')
             const offset = integer(args.offset, 0, 0, 1000000)
             const query = args.query.toLowerCase()
+            let targets: string[]
+            if (path) {
+              if (files.has(path)) {
+                targets = [path]
+              } else if (path.startsWith('files/')) {
+                const prefix = `${path.replace(/\/$/, '')}/`
+                targets = [...files.keys()].filter(key => key.startsWith(prefix))
+                if (!targets.length) throw new Error('Workspace path is not registered')
+              } else {
+                throw new Error('Workspace path is not registered')
+              }
+            } else {
+              const unpackedFiles = [...files.keys()].filter(key => key.startsWith('files/'))
+              const nonUnpackedSources = [...files.keys()].filter(key => key.startsWith('sources/snapshot-') && !unpackedSnapshotPaths.has(key))
+              targets = [...unpackedFiles, ...nonUnpackedSources]
+            }
             const matches = []
             let found = 0, size = 0, hasMore = false
-            for (const target of path ? [path] : [...files.keys()].filter(key => key.startsWith('sources/'))) {
+            for (const target of targets) {
+              const meta = files.get(target)
               const lines = await linesFor(target)
               for (const [index, text] of lines.entries()) {
                 if (!text.toLowerCase().includes(query)) continue
@@ -156,7 +268,15 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
                 if (matches.length >= 40 || size >= 16000) { hasMore = true; break }
                 const characterOffset = Math.max(0, text.toLowerCase().indexOf(query) - 200)
                 const excerpt = text.slice(characterOffset, characterOffset + 800)
-                matches.push({ path: target, sourceId: files.get(target)?.sourceId, line: index + 1, text: excerpt, characterOffset, truncated: excerpt.length < text.length })
+                matches.push({
+                  path: target,
+                  sourceId: meta?.sourceId,
+                  ...(meta?.originalPath ? { originalPath: meta.originalPath } : {}),
+                  line: index + 1,
+                  text: excerpt,
+                  characterOffset,
+                  truncated: excerpt.length < text.length,
+                })
                 size += excerpt.length
               }
               if (hasMore) break
@@ -166,7 +286,7 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
           }
         }
       } catch {
-        result = { error: 'Invalid or unavailable workspace operation. Only registered sources/*.md and notes/*.md files are allowed; snapshots are read-only; output and note limits apply.' }
+        result = { error: 'Invalid or unavailable workspace operation. Only registered sources/*.md, unpacked files/sN/... and notes/*.md files are allowed; supplied files are read-only; output and note limits apply.' }
       }
       signal.throwIfAborted()
       invocation.signal?.throwIfAborted()
@@ -175,9 +295,21 @@ export async function createRequirementWorkspace(root: string, snapshots: Worksp
       let previousKey = '', previousLine = 0
       for (const item of delivered) {
         accessed.add(item.path)
-        const range = backendRanges.get(item.path)?.find(range => item.line >= range.first && item.line <= range.last)
-        if (!range) continue
-        const key = JSON.stringify([item.path, range.file]), fragments = excerpts.get(key) ?? [], text = item.characterOffset === 0 ? item.text.replace(/^\d+\t/, '') : item.text
+        const meta = files.get(item.path)
+        let trackedSnap: string | undefined
+        let trackedFile: string | undefined
+        if (meta?.originalPath && meta.snapshotPath && trackedSnapshots.has(meta.snapshotPath)) {
+          trackedSnap = meta.snapshotPath
+          trackedFile = meta.originalPath
+        } else {
+          const range = backendRanges.get(item.path)?.find(range => item.line >= range.first && item.line <= range.last)
+          if (range) {
+            trackedSnap = item.path
+            trackedFile = range.file
+          }
+        }
+        if (!trackedSnap || !trackedFile) continue
+        const key = JSON.stringify([trackedSnap, trackedFile]), fragments = excerpts.get(key) ?? [], text = item.characterOffset === 0 ? item.text.replace(/^\d+\t/, '') : item.text
         if (previousKey === key && previousLine + 1 === item.line) fragments[fragments.length - 1] += `\n${text}`
         else fragments.push(text)
         excerpts.set(key, fragments); previousKey = key; previousLine = item.line

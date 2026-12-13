@@ -2,6 +2,8 @@ import type { Express, Request, Response } from 'express'
 import multer from 'multer'
 import { readRequirementScreenshot } from '../requirements/artifacts.js'
 import type { RequirementRepository } from '../../shared/requirements.js'
+import type { TestingRepository } from '../../shared/testing.js'
+import type { UiDesignRepository } from '../../shared/ui-design.js'
 import { allowedWorkbenchOrigin } from '../security/access.js'
 import type { RequirementCodingHandoff } from '../requirements/coding-handoff.js'
 import type { DesignHandoff } from '../testing/design-handoff.js'
@@ -13,15 +15,17 @@ import { RequirementContractError, RequirementConflictError, RequirementStorageU
 
 export interface RequirementsRouteOptions {
   root: string
-  authenticate(request: Request): Promise<{ ownerId: number; token: string } | undefined>
+  authenticate(request: Request): Promise<{ ownerId: number; token: string; login?: string } | undefined>
   service?: RequirementService
   coding?: RequirementCodingHandoff
   design?: DesignHandoff
+  uiDesign?: UiDesignRepository
+  testing?: Pick<TestingRepository, 'list' | 'get'>
   unavailableReason?: string
 }
-type RequirementRequest = Request<{ id: string; jobId: string; screenId: string; entryId: string }>
+type RequirementRequest = Request<{ id: string; jobId: string; screenId: string; entryId: string; candidateId: string; commentId: string }>
 function sendError(response: Response, error: unknown) {
-  if (error instanceof RequirementServiceError) return response.status(error.statusCode).json({ error: error.message })
+  if (error instanceof RequirementServiceError) return response.status(error.statusCode).json({ error: error.message, ...(error.code ? { code: error.code } : {}) })
   if (error instanceof RequirementConflictError) return response.status(409).json({ error: 'Project changed; refresh and retry' })
   if (error instanceof RequirementContractError) return response.status(400).json({ error: 'Invalid requirement data' })
   if (error instanceof RequirementStorageUnavailableError) return response.status(503).json({ error: 'Requirement storage unavailable' })
@@ -36,10 +40,10 @@ function mutation(value: unknown, fields: string[], multipart = false) {
   return { ...rest, expectedVersion }
 }
 export function registerRequirementsRoutes(app: Express, repository: RequirementRepository | undefined, options: RequirementsRouteOptions): RequirementService | undefined {
-  const service = options.service ?? (repository ? new RequirementService(repository, options.root) : undefined)
+  const service = options.service ?? (repository ? new RequirementService(repository, options.root, { uiDesign: options.uiDesign, testing: options.testing }) : undefined)
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: SOURCE_MAX_BYTES, files: 7, fields: 1, parts: 8, fieldSize: 32 } }).array('files', 7)
-  type User = { ownerId: number; token: string }
-  const route = (method: 'get' | 'post' | 'patch', path: string, action: (request: RequirementRequest, response: Response, user: User) => Promise<unknown>) => {
+  type User = { ownerId: number; token: string; login?: string }
+  const route = (method: 'get' | 'post' | 'patch' | 'put', path: string, action: (request: RequirementRequest, response: Response, user: User) => Promise<unknown>) => {
     app[method](`/api/requirements/projects${path}`, async (request: RequirementRequest, response) => {
       response.set('Cache-Control', 'no-store')
       response.set('X-Content-Type-Options', 'nosniff')
@@ -104,6 +108,8 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
     const files = multipart ? (request.files as Express.Multer.File[] || []).map(file => ({ name: uploadName(file.originalname), buffer: file.buffer })) : []
     return response.json(await service!.addSources(user.ownerId, request.params.id, body, files, user.token))
   })
+  route('get', '/:id/context-catalog', async (request, response, user) => response.json(await service!.listContextCatalog(user.ownerId, request.params.id)))
+  route('post', '/:id/context-sources', async (request, response, user) => response.status(201).json(await service!.importContextSource(user.ownerId, request.params.id, mutation(request.body, ['kind', 'targetId', 'revisionId', 'snapshotId']))))
   route('post', '/:id/code-snapshot', async (request, response, user) => response.json(await service!.addCodeSnapshot(user.ownerId, request.params.id, mutation(request.body, ['files']))))
   route('post', '/:id/remote-code-snapshot', async (request, response, user) => {
     const controller = new AbortController()
@@ -113,7 +119,25 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
     finally { response.removeListener('close', disconnect) }
   })
   route('post', '/:id/answers', async (request, response, user) => response.json(await service!.answers(user.ownerId, request.params.id, mutation(request.body, ['answers']))))
-  route('patch', '/:id/prd', async (request, response, user) => response.json(await service!.editPrd(user.ownerId, request.params.id, mutation(request.body, ['prd']))))
+  route('patch', '/:id/prd', async (request, response, user) => response.json(await service!.editPrd(user.ownerId, request.params.id, mutation(request.body, ['prd', 'editMode']))))
+  route('post', '/:id/revisions/draft', async (request, response, user) => response.status(201).json(await service!.forkDraftRevision(user.ownerId, request.params.id, mutation(request.body, []))))
+  route('post', '/:id/prd/refine', async (request, response, user) => {
+    const controller = new AbortController()
+    const disconnect = () => { if (!response.writableEnded) controller.abort() }
+    response.once('close', disconnect)
+    try { return response.json(await service!.refinePrdRequirement(user.ownerId, request.params.id, mutation(request.body, ['requirementId', 'instruction', 'commentIds', 'baseCandidateId']), user.token, controller.signal)) }
+    finally { response.removeListener('close', disconnect) }
+  })
+  route('post', '/:id/prd/refine/:candidateId/resolve', async (request, response, user) => response.json(await service!.resolvePrdRefinement(user.ownerId, request.params.id, request.params.candidateId, mutation(request.body, ['action', 'force', 'resolveComments']))))
+  route('post', '/:id/comments', async (request, response, user) => response.status(201).json(await service!.addComment(user.ownerId, request.params.id, user.login || `user-${user.ownerId}`, mutation(request.body, ['revisionId', 'anchor', 'body']))))
+  route('post', '/:id/comments/:commentId/replies', async (request, response, user) => response.status(201).json(await service!.replyComment(user.ownerId, request.params.id, request.params.commentId, user.login || `user-${user.ownerId}`, mutation(request.body, ['revisionId', 'body']))))
+  route('patch', '/:id/comments/:commentId', async (request, response, user) => response.json(await service!.updateCommentStatus(user.ownerId, request.params.id, request.params.commentId, mutation(request.body, ['revisionId', 'status']))))
+  route('get', '/:id/ui-design-previews', async (request, response, user) => {
+    const query = requirementObject(request.query, ['revision'])
+    const rev = query.revision === undefined ? undefined : typeof query.revision === 'string' ? query.revision : (() => { throw new RequirementServiceError(400, 'revision 无效') })()
+    return response.json(await service!.listUiDesignPreviews(user.ownerId, request.params.id, rev))
+  })
+  route('put', '/:id/ui-design-links', async (request, response, user) => response.json(await service!.setUiDesignLinks(user.ownerId, request.params.id, mutation(request.body, ['revisionId', 'links']))))
   route('patch', '/:id/design', async (request, response, user) => response.json(await service!.editDesign(user.ownerId, request.params.id, mutation(request.body, ['screens']))))
   route('post', '/:id/revisions', async (request, response, user) => response.json(await service!.revise(user.ownerId, request.params.id, mutation(request.body, ['instruction']))))
   route('post', '/:id/confirm', async (request, response, user) => response.json(await service!.confirm(user.ownerId, request.params.id, mutation(request.body, ['target']))))

@@ -12,6 +12,7 @@ export async function resolveRepositoryPlan(value: unknown, sources: Requirement
     return { ...validateRemoteCodeInput(settings), role, writable, reviewedHead, baseCommit }
   }).sort((left, right) => repositoryRoles.indexOf(left.role) - repositoryRoles.indexOf(right.role))
   if (!selections.some(item => item.writable) || new Set(selections.map(item => item.role)).size !== selections.length) throw new Error('请至少授权修改一端，仓库角色不能重复')
+  if (selections.some(item => item.role === 'fullstack') && selections.length > 1) throw new Error('全栈仓库与前后端分仓配置不可同时混用')
   if (configured && (Object.keys(configured).length !== selections.length || selections.some(item => !configured[item.role] || !sameSource(configured[item.role]!, item)))) throw new Error('项目仓库配置已变化，请刷新后重新确认')
   const targets: CodingRepositoryTarget[] = []
   for (const selection of selections) {

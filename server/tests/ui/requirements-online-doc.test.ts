@@ -1,0 +1,360 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer } from 'vite'
+import react from '@vitejs/plugin-react'
+import { chromium } from 'playwright-core'
+import { expect } from '@playwright/test'
+import { executionEnvironment } from '../../execution/execution-environment.js'
+import type {
+  RequirementProject,
+  RequirementUiDesignPreviewItem,
+  StructuredPrd,
+} from '../../../shared/requirements.js'
+import { createStarterLibrary } from '../../ui-design/presets.js'
+import { dualPrdFixture } from '../fixtures/dual-prd.js'
+
+const at = '2026-12-12T08:00:00.000Z'
+const projectId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const rev1Id = '11111111-1111-4111-8111-111111111111'
+const rev2Id = '22222222-2222-4222-8222-222222222222'
+const uiDocId = '33333333-3333-4333-8333-333333333333'
+const root = '/api/requirements/projects'
+
+const basePrd: StructuredPrd = {
+  title: '订单中心在线 PRD',
+  summary: '支持订单列表查询与快速创建，包含字段约束、异常策略与活体 UI 关联。',
+  blocks: [
+    { id: 'B1', module: '订单维护', title: '订单主列表', content: '订单创建与查询主流程', sourceIds: [], requirementIds: ['REQ1', 'REQ2'] },
+  ],
+  requirements: [
+    {
+      id: 'REQ1',
+      title: '新建订单',
+      scenario: '运营人员点击新建订单按钮录入单据',
+      description: '录入客户与商品信息并提交保存',
+      fields: [{ name: '订单号', description: '唯一业务单号' }],
+      sourceIds: [],
+      acceptance: [{ id: 'ACC1', text: '返回新生成的订单号并刷新列表' }],
+    },
+    {
+      id: 'REQ2',
+      title: '按状态筛选订单',
+      scenario: '在订单列表按状态筛选记录',
+      description: '选择订单状态后重新拉取匹配订单列表',
+      fields: [{ name: '订单状态', description: '待处理或已完成' }],
+      sourceIds: [],
+      acceptance: [{ id: 'ACC2', text: '仅展示符合所选状态的订单记录' }],
+    },
+  ],
+}
+
+function makePrdV2(titleSuffix = ''): StructuredPrd {
+  const base = dualPrdFixture(basePrd)
+  if (titleSuffix) base.title = `${base.title}${titleSuffix}`
+  return base
+}
+
+test('online PRD editor, revision diff, block comments, local AI refine & live UI embed work across 4 responsive widths', { timeout: 120000 }, async () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'codeflow-online-doc-ui-'))
+  const server = await createServer({
+    configFile: false,
+    envDir: false,
+    cacheDir: join(temporary, '.vite'),
+    plugins: [react()],
+    server: { host: '127.0.0.1', port: 0, watch: null },
+  })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+
+  const prdRev1 = makePrdV2(' · 初版')
+  const prdRev2 = makePrdV2(' · 在线修订草稿')
+  const firstReqId = prdRev2.requirements[0].id
+
+  const project: RequirementProject = {
+    schemaVersion: 1,
+    id: projectId,
+    ownerId: 7,
+    version: 5,
+    title: '在线文档协作与活体设计联调项目',
+    description: '验证结构化在线编辑、修订 Diff、块级批注、局部 AI 改写与 UI 活体画板嵌入',
+    modelId: 'auto',
+    createdAt: at,
+    updatedAt: at,
+    status: 'prd_review',
+    sources: [],
+    evidence: [],
+    questions: [],
+    decisions: [],
+    jobs: [{ id: 'analysis', stage: 'analyze', status: 'succeeded', startedAt: at }],
+    events: [{ id: 'analysis', at, text: 'analysis:analysis' }, { id: 'prd', at, text: `prd:${rev2Id}` }],
+    revisions: [
+      { id: rev1Id, createdAt: at, confirmedAt: at, prd: prdRev1, screens: [] },
+      {
+        id: rev2Id,
+        createdAt: '2026-12-12T09:00:00.000Z',
+        prd: prdRev2,
+        screens: [],
+        comments: [],
+        prdRefinements: [],
+        uiDesignLinks: [{
+          id: 'link-1',
+          requirementId: firstReqId,
+          documentId: uiDocId,
+          artboardId: 'ab-1',
+          snapshotId: 'snap-1',
+          snapshotVersionNumber: 1,
+          pinnedNodeIds: ['node-cta'],
+          caption: '首页筛选与提交区设计稿',
+          linkedAt: at,
+        }],
+      },
+    ],
+  }
+
+  const starterStyle = createStarterLibrary(7, at).styles[0]
+  const buildPreviews = (): RequirementUiDesignPreviewItem[] => {
+    const links = project.revisions[1].uiDesignLinks ?? []
+    return links.map(link => ({
+      link,
+      available: true,
+      documentTitle: '订单中心设计稿',
+      artboard: {
+        id: 'ab-1',
+        name: '订单主列表',
+        width: 960,
+        height: 540,
+        x: 0,
+        y: 0,
+        layout: { direction: 'vertical', gap: 16, padding: { top: 20, right: 20, bottom: 20, left: 20 } },
+        children: [{
+          id: 'node-cta',
+          type: 'button',
+          name: '新建订单按钮',
+          text: '新建订单',
+          style: { backgroundToken: 'primary', textToken: 'surface', radiusToken: 'sm' },
+        }],
+      },
+      style: starterStyle,
+      styleVersion: starterStyle.versions[0],
+      assets: [],
+      latestSnapshotId: 'snap-2',
+      latestSnapshotVersionNumber: 2,
+      latestSnapshotLabel: '评审定稿 v2',
+      hasNewerSnapshot: link.snapshotId === 'snap-1',
+    }))
+  }
+
+  const savedEditModes: string[] = []
+  let resolveAttempts = 0
+  const violations: string[] = []
+
+  try {
+    await server.listen()
+    const address = server.httpServer?.address()
+    assert.ok(address && typeof address !== 'string')
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    const origin = `http://127.0.0.1:${address.port}`
+    page.on('pageerror', error => violations.push(error.message))
+
+    await page.route('**/api/**', async route => {
+      const req = route.request()
+      const url = new URL(req.url())
+      const path = url.pathname
+      const method = req.method()
+      const reply = (json: unknown, status = 200) => route.fulfill({ json, status })
+
+      if (method === 'GET') {
+        if (path === '/api/auth/status') return reply({ configured: true, authenticated: true, login: 'reviewer', userId: 7 })
+        if (path === '/api/copilot/models') return reply({ defaultModelId: 'auto', models: [{ id: 'dev', name: '开发模型', vision: true }] })
+        if (path === root) return reply([project])
+        if (path === `${root}/${projectId}`) return reply(project)
+        if (path === `${root}/${projectId}/ui-design-previews`) return reply(buildPreviews())
+        if (path === `${root}/${projectId}/context-catalog`) {
+          return reply({
+            requirementPrds: [{ kind: 'requirement-prd', id: 'req-ref-1', revisionId: 'rev-ref-1', title: '订单主流程 · R2', subtitle: '4 项功能 · 订单系统 PRD', updatedAt: at }],
+            uiDesigns: [{ kind: 'ui-design', id: uiDocId, snapshotId: 'snap-2', title: '订单中心设计稿', subtitle: '3 屏画板 · 最新快照 v2', updatedAt: at }],
+            testingPackages: [{ kind: 'testing-package', id: 'pkg-ref-1', title: '订单回归用例集 · v1', subtitle: '18 条已发布用例 · 6 项验收基线', updatedAt: at }],
+          })
+        }
+        if (path === '/api/ui-design/documents') return reply([])
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/context-sources`) {
+        const body = req.postDataJSON() as { kind: string; targetId: string }
+        project.sources.push({
+          id: `ctx-${project.sources.length + 1}`,
+          name: `context-${body.kind}-${body.targetId}.md`,
+          kind: 'file',
+          sha256: 'a'.repeat(64),
+          sizeBytes: 2048,
+        })
+        project.version++
+        return reply(project, 201)
+      }
+      if (method === 'PATCH' && path === `${root}/${projectId}/prd`) {
+        const body = req.postDataJSON() as { prd: StructuredPrd; editMode?: string }
+        savedEditModes.push(body.editMode ?? 'new-revision')
+        project.revisions[1].prd = body.prd
+        project.version++
+        return reply(project)
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/comments`) {
+        const body = req.postDataJSON() as { anchor: { kind: 'requirement' | 'prd'; requirementId?: string; label: string }; body: string }
+        project.revisions[1].comments = [
+          ...(project.revisions[1].comments ?? []),
+          {
+            id: 'cmt-1',
+            anchor: body.anchor,
+            authorLogin: 'reviewer',
+            body: body.body,
+            status: 'open',
+            createdAt: at,
+            updatedAt: at,
+            replies: [],
+          },
+        ]
+        project.version++
+        return reply(project, 201)
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/prd/refine`) {
+        const body = req.postDataJSON() as { requirementId: string; instruction: string; commentIds?: string[] }
+        const orig = project.revisions[1].prd.requirements.find(r => r.id === body.requirementId)!
+        const nextReq = structuredClone(orig)
+        nextReq.description = `${orig.description}\n补充：支持空状态提示与防重复提交校验。`
+        project.revisions[1].prdRefinements = [{
+          id: 'cand-1',
+          targetRequirementId: body.requirementId,
+          targetTitle: orig.title,
+          targetFingerprint: 'fp-1',
+          instruction: body.instruction,
+          status: 'pending',
+          refinedRequirement: nextReq,
+          summary: '补充了空状态与防重复提交说明',
+          commentIds: body.commentIds ?? [],
+          history: [{ instruction: body.instruction, summary: '补充了空状态与防重复提交说明', at }],
+          createdAt: at,
+        }]
+        project.version++
+        return reply(project)
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/prd/refine/cand-1/resolve`) {
+        const body = req.postDataJSON() as { action: string; force?: boolean; resolveComments?: boolean }
+        assert.equal(body.action, 'adopt')
+        resolveAttempts++
+        if (resolveAttempts === 1 && !body.force) {
+          return reply({ code: 'TARGET_MODIFIED', error: '目标功能在改写生成期间已被修改，请确认是否强制覆盖。' }, 409)
+        }
+        const cand = project.revisions[1].prdRefinements![0]
+        const idx = project.revisions[1].prd.requirements.findIndex(r => r.id === cand.targetRequirementId)
+        project.revisions[1].prd.requirements[idx] = cand.refinedRequirement
+        cand.status = 'adopted'
+        cand.resolvedAt = at
+        if (body.resolveComments !== false) {
+          for (const c of project.revisions[1].comments ?? []) {
+            if (cand.commentIds?.includes(c.id)) c.status = 'resolved'
+          }
+        }
+        project.version++
+        return reply(project)
+      }
+      if (method === 'PUT' && path === `${root}/${projectId}/ui-design-links`) {
+        const body = req.postDataJSON() as { links: { id?: string; requirementId: string; documentId: string; artboardId: string; snapshotId?: string; pinnedNodeIds?: string[]; caption?: string }[] }
+        project.revisions[1].uiDesignLinks = body.links.map((item, idx) => ({
+          id: item.id ?? `link-${idx + 1}`,
+          requirementId: item.requirementId,
+          documentId: item.documentId,
+          artboardId: item.artboardId,
+          ...(item.snapshotId ? { snapshotId: item.snapshotId, snapshotVersionNumber: item.snapshotId === 'snap-2' ? 2 : 1 } : {}),
+          ...(item.pinnedNodeIds ? { pinnedNodeIds: item.pinnedNodeIds } : {}),
+          ...(item.caption ? { caption: item.caption } : {}),
+          linkedAt: at,
+        }))
+        project.version++
+        return reply(project)
+      }
+      violations.push(`${method} ${path}`)
+      return reply({ error: 'Unexpected fixture route' }, 404)
+    })
+
+    await page.goto(`${origin}/requirements/${projectId}`, { waitUntil: 'networkidle' })
+    // Switch to development spec edition so structured requirements & live embeds are visible
+    await page.getByRole('radio', { name: '开发规格版' }).check()
+
+    // Phase 3 check: Live embedded UI Design card with snapshot drift badge & one-click sync
+    await expect(page.getByText('订单中心设计稿 · 订单主列表')).toBeVisible()
+    await expect(page.getByRole('button', { name: '同步至 v2' })).toBeVisible()
+    await page.getByRole('button', { name: '同步至 v2' }).click()
+    await expect(page.getByText('快照 v2')).toBeVisible()
+
+    // Phase 1 check: Structured Online PRD Editor with in-place save
+    await page.getByRole('button', { name: '在线编辑', exact: true }).click()
+    const titleInput = page.getByRole('textbox', { name: 'PRD 文档标题' })
+    await expect(titleInput).toBeVisible()
+    await titleInput.fill(`${prdRev2.title}（已校对）`)
+    await page.getByRole('button', { name: '保存在线文档' }).click()
+    assert.deepEqual(savedEditModes, ['in-place'])
+
+    // Phase 2 check: Comments Drawer -> AI Local Refine -> 409 Conflict -> Force Adopt
+    await page.getByRole('button', { name: /^批注/ }).first().click()
+    await page.getByRole('textbox', { name: /新增批注/ }).fill('请补充空状态提示和防重复提交')
+    await page.getByRole('button', { name: '发表批注' }).click()
+    await expect(page.getByText('请补充空状态提示和防重复提交')).toBeVisible()
+    await page.getByRole('button', { name: '关闭批注面板' }).click()
+
+    await page.getByRole('button', { name: 'AI 局部优化' }).first().click()
+    await page.getByRole('textbox', { name: '改写要求' }).fill('结合批注补充空状态与防重校验')
+    await page.getByRole('button', { name: '开始局部改写' }).click()
+    await expect(page.getByText(/AI 局部改写建议 · 第 1 轮/)).toBeVisible()
+
+    await page.getByRole('button', { name: '采纳到草稿' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: '强制覆盖' })).toBeVisible()
+    await page.getByRole('button', { name: '强制覆盖采纳' }).click()
+    await expect(page.getByText(/防重复提交校验/)).toBeVisible()
+
+    // Phase 1 Diff check + Responsive widths (1440, 1367, 390, 320) & expanded FilterSelect bounds
+    await page.getByRole('button', { name: '版本对比', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'PRD 修订版本对比' })).toBeVisible()
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 960 })
+      const combo = page.getByRole('combobox', { name: '基准修订' })
+      await combo.click()
+      const listbox = page.getByRole('listbox', { name: '基准修订' })
+      const bounds = await listbox.boundingBox()
+      assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= width + 1, `Diff FilterSelect clipped at ${width}px`)
+      await page.screenshot({ path: join(temporary, `online-doc-diff-${width}.png`) })
+      await page.keyboard.press('Escape')
+      await expect(combo).toBeFocused()
+      const noHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+      assert.equal(noHorizontalOverflow, true, `Horizontal overflow at ${width}px`)
+    }
+
+    // Step 2 check: Workbench Context Importer (FilterSelect bounds at 4 widths + import action)
+    await page.getByRole('tab', { name: /用户输入与证据/ }).click()
+    await page.locator('.requirements-context-importer > summary').click()
+    await expect(page.getByRole('combobox', { name: '站内上下文类型' })).toBeVisible()
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 960 })
+      const typeCombo = page.getByRole('combobox', { name: '站内上下文类型' })
+      await typeCombo.click()
+      const listbox = page.getByRole('listbox', { name: '站内上下文类型' })
+      const bounds = await listbox.boundingBox()
+      assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= width + 1, `Context kind FilterSelect clipped at ${width}px`)
+      await page.screenshot({ path: join(temporary, `context-importer-${width}.png`) })
+      await page.keyboard.press('Escape')
+      await expect(typeCombo).toBeFocused()
+      const noHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+      assert.equal(noHorizontalOverflow, true, `Context importer overflow at ${width}px`)
+    }
+    await page.setViewportSize({ width: 1440, height: 960 })
+    await page.getByRole('button', { name: '导入为需求资料' }).click()
+    await expect(page.getByText('context-requirement-prd-req-ref-1.md')).toBeVisible()
+
+    assert.deepEqual(violations, [])
+  } finally {
+    await browser?.close()
+    await server.close()
+    rmSync(temporary, { recursive: true, force: true })
+  }
+})

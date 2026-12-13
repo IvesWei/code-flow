@@ -1,8 +1,8 @@
 import type { RequirementSource } from './requirements.js'
 
-export const repositoryRoles = ['frontend', 'backend'] as const
+export const repositoryRoles = ['frontend', 'backend', 'fullstack'] as const
 export type RepositoryRole = typeof repositoryRoles[number]
-export const repositoryLabels = { frontend: '前端', backend: '后端' } as const
+export const repositoryLabels = { frontend: '前端', backend: '后端', fullstack: '全栈' } as const
 export interface RepositoryConfig { repository: string; branch?: string; directory?: string }
 export type RepositoryConfigs = Partial<Record<RepositoryRole, RepositoryConfig>>
 export interface CodingRepositorySelection extends RepositoryConfig { role: RepositoryRole; writable: boolean; reviewedHead?: string; baseCommit?: string }
@@ -38,6 +38,12 @@ export function currentRepositorySources(sources: RequirementSource[], configs?:
   return sources.filter(source => !source.repositoryRole || latest.has(source.id))
 }
 export function backendOnlyInputs(project: { sources: RequirementSource[]; repositories?: RepositoryConfigs }) {
-  return !!project.repositories?.backend && !project.repositories.frontend && !currentRepositorySources(project.sources, project.repositories).some(source => !source.repositoryRole && source.name === 'existing-project-code.md')
+  return !!project.repositories?.backend && !project.repositories.frontend && !project.repositories.fullstack && !currentRepositorySources(project.sources, project.repositories).some(source => !source.repositoryRole && source.name === 'existing-project-code.md')
 }
-export function isRepositoryRole(value: unknown): value is RepositoryRole { return value === 'frontend' || value === 'backend' }
+export function isRepositoryRole(value: unknown): value is RepositoryRole { return value === 'frontend' || value === 'backend' || value === 'fullstack' }
+export function repositoryConfigsConflict(configs?: RepositoryConfigs): boolean {
+  if (!configs) return false
+  const hasFullstack = !!configs.fullstack?.repository?.trim()
+  const hasSplit = !!configs.frontend?.repository?.trim() || !!configs.backend?.repository?.trim()
+  return hasFullstack && hasSplit
+}

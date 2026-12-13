@@ -12,7 +12,7 @@ import { SessionProgressWaiter, type SessionProgress } from '../execution/sessio
 import { modelTimeouts } from '../execution/model-timeouts.js'
 import { captureFingerprintMatches, validateCapturePlan } from './capture-plan.js'
 import { RequirementConversationAudit } from './conversation.js'
-import { RequirementDiagnosticError, requirementDiagnostic, type RequirementFailurePhase } from './diagnostics.js'
+import { designSearchDatasetDiagnostic, RequirementDiagnosticError, requirementDiagnostic, type RequirementFailurePhase } from './diagnostics.js'
 import { requirementDesignGenerationPolicy } from './html-policy.js'
 import { prototypeNodePolicy } from './prototype-design.js'
 import { readSourceFile } from './sources.js'
@@ -79,6 +79,12 @@ function prototypeFingerprint(prototype: RequirementPrototype | undefined, legac
 function environment(): Record<string, string> {
   return Object.fromEntries(['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'PATHEXT'].flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []))
 }
+function pythonEnvironment(): Record<string, string> {
+  return {
+    ...Object.fromEntries(['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'PATHEXT', 'LOCALAPPDATA', 'APPDATA'].flatMap(key => process.env[key] ? [[key, process.env[key]!]] : [])),
+    PYTHONDONTWRITEBYTECODE: '1',
+  }
+}
 export async function readPrototypeDesignSkill() {
   const candidates = [
     { workflow: ['.github', 'skills', 'ui-ux-pro-max', 'SKILL.md'], script: ['.github', 'skills', 'ui-ux-pro-max', 'scripts', 'search.py'] },
@@ -105,13 +111,16 @@ async function searchDesign(script: string, query: string, domain: string, signa
   for (const command of ['py', 'python']) {
     try {
       const { stdout } = await runFile(command, [script, query, domain === 'html-tailwind' ? '--stack' : '--domain', domain, '-n', '3', '--json'], {
-        shell: false, signal, timeout: 30000, maxBuffer: 128000, encoding: 'utf8', env: { ...environment(), PYTHONIOENCODING: 'utf-8' },
+        shell: false, signal, timeout: 30000, maxBuffer: 128000, encoding: 'utf8', env: { ...pythonEnvironment(), PYTHONIOENCODING: 'utf-8' },
       })
       const result: unknown = JSON.parse(stdout)
       if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Invalid UI skill result')
-      return result
+      const record = result as Record<string, unknown>
+      if (typeof record.error === 'string') throw designSearchDatasetDiagnostic(record.error, 'UI_SKILL_SEARCH')
+      return record
     } catch (error) {
-      if (command === 'py' && (error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      if (error instanceof RequirementDiagnosticError) throw error
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       throw new RequirementDiagnosticError('design_search', 'UI_SKILL_SEARCH', 'ui-ux-pro-max 本地检索失败，已停止调整；请检查 Python 和本地技能数据，未自动安装或回退')
     }
   }

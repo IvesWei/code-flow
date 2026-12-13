@@ -17,10 +17,12 @@ const descriptions: Record<RequirementFailurePhase, string> = {
   storage: 'Saving requirement progress or results failed',
 }
 const rules = new Set([
-  'object expected', 'unexpected field', 'invalid text', 'invalid array size', 'sparse array',
+  'object expected', 'unexpected field', 'invalid text', 'invalid array size', 'array limit exceeded', 'sparse array',
   'nonvisual exemption must explain why no UI exists', 'invalid id', 'duplicate id or reference',
-  'dangling reference', 'invalid priority', 'recommendation must equal a choice', 'unknown source',
-  'missing source evidence', 'requirement missing from blocks', 'PRD too large',
+  'dangling reference', 'invalid priority', 'recommendation must equal a choice',   'unknown source', 'missing source evidence', 'unverified repository evidence',
+  'backend source excerpt was not inspected', 'backend evidence requires a verified excerpt or a concrete coverage limitation',
+  'unknown source in sourceAnchor', 'sourceAnchor pageFile missing from code snapshot', 'invalid sourceAnchor position',
+  'requirement missing from blocks', 'PRD too large',
   'standalone HTML required', 'external or unsafe HTML capability', 'HTML requirement mapping mismatch',
   'visual requirement not covered', 'visual acceptance not covered', 'screens too large',
   'design screen limit exceeded (maximum 40)',
@@ -39,6 +41,17 @@ export class RequirementDiagnosticError extends Error {
     super(`[${code}] ${detail}`)
     this.name = 'RequirementDiagnosticError'
   }
+}
+export function designSearchDatasetDiagnostic(errorText: string, code: 'DESIGN_SEARCH' | 'UI_SKILL_SEARCH' = 'DESIGN_SEARCH'): RequirementDiagnosticError {
+  if (/file not found/i.test(errorText)) {
+    const dataset = errorText.match(/data[\\/](?:stacks[\\/])?[a-z0-9-]+\.csv/i)?.[0].replaceAll('\\', '/')
+    return new RequirementDiagnosticError(
+      'design_search',
+      code,
+      `本地 ui-ux-pro-max 数据集文件缺失${dataset ? `（${dataset}）` : ''}；请确认 .github/prompts/ui-ux-pro-max/data 目录完整且未被 .gitignore 忽略`,
+    )
+  }
+  return new RequirementDiagnosticError('design_search', code, '本地 ui-ux-pro-max 检索返回错误；请检查本地技能数据完整性')
 }
 export function requirementDiagnostic(error: unknown, phase: RequirementFailurePhase): RequirementDiagnosticError {
   if (error instanceof RequirementDiagnosticError) return error
@@ -67,7 +80,13 @@ export function requirementDiagnostic(error: unknown, phase: RequirementFailureP
       ? '；data-prototype-node 仅支持普通 HTML 元素，不能绑定 SVG/MathML 或文档、样式等特殊标签'
       : rule === 'empty prototypes array'
         ? '；已确认的 PRD 包含可视化功能，模型不能返回空 prototypes 数组（无代码快照时应以 mode:"redesign" 生成原型）'
-        : ''
+        : rule === 'unverified repository evidence'
+          ? '；代码引文未命中当前快照原文（path 须为纯仓库相对路径且不能附带 :行号，每条 quote 须为该文件中的单段连续原文，不可跨行拼接）'
+          : rule === 'backend source excerpt was not inspected'
+            ? '；代码证据引用了本轮分析未通过工作区工具实际读取的源码片段'
+            : rule === 'sourceAnchor pageFile missing from code snapshot'
+              ? '；页面锚点中的 pageFile 不存在于当前代码快照中'
+              : ''
     return new RequirementDiagnosticError('output_validation', 'OUTPUT_VALIDATION', `Generated output rejected: ${detail}${hint}`)
   }
   return new RequirementDiagnosticError(phase, phase.toUpperCase(), descriptions[phase])

@@ -7,9 +7,9 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import express from 'express'
 import type { RequirementConversationEntry, RequirementPrdGrounding, RequirementProject, StructuredPrd } from '../../shared/requirements.js'
-import { CopilotRequirementModel, RequirementAgent, DesignAgent, parseCaptureScope, parseRequirementModelResult, readRequirementSkills, type RequirementModelOptions } from './model.js'
+import { CopilotRequirementModel, RequirementAgent, DesignAgent, parseCaptureScope, parseRequirementModelResult, readRequirementSkills, searchRequirementDesign, type RequirementModelOptions } from './model.js'
 import { storeSourceFile } from './sources.js'
-import { RequirementDiagnosticError, requirementDiagnostic } from './diagnostics.js'
+import { designSearchDatasetDiagnostic, RequirementDiagnosticError, requirementDiagnostic } from './diagnostics.js'
 import { SessionProgressTimeout } from '../execution/session-progress.js'
 import { RequirementOutputError } from './validation.js'
 import { inspectRequirementHtml, requirementDesignGenerationPolicy } from './html-policy.js'
@@ -1444,6 +1444,27 @@ test('failures identify local search, session, JSON parsing and exact safe valid
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('local ui-ux-pro-max design search loads bundled datasets and redacts host paths in dataset diagnostics', async () => {
+  const missingUx = designSearchDatasetDiagnostic('File not found: C:\\Users\\SECRET_USER\\repo\\.github\\prompts\\ui-ux-pro-max\\data\\ux-guidelines.csv')
+  assert.equal(missingUx.phase, 'design_search')
+  assert.equal(missingUx.code, 'DESIGN_SEARCH')
+  assert.match(missingUx.message, /data\/ux-guidelines\.csv/)
+  assert.doesNotMatch(missingUx.message, /SECRET_USER|C:\\/)
+
+  const missingStack = designSearchDatasetDiagnostic('Stack file not found: /home/SECRET_USER/.github/prompts/ui-ux-pro-max/data/stacks/html-tailwind.csv', 'UI_SKILL_SEARCH')
+  assert.equal(missingStack.code, 'UI_SKILL_SEARCH')
+  assert.match(missingStack.message, /data\/stacks\/html-tailwind\.csv/)
+  assert.doesNotMatch(missingStack.message, /SECRET_USER|\/home\//)
+
+  const existingResult = JSON.parse(await searchRequirementDesign(new AbortController().signal, true, '重新设计codeflow的需求与设计模块')) as { ux: unknown[]; staticHtmlLayout: unknown[] }
+  assert.ok(Array.isArray(existingResult.ux) && existingResult.ux.length > 0)
+  assert.ok(Array.isArray(existingResult.staticHtmlLayout) && existingResult.staticHtmlLayout.length > 0)
+
+  const freshResult = JSON.parse(await searchRequirementDesign(new AbortController().signal, false, '重新设计codeflow的需求与设计模块')) as { style: unknown; colors: unknown; typography: unknown; ux: unknown[] }
+  assert.ok(freshResult.style && freshResult.colors && freshResult.typography)
+  assert.ok(Array.isArray(freshResult.ux) && freshResult.ux.length > 0)
+})
+
 test('analysis corrects final format once in the same session and keeps correction tool-free', async () => {
   const root = await mkdtemp(join(tmpdir(), 'requirement-format-correction-'))
   try {
@@ -1467,6 +1488,54 @@ test('analysis corrects final format once in the same session and keeps correcti
     assert.ok(updates.every(text => !text.includes('PRIVATE')))
     assert.equal(fake.states[0].disconnected, 1)
     await assert.rejects(stat(fake.configs[0].workingDirectory!), { code: 'ENOENT' })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('analysis lets the model select the 64 strongest inspected references once without re-reading the workspace', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'requirement-evidence-limit-'))
+  try {
+    const data = project(), path = 'server/orders.ts'
+    const references = Array.from({ length: 65 }, (_, index) => ({ path, quote: `export const rule${index} = ${index};` }))
+    const snapshot = createCodeSnapshot([{ path, content: references.map(ref => ref.quote).join('\n') }])
+    const source = await storeSourceFile(root, data.ownerId, data.id, 'existing-project-code.md', snapshot)
+    const repo = { repository: 'https://github.com/example/orders' }
+    data.repositories = { fullstack: repo }
+    data.sources = [{ ...source, repositoryRole: 'fullstack', remoteCode: { ...repo, commit: 'a'.repeat(40) } }]
+    const reply = (refs: typeof references) => JSON.stringify({
+      evidence: [{ sourceId: source.id, summary: 'PRIVATE summary', limitations: '', references: refs }], questions: [],
+    })
+    for (const corrected of [true, false]) {
+      const selected = corrected ? references.slice(1) : references
+      const requests: Parameters<CopilotSession['send']>[0][] = []
+      const permissions: (string | undefined)[] = []
+      const fake = fakeModel([reply(references), reply(selected)], async request => {
+        requests.push(request)
+        const config = fake.configs[0], args = { path: `files/s1/${path}`, count: 100 }
+        const decision = await config.hooks!.onPreToolUse!({ toolName: 'workspace_read', toolArgs: args }, { sessionId: 'test' })
+        permissions.push(decision?.permissionDecision)
+        if (requests.length === 1) {
+          const tool = config.tools!.find(item => item.name === 'workspace_read')!
+          await tool.handler!(args, { sessionId: 'test', toolCallId: 'read', toolName: tool.name, arguments: args })
+        }
+      })
+      const job = new CopilotRequirementModel({ clientFactory: fake.factory }).generate('analyze', data, {
+        root, recordConversation: async () => {}, token: 'fake', signal: new AbortController().signal, onProgress: async () => {},
+      })
+      if (corrected) assert.deepEqual((await job).evidence?.[0].references, selected)
+      else await assert.rejects(job, error => {
+        assert.ok(error instanceof RequirementDiagnosticError)
+        assert.equal(error.code, 'OUTPUT_VALIDATION')
+        assert.match(error.message, /evidence\[0\]\.references.*代码引用数量超限：实际 65 条，最多 64 条/)
+        assert.doesNotMatch(error.message, /PRIVATE|export const/)
+        return true
+      })
+      assert.equal(fake.configs.length, 1)
+      assert.deepEqual(permissions, ['allow', 'deny'])
+      for (const request of requests) assert.match(request.prompt, /references.{0,80}64.{0,30}per source/i)
+      assert.match(requests[1].prompt, /evidence\[0\]\.references.*65.*64/)
+      assert.doesNotMatch(requests[1].prompt, /PRIVATE|export const|SKILL GUIDANCE/)
+      assert.equal(requests[1].attachments, undefined)
+    }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -1566,6 +1635,8 @@ test('analysis bounds correction and never repairs unsafe keys or invalid eviden
       { answer: '{}', code: 'PARSE_ENVELOPE', sends: 2 },
       { answer: '{"evidence":[],"questions":[],"__proto__":{}}', code: 'PARSE_UNSAFE_KEY', sends: 1 },
       { answer: '{"evidence":[{"sourceId":"unknown","summary":"fact","limitations":""}],"questions":[]}', code: 'OUTPUT_VALIDATION', sends: 1 },
+      { answer: '{"evidence":[],"questions":{}}', code: 'OUTPUT_VALIDATION', sends: 1 },
+      { answer: JSON.stringify({ evidence: [], questions: [], sourceAnchors: Array(41).fill({}) }), code: 'OUTPUT_VALIDATION', sends: 2 },
     ]) {
       let sends = 0
       const fake = fakeModel(entry.answer, () => { sends++ })

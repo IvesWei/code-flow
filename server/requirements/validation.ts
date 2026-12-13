@@ -1,10 +1,19 @@
 import type { RequirementCaptureMappingPage, RequirementProject, RequirementPrototypeCapture, RequirementQuestion, RequirementScopeBlock, RequirementScreen, RequirementSource, RequirementSourceAnchor, StructuredPrd } from '../../shared/requirements.js'
 import { requirementPreviewPath } from '../../shared/requirement-preview.js'
 import { parseCaptureDiscoveries } from './capture-discovery.js'
-import { codeSnapshotContainsExcerpt, codeSnapshotContainsPath } from './code-snapshot.js'
+import { codeSnapshotContainsExcerpt, codeSnapshotContainsPath, normalizeEvidenceReferencePath } from './code-snapshot.js'
 import { inspectRequirementHtml, type HtmlViolation } from './html-policy.js'
 import { PrdTemplateError, readPrdSpecification, validatePrdTemplate } from '../../shared/prd-template.js'
 import { prdIssueSummary, prdRepairIssues, type PrdRepairIssue } from './prd-repair.js'
+
+export const analysisLimits = {
+  sources: 100,
+  referencesPerSource: 64,
+  sourceAnchors: 40,
+  questions: 9,
+  minChoices: 2,
+  maxChoices: 4,
+} as const
 
 type RecordValue = Record<string, unknown>
 export class RequirementOutputError extends Error {
@@ -21,8 +30,13 @@ function text(value: unknown, max = 12000, empty = false): string {
   if (typeof value !== 'string' || value.length > max || (!empty && !value.trim()) || /\u0000/.test(value)) fail('invalid text')
   return value
 }
-function array(value: unknown, max: number, min = 0): unknown[] {
-  if (!Array.isArray(value) || value.length < min || value.length > max) fail('invalid array size')
+function array(value: unknown, max: number, min = 0, field?: string): unknown[] {
+  if (!Array.isArray(value)) fail('invalid array size', field && `${field}必须是数组`)
+  if (value.length > max) {
+    if (field) fail('array limit exceeded', `${field}数量超限：实际 ${value.length} 条，最多 ${max} 条`)
+    fail('invalid array size')
+  }
+  if (value.length < min) fail('invalid array size', field && `${field}数量不足：实际 ${value.length} 条，至少 ${min} 条`)
   for (let index = 0; index < value.length; index++) if (!Object.hasOwn(value, index)) fail('sparse array')
   return value
 }
@@ -46,10 +60,10 @@ function refs(value: unknown, allowed?: Set<string>, min = 0): string[] {
   return result
 }
 export function validateQuestions(value: unknown): RequirementQuestion[] {
-  const result = array(value, 9).map(item => {
+  const result = array(value, analysisLimits.questions, 0, 'questions 澄清问题').map((item, index) => {
     const record = object(item, ['id', 'priority', 'text', 'impact', 'choices', 'recommendation', 'capture'])
     if (!['P0', 'P1', 'P2'].includes(String(record.priority))) fail('invalid priority')
-    const choices = unique(array(record.choices, 4, 2).map(choice => text(choice, 1000)))
+    const choices = unique(array(record.choices, analysisLimits.maxChoices, analysisLimits.minChoices, `questions[${index}].choices 问题选项`).map(choice => text(choice, 1000)))
     const recommendation = text(record.recommendation, 1000)
     if (!choices.includes(recommendation)) fail('recommendation must equal a choice')
     let capture
@@ -93,14 +107,20 @@ export function validateCaptureMappingPages(value: unknown, blocks: RequirementS
 
 export function validateSourceAnchors(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementSourceAnchor[] {
   const allowed = new Set(sources.filter(source => source.repositoryRole !== 'backend').map(source => source.id))
-  return array(value, 40).map(item => {
+  return array(value, analysisLimits.sourceAnchors, 0, 'sourceAnchors 页面锚点').map(item => {
     const record = object(item, ['domain', 'sourceId', 'route', 'layout', 'menu', 'pageFile', 'position', 'summary'])
     const sourceId = id(record.sourceId)
     if (!allowed.has(sourceId)) fail('unknown source in sourceAnchor')
-    const pageFile = text(record.pageFile, 240)
+    const rawPageFile = text(record.pageFile, 240)
+    let pageFile = rawPageFile
     if (snapshots) {
       const snapshot = snapshots.find(entry => entry.sourceId === sourceId)
-      if (!snapshot || !codeSnapshotContainsPath(snapshot.text, pageFile)) fail('sourceAnchor pageFile missing from code snapshot')
+      if (!snapshot) fail('sourceAnchor pageFile missing from code snapshot', rawPageFile)
+      if (!codeSnapshotContainsPath(snapshot.text, pageFile)) {
+        const normalized = normalizeEvidenceReferencePath(rawPageFile)
+        if (normalized !== rawPageFile && codeSnapshotContainsPath(snapshot.text, normalized)) pageFile = normalized
+        else fail('sourceAnchor pageFile missing from code snapshot', rawPageFile)
+      }
     }
     const position = record.position === undefined ? undefined : text(record.position, 20)
     if (position !== undefined && !['viewport', 'lower', 'dialog', 'drawer', 'tab'].includes(position)) fail('invalid sourceAnchor position')
@@ -143,15 +163,25 @@ export function validatePrototypeCapture(value: unknown): RequirementPrototypeCa
 }
 export function validateEvidence(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementProject['evidence'] {
   const allowed = new Map(sources.map(source => [source.id, source]))
-  const result = array(value, 100).map(item => {
+  const result = array(value, analysisLimits.sources, 0, 'evidence 来源证据').map((item, index) => {
     const record = object(item, ['sourceId', 'summary', 'limitations', 'references'])
     const sourceId = id(record.sourceId)
     if (!allowed.has(sourceId)) fail('unknown source')
     const source = allowed.get(sourceId)!, limitations = text(record.limitations, 4000, true)
-    const references = record.references === undefined ? undefined : array(record.references, 16).map(entry => {
-      const reference = object(entry, ['path', 'quote']), path = text(reference.path, 300), quote = text(reference.quote, 2000)
-      if (!source.remoteCode || snapshots && !snapshots.some(snapshot => snapshot.sourceId === sourceId && codeSnapshotContainsExcerpt(snapshot.text, path, quote))) fail('unverified repository evidence')
-      return { path, quote }
+    const references = record.references === undefined ? undefined : array(record.references, analysisLimits.referencesPerSource, 0, `evidence[${index}].references 代码引用`).map(entry => {
+      const reference = object(entry, ['path', 'quote']), rawPath = text(reference.path, 300), quote = text(reference.quote, 2000)
+      if (!source.remoteCode) fail('unverified repository evidence', rawPath)
+      let resolvedPath = rawPath
+      if (snapshots) {
+        const snapshot = snapshots.find(item => item.sourceId === sourceId)
+        if (!snapshot) fail('unverified repository evidence', rawPath)
+        if (!codeSnapshotContainsExcerpt(snapshot.text, resolvedPath, quote)) {
+          const normalized = normalizeEvidenceReferencePath(rawPath)
+          if (normalized !== rawPath && codeSnapshotContainsExcerpt(snapshot.text, normalized, quote)) resolvedPath = normalized
+          else fail('unverified repository evidence', rawPath)
+        }
+      }
+      return { path: resolvedPath, quote }
     })
     if (source.repositoryRole === 'backend' && !references?.length && !limitations.trim()) fail('backend evidence requires a verified excerpt or a concrete coverage limitation')
     return { sourceId, summary: source.repositoryRole === 'backend' && !references?.length ? '当前快照未证实相关后端实现' : text(record.summary, 8000), limitations, ...(references?.length ? { references } : {}) }

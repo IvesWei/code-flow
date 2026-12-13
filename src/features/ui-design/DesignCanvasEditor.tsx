@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,6 +10,7 @@ import {
   Component,
   Copy,
   Crosshair,
+  ExternalLink,
   Eye,
   EyeOff,
   Frame,
@@ -59,6 +61,7 @@ import type {
   UiStyle,
   UiStyleRef,
 } from '../../../shared/ui-design'
+import { useNavigation } from '../../app/navigation'
 import { FilterSelect } from '../../components/FilterSelect'
 import type { ModelOption } from '../../components/ModelPicker'
 import { useAuth } from '../auth/auth-session'
@@ -149,6 +152,9 @@ export function DesignCanvasEditor({
   onNotice,
 }: DesignCanvasEditorProps) {
   const { auth, logout } = useAuth()
+  const navigate = useNavigation()
+  const [searchParams] = useSearchParams()
+  const appliedDeepLinkRef = React.useRef('')
   const [draft, setDraft] = React.useState<DraftState>(() => ({
     title: doc.title,
     description: doc.description,
@@ -291,6 +297,24 @@ export function DesignCanvasEditor({
   const focusArtboard = React.useCallback((board: UiArtboard, animate = true) => {
     fitBounds([board], animate)
   }, [fitBounds])
+
+  // Apply deep-link focus when opened from Online PRD (?artboard=...&nodes=...)
+  React.useEffect(() => {
+    const targetBoardId = searchParams.get('artboard')
+    const rawNodes = searchParams.get('nodes') ?? ''
+    const key = `${doc.id}:${targetBoardId ?? ''}:${rawNodes}`
+    if (!targetBoardId || appliedDeepLinkRef.current === key) return
+    const targetBoard = doc.artboards.find(board => board.id === targetBoardId)
+    if (!targetBoard) return
+    appliedDeepLinkRef.current = key
+    setSelectedArtboardId(targetBoard.id)
+    const validNodes = rawNodes
+      .split(',')
+      .map(id => id.trim())
+      .filter(id => id && findNodeLocation([targetBoard], id))
+    if (validNodes.length > 0) setSelectedNodeIds(validNodes)
+    window.requestAnimationFrame(() => focusArtboard(targetBoard, true))
+  }, [doc.id, doc.artboards, searchParams, focusArtboard])
 
   const docIdRef = React.useRef(doc.id)
   React.useEffect(() => {
@@ -2330,7 +2354,18 @@ export function DesignCanvasEditor({
               {doc.requirementLink && (
                 <div className="ui-req-link-box">
                   <strong>关联需求：</strong>
-                  <span>{doc.requirementLink.title}</span>
+                  <a
+                    href={`/requirements/${encodeURIComponent(doc.requirementLink.projectId)}?revision=${encodeURIComponent(doc.requirementLink.revisionId)}`}
+                    onClick={event => {
+                      if (!event.metaKey && !event.ctrlKey && !event.shiftKey) {
+                        event.preventDefault()
+                        navigate(`/requirements/${encodeURIComponent(doc.requirementLink!.projectId)}?revision=${encodeURIComponent(doc.requirementLink!.revisionId)}`)
+                      }
+                    }}
+                  >
+                    <span>{doc.requirementLink.title}</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
                 </div>
               )}
             </div>

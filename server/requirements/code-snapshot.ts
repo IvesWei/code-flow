@@ -1,8 +1,57 @@
 import { createHash } from 'node:crypto'
 import { codeFileAllowed, codeSnapshotLimits } from '../../shared/requirement-code.js'
 
+export interface ParsedSnapshotFile {
+  path: string
+  sha256: string
+  content: string
+  startLine: number
+  endLine: number
+}
+
 export function normalizeCodeSnapshotText(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/^\d+\t/gm, '')
+}
+
+/**
+ * Strips trailing line-number annotations that models frequently append
+ * (e.g. `server/http/testing.ts:141-146,151-154` or `src/App.tsx#L10-L20`).
+ */
+export function normalizeEvidenceReferencePath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  const hashStripped = trimmed.replace(/#L?\d+(?:[-,–]L?\d+)*$/i, '')
+  const colonStripped = hashStripped.replace(/:\d+(?:[-,–]\d+)*(?:,\d+(?:[-,–]\d+)*)*$/, '')
+  return colonStripped || trimmed
+}
+
+export function parseCodeSnapshotFiles(text: string): ParsedSnapshotFile[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const files: ParsedSnapshotFile[] = []
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    if (!line.startsWith('Path: "') || !/^SHA-256: [a-f0-9]{64}$/.test(lines[index + 1] ?? '') || !/^~{3,}text$/.test(lines[index + 3] ?? '')) continue
+    let path: string
+    try { path = JSON.parse(line.slice(6)) as string } catch { continue }
+    const sha256 = lines[index + 1].slice(9)
+    const fence = lines[index + 3].slice(0, -4)
+    const bodyStart = index + 4
+    let cursor = bodyStart
+    const contentLines: string[] = []
+    while (cursor < lines.length && lines[cursor] !== fence) {
+      contentLines.push(lines[cursor].replace(/^\d+\t/, ''))
+      cursor++
+    }
+    if (cursor >= lines.length || lines[cursor] !== fence) continue
+    files.push({
+      path,
+      sha256,
+      content: contentLines.join('\n'),
+      startLine: bodyStart + 1,
+      endLine: cursor,
+    })
+    index = cursor
+  }
+  return files
 }
 
 export function codeSnapshotContainsExcerpt(text: string, path: string, quote: string): boolean {
