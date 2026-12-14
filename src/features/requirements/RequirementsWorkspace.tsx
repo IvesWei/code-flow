@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Copy, Download, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Copy, Download, ExternalLink, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
 import type {
   PrdRequirement,
   RequirementCodingResult,
@@ -26,6 +26,7 @@ import { useNavigation } from '../../app/navigation'
 import { invalidateAuth } from '../auth/auth-session'
 import { uiDesignApi } from '../ui-design/api'
 import { PrdReview } from './PrdReview'
+import { PrdGeneratingDoc } from './PrdGeneratingDoc'
 import { PrdDiffView } from './PrdDiffView'
 import { PrdRefineModal } from './PrdRefineModal'
 import { PrdCommentsDrawer } from './PrdCommentsDrawer'
@@ -83,6 +84,7 @@ const feedbackActions = {
   'resolve-refine': { area: 'prd', pending: '正在处理 AI 改写建议…', success: '局部改写建议已处理' },
   comment: { area: 'prd', pending: '正在保存评审批注…', success: '评审批注已更新' },
   'ui-links': { area: 'prd', pending: '正在更新 UI 画板关联…', success: 'UI 设计画板关联已更新' },
+  'sync-ui-studio': { area: 'prd', pending: '正在同步 PRD 与设计页面到 UI 设计工作台…', success: '已同步到 UI 设计工作台并建立双向关联' },
   revision: { area: 'revision', pending: '正在创建修订…', success: '修订意见已保存' },
   export: { area: 'export', pending: '正在导出 PRD…', success: 'PRD 已开始下载' },
 } as const
@@ -166,6 +168,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [uiDocuments, setUiDocuments] = React.useState<UiDesignDocument[]>([])
   const [uiPreviews, setUiPreviews] = React.useState<RequirementUiDesignPreviewItem[]>([])
   const [designPaneMode, setDesignPaneMode] = React.useState<'prototype' | 'ui-studio'>('prototype')
+  const [syncedUiDoc, setSyncedUiDoc] = React.useState<{ id: string; title: string; artboardCount: number } | null>(null)
   const [section, setSection] = React.useState<DetailSection>()
   const sectionTabs = React.useRef<HTMLDivElement>(null)
   const [split, setSplit] = React.useState(56)
@@ -532,13 +535,11 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   }
   async function handleCreateAndBindUi(req: PrdRequirement) {
     if (!project || !revision) return
-    const created = revision.confirmedAt
-      ? await uiDesignApi.createDocumentFromRequirement({ projectId: project.id, revisionId: revision.id, modelId: project.modelId })
-      : await uiDesignApi.createDocument({
-        title: `${req.title} · UI 设计稿`.slice(0, 120),
-        description: (req.description || req.scenario || project.description).slice(0, 1000),
-        modelId: project.modelId,
-      })
+    const created = await uiDesignApi.createDocumentFromRequirement({
+      projectId: project.id,
+      revisionId: revision.id,
+      modelId: project.modelId,
+    })
     setUiDocuments(prev => [created, ...prev.filter(item => item.id !== created.id)])
     const firstBoard = created.artboards[0]
     if (!firstBoard) throw new Error('新建的设计稿未包含画板')
@@ -548,6 +549,47 @@ function RequirementsPage({ projectId }: { projectId: string }) {
       artboardId: firstBoard.id,
       caption: `${req.title} 关联画板`,
     })
+    setSyncedUiDoc({ id: created.id, title: created.title, artboardCount: created.artboards.length })
+  }
+  async function handleSyncRevisionToUiStudio() {
+    if (!project || !revision) return
+    await action(async signal => {
+      const created = await uiDesignApi.createDocumentFromRequirement({
+        projectId: project.id,
+        revisionId: revision.id,
+        modelId: project.modelId,
+      })
+      setUiDocuments(prev => [created, ...prev.filter(item => item.id !== created.id)])
+      setSyncedUiDoc({ id: created.id, title: created.title, artboardCount: created.artboards.length })
+      const boards = created.artboards
+      if (boards.length > 0 && revision.prd.requirements.length > 0) {
+        const existingLinks = (revision.uiDesignLinks ?? []).filter(link => link.documentId !== created.id)
+        const autoLinks: RequirementUiDesignLink[] = revision.prd.requirements.map((req, idx) => {
+          const matchedBoard = boards.find(board =>
+            revision.screens.some(screen => screen.title === board.name && screen.requirementIds.includes(req.id))
+            || revision.prd.blocks.some(block => block.title === board.name && block.requirementIds.includes(req.id)),
+          ) ?? boards[idx % boards.length]
+          return {
+            id: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ui-sync-${idx}`,
+            requirementId: req.id,
+            documentId: created.id,
+            artboardId: matchedBoard.id,
+            caption: `${matchedBoard.name} · UI 工作台画板`,
+            linkedAt: new Date().toISOString(),
+          }
+        })
+        const payloadLinks = [...existingLinks, ...autoLinks].map(item => ({
+          ...(item.id ? { id: item.id } : {}),
+          requirementId: item.requirementId,
+          documentId: item.documentId,
+          artboardId: item.artboardId,
+          ...(item.snapshotId ? { snapshotId: item.snapshotId } : {}),
+          ...(item.pinnedNodeIds?.length ? { pinnedNodeIds: item.pinnedNodeIds } : {}),
+          ...(item.caption ? { caption: item.caption } : {}),
+        }))
+        await mutate('/ui-design-links', { revisionId: revision.id, links: payloadLinks }, signal, 'PUT')
+      }
+    }, 'sync-ui-studio')
   }
   function handleSyncUiSnapshot(linkId: string, latestSnapshotId: string) {
     if (!revision) return
@@ -593,7 +635,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
       if (response.status === 401) invalidateAuth()
       const data = await response.json().catch(() => null)
       if (response.status === 409 && data?.code === 'TARGET_MODIFIED') {
-        setOperation({ id: 'resolve-refine', state: 'error', error: data.error || '目标功能已变化' })
+        setOperation(undefined)
         await refresh(signal).catch(() => {})
         return { conflict: true, error: typeof data.error === 'string' ? data.error : '目标功能已变化，请确认是否强制覆盖' }
       }
@@ -896,10 +938,31 @@ function RequirementsPage({ projectId }: { projectId: string }) {
           {project.decisions.length > 0 && <details className="requirements-card requirements-decisions"><summary>已确认决策 · {project.decisions.length}</summary><div className="requirements-decision-list">{project.decisions.map((decision, index) => <article key={`${decision.question.id}:${index}`}><div className="requirements-decision-head"><span className="requirements-priority-tag" data-priority={decision.question.priority}>{decision.question.priority}</span><h3>{decision.question.text}</h3></div><p className="requirements-prewrap">{decision.answer}</p><time dateTime={decision.at}>{new Date(decision.at).toLocaleString()}</time></article>)}</div></details>}
           </section>
           <section id="requirements-panel-artifacts" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-artifacts" hidden={activeSection !== 'artifacts'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>系统产物</h2><p>围绕选中修订，集中审阅 PRD、设计原型及静态检查结果。</p></header>
-            {taskFeedback}
-            {!revision && <div className="requirements-empty"><FileText size={20} aria-hidden="true" /><strong>{running ? '正在处理任务，系统产物尚未就绪' : '尚未生成系统产物'}</strong><p>{running ? '任务完成后将在此更新结果，无需重复启动。' : '补充资料并分析需求后，使用顶部阶段操作生成 PRD。'}</p></div>}
+            <header className="requirements-zone-heading"><h2>系统产物</h2><p>围绕选中修订，以在线文档形态审阅与编辑 PRD，并联动作业原型与 UI 设计工作台。</p></header>
+            {!(runningJob?.stage === 'prd' && !revision) && taskFeedback}
+            {!revision && runningJob?.stage === 'prd' ? (
+              <PrdGeneratingDoc
+                project={project}
+                job={runningJob}
+                busy={busy}
+                onCancel={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}
+              />
+            ) : !revision ? (
+              <div className="prd-doc-empty-sheet">
+                <FileText size={22} aria-hidden="true" />
+                <strong>{running ? '正在处理任务，在线 PRD 文档尚未就绪' : '尚未生成在线 PRD 文档'}</strong>
+                <p>{running ? '当前阶段完成后可立即生成结构化在线 PRD 文档，无需重复启动。' : '补充资料并分析需求后，点击顶部「生成 PRD」即可直接在线阅读与编辑。'}</p>
+              </div>
+            ) : null}
           {revision && <section className="requirements-artifact-shell" aria-label="修订评审">
+            {runningJob?.stage === 'prd' && (
+              <PrdGeneratingDoc
+                project={project}
+                job={runningJob}
+                busy={busy}
+                onCancel={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}
+              />
+            )}
             <div className="requirements-artifact-bar">
               <div className="requirements-revision-toolbar">
                 <FilterSelect label="修订历史" value={revision.id} options={project.revisions.map((item, index) => ({ value: item.id, label: `修订 ${index + 1} · ${new Date(item.createdAt).toLocaleString()}${item.id === latest?.id ? ' · 当前' : ''}` }))} onChange={value => { if (editing && !window.confirm('放弃未保存的 PRD 编辑并切换修订？')) return; setRevisionId(value); setSelectedId(''); setEditing(false) }} />
@@ -934,20 +997,56 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                   <button
                     type="button"
                     disabled={disabled}
-                    title="基于当前已确认修订创建一份可在线编辑的新草稿修订，保留已有 UI 画板关联"
+                    title="基于当前已确认修订创建一份可在线编辑的新草稿修订，保留已有原型与 UI 画板关联"
                     onClick={() => run('fork-draft', async signal => {
                       await mutate('/revisions/draft', {}, signal)
                       setRevisionId('')
                       setDocView('doc')
+                      setEdition('development')
                     })}
                   >
                     <Copy size={15} aria-hidden="true" />
                     派生可编辑草稿
                   </button>
                 )}
+                {!historical && (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    title="将当前修订的 PRD 页面与设计状态同步创建为 UI 设计工作台可编辑画板，并反向关联到本修订"
+                    onClick={() => void handleSyncRevisionToUiStudio().catch(() => {})}
+                  >
+                    <Layers size={15} aria-hidden="true" />
+                    同步到 UI 设计工作台
+                  </button>
+                )}
+                {(syncedUiDoc || revision.uiDesignLinks?.[0]) && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc?.id ?? revision.uiDesignLinks![0].documentId)}`)}
+                  >
+                    <ExternalLink size={15} aria-hidden="true" />
+                    在 UI 工作台打开
+                  </button>
+                )}
                 <button ref={reviewTrigger} data-review-toggle type="button" disabled={editing} onClick={() => setWideReview(true)}><Maximize2 size={15} />宽屏评审</button>
               </div>
             </div>
+            {syncedUiDoc && (
+              <div className="prd-ui-sync-banner" role="status">
+                <span>
+                  已为本修订在 UI 设计工作台生成「<strong>{syncedUiDoc.title}</strong>」（共 {syncedUiDoc.artboardCount} 张可编辑画板），并自动关联到各功能点。
+                </span>
+                <div className="prd-ui-sync-banner-actions">
+                  <button type="button" className="requirements-primary-action" onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc.id)}`)}>
+                    <ExternalLink size={14} aria-hidden="true" /> 前往 UI 设计工作台查看
+                  </button>
+                  <button type="button" aria-label="关闭同步提示" onClick={() => setSyncedUiDoc(null)}>
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
             {docView === 'diff' && project.revisions.length > 1 && (
               <PrdDiffView
                 revisions={project.revisions}
@@ -966,7 +1065,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
             {exportStatus?.revisionId === revision.id && <p className="requirements-review-export-status" role={exportStatus.error ? 'alert' : 'status'}><span>{exportStatus.text}</span>{!exporting && <button type="button" aria-label="关闭导出提示" onClick={() => { setExportStatus(undefined); exportTrigger.current?.focus() }}><X size={15} /></button>}</p>}
             </div>}
             <fieldset className="requirements-mobile-switch requirements-segments"><legend className="requirements-sr-only">评审视图</legend>{[{ id: 'design', title: '设计' }, { id: 'prd', title: 'PRD' }].map(view => <label key={view.id}><input type="radio" name="requirements-mobile-view" checked={mobileView === view.id} onChange={() => setMobileView(view.id)} />{view.title}</label>)}</fieldset>
-            <div className="requirements-review" data-mobile-view={mobileView} style={{ '--requirements-split': `${split}%` } as React.CSSProperties}>
+            <div className="requirements-review" data-mobile-view={mobileView} data-editing={editing || undefined} style={{ '--requirements-split': `${split}%` } as React.CSSProperties}>
               <div className="requirements-prd-pane" tabIndex={0} role="region" aria-label="PRD 评审">{feedback('prd')}<PrdReview
                 key={revision.id}
                 prd={revision.prd}
@@ -999,10 +1098,18 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                   setEditing(false)
                 }}
               />
-                {business && !historical && <>{(!revision.businessReview || revision.businessReview.changes.some(change => change.scope === 'ui' && !change.screenIds.length && revision.screens.length > 0)) && <button type="button" disabled={disabled || !currentPrd || !!unresolved.length} onClick={() => job('business-review')}><RefreshCw size={15} />整理业务变更</button>}
+                {business && !historical && <>{(!revision.businessReview || !businessNotes.length || revision.businessReview.changes.some(change => change.scope === 'ui' && !change.screenIds.length && revision.screens.length > 0)) && <div className="prd-business-guidance-actions"><button type="button" disabled={disabled || !currentPrd || !!unresolved.length} onClick={() => job('business-review')}><RefreshCw size={15} />整理业务变更</button>{!businessNotes.length && <button type="button" className="requirements-primary-action" onClick={() => setEdition('development')}><FileText size={15} />查看完整在线 PRD 文档（{revision.prd.requirements.length} 项功能）</button>}</div>}
+                  {!businessNotes.length && <p className="prd-business-guidance-note">业务评审版仅展示整理后的增量变更摘要；本修订已包含 {revision.prd.blocks.length} 个页面区块、{revision.prd.requirements.length} 项完整功能规格{revision.screens.length ? `与 ${revision.screens.length} 张设计原型` : ''}，可随时切换到完整在线文档阅读或编辑。</p>}
                   {(!reviewJob || operation?.state !== 'success') && feedback('business-review')}
                   {reviewJob && (!focusedBusiness || reviewJob.status !== 'succeeded') && <p role={reviewJob.status === 'failed' ? 'alert' : 'status'}>整理业务变更：{jobStatuses[reviewJob.status]}{reviewJob.error && ` · ${reviewJob.error}`}{reviewJob.status === 'running' && <button type="button" disabled={busy} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(reviewJob.id)}/cancel`, {}, signal))}>取消整理</button>}</p>}
                 </>}
+                {business && historical && !businessNotes.length && (
+                  <div className="prd-business-guidance-actions">
+                    <button type="button" className="requirements-primary-action" onClick={() => setEdition('development')}>
+                      <FileText size={15} />查看完整在线 PRD 文档（{revision.prd.requirements.length} 项功能）
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="requirements-design-pane" tabIndex={0} role="region" aria-label="设计评审">
                 {!business && uiPreviews.length > 0 && (
@@ -1016,24 +1123,34 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                   </div>
                 )}
                 {runningJob?.stage === 'design' || runningJob?.stage === 'validate' ? taskFeedback : null}
-                {business ? (
+                {business && (activeNote || (!revision.screens.length && !uiPreviews.length)) ? (
                   <BusinessPreview key={`${revision.id}:${activeNote?.key}`} note={activeNote} revision={revision} projectId={project.id} />
-                ) : designPaneMode === 'ui-studio' && uiPreviews.length > 0 ? (
-                  <div className="prd-design-studio-stack">
-                    {uiPreviews.map(preview => (
-                      <EmbeddedUiDesignCard
-                        key={preview.link.id}
-                        item={preview}
-                        highlighted={selectedId === preview.link.requirementId || (reading.revisionId === revision.id && reading.requirementId === preview.link.requirementId)}
-                        busy={busy}
-                        onSyncLatestSnapshot={!prdReadOnly ? handleSyncUiSnapshot : undefined}
-                        onRemoveLink={!prdReadOnly ? handleRemoveUiLink : undefined}
-                        onOpenStudio={href => navigate(href)}
-                      />
-                    ))}
-                  </div>
                 ) : (
-                  <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />
+                  <>
+                    {business && !activeNote && revision.screens.length > 0 && (
+                      <div className="prd-design-fallback-strip" role="status">
+                        <span>业务变更清单尚未关联到具体页面，以下直接展示本修订已生成的 {revision.screens.length} 张设计原型。</span>
+                        <button type="button" onClick={() => setEdition('development')}>切到完整文档</button>
+                      </div>
+                    )}
+                    {designPaneMode === 'ui-studio' && uiPreviews.length > 0 ? (
+                      <div className="prd-design-studio-stack">
+                        {uiPreviews.map(preview => (
+                          <EmbeddedUiDesignCard
+                            key={preview.link.id}
+                            item={preview}
+                            highlighted={selectedId === preview.link.requirementId || (reading.revisionId === revision.id && reading.requirementId === preview.link.requirementId)}
+                            busy={busy}
+                            onSyncLatestSnapshot={!prdReadOnly ? handleSyncUiSnapshot : undefined}
+                            onRemoveLink={!prdReadOnly ? handleRemoveUiLink : undefined}
+                            onOpenStudio={href => navigate(href)}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />
+                    )}
+                  </>
                 )}
               </div>
             </div>

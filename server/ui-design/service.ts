@@ -33,6 +33,7 @@ import {
   UI_MAX_BATCH_SLOTS,
 } from './planner.js'
 import { buildAssetVersion, buildStyleVersion, createBlankArtboard, createStarterLibrary } from './presets.js'
+import { buildArtboardsFromRequirementRevision } from './from-requirement.js'
 import {
   applyRefinedRegionToArtboard,
   locateTargetRegion,
@@ -724,7 +725,7 @@ export class UiDesignService {
     const project = await this.requirements.get(projectId, ownerId)
     if (!project) throw new UiDesignServiceError(404, '需求项目不存在或无权访问')
     const revision = project.revisions.find(item => item.id === revisionId)
-    if (!revision || !revision.confirmedAt) throw new UiDesignServiceError(400, '仅支持从已确认 PRD 的修订创建设计稿')
+    if (!revision) throw new UiDesignServiceError(404, '指定的 PRD 修订不存在')
 
     const styles = await this.repository.listStyles(ownerId)
     const fallbackStyle = styles.find(s => s.status === 'active') ?? styles[0]
@@ -739,6 +740,7 @@ export class UiDesignService {
       ...revision.prd.requirements.slice(0, 6).map(req => `- ${req.id} ${req.title}`),
     ].filter(Boolean).join('\n').slice(0, 1000)
 
+    const { artboards } = buildArtboardsFromRequirementRevision(project, revision)
     const now = nowIso()
     const document: UiDesignDocument = {
       id: randomUUID(),
@@ -749,7 +751,7 @@ export class UiDesignService {
       version: 1,
       modelId,
       styleRef,
-      artboards: [createBlankArtboard(revision.prd.title || project.title)],
+      artboards,
       snapshots: [],
       candidates: [],
       jobs: [],

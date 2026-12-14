@@ -279,8 +279,17 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     })
 
     await page.goto(`${origin}/requirements/${projectId}`, { waitUntil: 'networkidle' })
-    // Switch to development spec edition so structured requirements & live embeds are visible
-    await page.getByRole('radio', { name: '开发规格版' }).check()
+    // Even before business review is prepared, guidance offers one-click jump to full online PRD document
+    await expect(page.getByRole('button', { name: /查看完整在线 PRD 文档/ })).toBeVisible()
+    await page.getByRole('button', { name: /查看完整在线 PRD 文档/ }).click()
+
+    // Reading-mode DingTalk-doc chrome: outline drawer & in-doc search
+    await page.getByRole('button', { name: '文档目录大纲' }).click()
+    await expect(page.getByRole('navigation', { name: 'PRD 文档目录' })).toBeVisible()
+    await page.getByRole('searchbox', { name: '在文档中查找功能' }).fill('创建订单')
+    await expect(page.getByRole('region', { name: '文档查找命中结果' })).toContainText('创建订单')
+    await page.getByRole('searchbox', { name: '在文档中查找功能' }).fill('')
+    await page.getByRole('button', { name: '文档目录大纲' }).click()
 
     // Phase 3 check: Live embedded UI Design card with snapshot drift badge & one-click sync
     await expect(page.getByText('订单中心设计稿 · 订单主列表')).toBeVisible()
@@ -288,10 +297,13 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await page.getByRole('button', { name: '同步至 v2' }).click()
     await expect(page.getByText('快照 v2')).toBeVisible()
 
-    // Phase 1 check: Structured Online PRD Editor with in-place save
+    // Phase 1 check: DingTalk-doc style WYSIWYG Online PRD Editor (outline, insert menu, in-place save)
     await page.getByRole('button', { name: '在线编辑', exact: true }).click()
     const titleInput = page.getByRole('textbox', { name: 'PRD 文档标题' })
     await expect(titleInput).toBeVisible()
+    await page.getByRole('button', { name: '插入', exact: true }).click()
+    await expect(page.getByRole('menu', { name: '插入文档块' })).toBeVisible()
+    await page.keyboard.press('Escape')
     await titleInput.fill(`${prdRev2.title}（已校对）`)
     await page.getByRole('button', { name: '保存在线文档' }).click()
     assert.deepEqual(savedEditModes, ['in-place'])

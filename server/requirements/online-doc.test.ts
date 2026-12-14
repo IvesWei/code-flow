@@ -88,7 +88,7 @@ test('online PRD editing, draft fork, local AI refinement with drift protection,
   try {
     const reqRepo = await createRequirementRepository('json', root)
     const uiRepo = await createUiDesignRepository('json', root)
-    const uiService = new UiDesignService(uiRepo, root)
+    const uiService = new UiDesignService(uiRepo, root, { requirements: reqRepo })
 
     let refineCalls = 0
     const fakeModel: RequirementModel = {
@@ -310,6 +310,16 @@ test('online PRD editing, draft fork, local AI refinement with drift protection,
       assert.equal(Boolean(project.revisions[0].confirmedAt), true, 'Confirmed revision stays immutable')
       assert.equal(project.revisions[1].confirmedAt, undefined, 'Forked draft revision is editable')
       assert.equal(project.revisions[1].uiDesignLinks.length, 1, 'UI Design links carry over cleanly to forked draft')
+
+      // Syncing a PRD revision to UI Design Studio produces structured multi-node artboards even for draft revisions
+      const syncedDoc = await uiService.createDocumentFromRequirement(501, {
+        projectId: project.id,
+        revisionId: project.revisions[1].id,
+      })
+      assert.ok(syncedDoc.artboards.length >= 1)
+      assert.ok(syncedDoc.artboards[0].children.length >= 2, 'Generated artboard contains structured topbar and PRD requirement cards')
+      assert.equal(syncedDoc.requirementLink?.projectId, project.id)
+      assert.equal(syncedDoc.requirementLink?.revisionId, project.revisions[1].id)
 
       // Owner 999 cannot read Owner 501's previews
       activeOwner = 999

@@ -38,7 +38,7 @@ import { loadRemoteCode, RemoteCodeError, remoteCodeSnapshotLimits, validateRemo
 import { requirementPreviewEntry, requirementPreviewOrigin } from '../../shared/requirement-preview.js'
 import { captureFingerprint, captureFingerprintMatches, scopeFingerprint, validateScopeCheckpoint } from './capture-plan.js'
 import { renderSourceReconstruction, sourceReconstructionInput } from './source-reconstruction.js'
-import { validatePrototypeDesign } from './prototype-design.js'
+import { assertPrototypeSources, validatePrototypeDesign } from './prototype-design.js'
 import { requirementAnalysisCurrent, requirementAnalysisSignature, requirementPrdClarification, requirementPrdCurrent, requirementPrdSignature } from '../../shared/requirement-progress.js'
 import { prototypeConversationKey } from './prototype-adjustment.js'
 import { backendOnlyInputs, currentRepositorySources, isRepositoryRole } from '../../shared/code-repositories.js'
@@ -480,11 +480,24 @@ export class RequirementService {
     if (revision.prd.templateVersion === 2 && prd.templateVersion !== 2) throw new RequirementServiceError(400, '双模板 PRD 不能移除 templateVersion 或降级为旧格式')
     const baseline = this.preserveCaptureBaseline(project, revision, prd)
     const validReqIds = new Set(prd.requirements.map(req => req.id))
+    const validAccIds = new Set(prd.requirements.flatMap(req => req.acceptance.map(item => item.id)))
     const preservedLinks = revision.uiDesignLinks?.filter(link => validReqIds.has(link.requirementId))
+    const canKeepScreens = (screens: RequirementRevision['screens'], prototypes: RequirementRevision['prototypes']) => {
+      if (!screens.length) return false
+      if (screens.some(screen => screen.requirementIds.some(reqId => !validReqIds.has(reqId)) || screen.acceptanceIds.some(accId => !validAccIds.has(accId)))) return false
+      try {
+        assertPrototypeSources({ id: revision.id, createdAt: revision.createdAt, prd, screens, ...(prototypes ? { prototypes } : {}) })
+        return true
+      } catch {
+        return false
+      }
+    }
     if (editMode === 'in-place') {
       revision.prd = prd
-      revision.screens = []
-      delete revision.prototypes
+      if (!canKeepScreens(revision.screens, revision.prototypes)) {
+        revision.screens = []
+        delete revision.prototypes
+      }
       delete revision.screenshots
       delete revision.validation
       delete revision.businessReview
@@ -528,11 +541,25 @@ export class RequirementService {
     const clonedLinks = revision.uiDesignLinks?.length
       ? revision.uiDesignLinks.map(link => ({ ...structuredClone(link), id: randomUUID() }))
       : undefined
+    const nextId = randomUUID()
+    const clonedScreens = structuredClone(revision.screens)
+    const clonedPrototypes = revision.prototypes ? structuredClone(revision.prototypes) : undefined
+    let clonedBusinessReview: RequirementRevision['businessReview']
+    if (revision.businessReview && (revision.businessReview.changes.length > 0 || revision.businessReview.pending.length > 0)) {
+      try {
+        const { revisionId: _oldId, ...reviewBody } = structuredClone(revision.businessReview)
+        clonedBusinessReview = { ...readBusinessReview(reviewBody, prd, clonedScreens), revisionId: nextId }
+      } catch {
+        clonedBusinessReview = undefined
+      }
+    }
     this.appendRevision(project, {
-      id: randomUUID(),
+      id: nextId,
       createdAt: now(),
       prd,
-      screens: [],
+      screens: clonedScreens,
+      ...(clonedPrototypes ? { prototypes: clonedPrototypes } : {}),
+      ...(clonedBusinessReview ? { businessReview: clonedBusinessReview } : {}),
       ...baseline,
       ...(clonedLinks ? { uiDesignLinks: clonedLinks } : {}),
     })
@@ -1041,13 +1068,17 @@ export class RequirementService {
     } }
     const prepareReview = async <Revision extends RequirementRevision>(revision: Revision): Promise<Revision> => {
       if (revision.prd.templateVersion !== 2 || (!this.model.prepareBusinessReview && stage !== 'business-review')) return revision
-      const prior = stage === 'prd' ? undefined : project.revisions.at(-1)?.businessReview
+      const rawPrior = stage === 'prd' ? undefined : project.revisions.at(-1)?.businessReview
+      const prior = rawPrior && (rawPrior.changes.length > 0 || rawPrior.pending.length > 0) ? rawPrior : undefined
       const previous = prior && { changes: prior.changes.map(change => ({ ...change, screenIds: [] as string[] })), pending: prior.pending }
       try {
         await assertCurrent()
         if (!this.model.prepareBusinessReview) throw new Error('Review unavailable')
         const proposal = await this.model.prepareBusinessReview(structuredClone({ ...project, revisions: [revision] }), { ...modelContext, businessReviewOnly: { previous } })
         const review = readBusinessReview(proposal, revision.prd, revision.screens)
+        if (!previous && revision.prd.requirements.length > 0 && review.changes.length === 0 && review.pending.length === 0) {
+          throw new Error('Empty business review')
+        }
         if (previous && jsonDigest(previous) !== jsonDigest({ changes: review.changes.map(change => ({ ...change, screenIds: [] })), pending: review.pending })) throw new Error('Changed scope')
         await assertCurrent()
         return { ...revision, businessReview: { ...review, revisionId: revision.id } }

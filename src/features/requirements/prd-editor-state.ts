@@ -164,6 +164,89 @@ export function addRequirementToBlock(
   return { prd: nextPrd, requirementId: reqId }
 }
 
+export function addModuleBlock(
+  prd: StructuredPrd,
+  defaultSourceIds: string[],
+  moduleName = '新功能模块',
+  blockTitle = '新业务页面',
+): { prd: StructuredPrd; blockId: string; requirementId: string } {
+  const nextPrd = structuredClone(prd)
+  const usedBlockIds = new Set(nextPrd.blocks.map(b => b.id))
+  let num = nextPrd.blocks.length + 1
+  let blockId = `B-${num}`
+  while (usedBlockIds.has(blockId)) {
+    num += 1
+    blockId = `B-${num}`
+  }
+  nextPrd.blocks.push({
+    id: blockId,
+    module: moduleName,
+    title: blockTitle,
+    content: '待补充该页面或模块的核心职责说明',
+    requirementIds: [],
+    sourceIds: defaultSourceIds.length ? [defaultSourceIds[0]] : [],
+  })
+  const added = addRequirementToBlock(nextPrd, blockId, defaultSourceIds)
+  return { prd: added.prd, blockId, requirementId: added.requirementId }
+}
+
+export function moveRequirementInBlock(
+  prd: StructuredPrd,
+  blockId: string,
+  requirementId: string,
+  delta: -1 | 1,
+): StructuredPrd {
+  const nextPrd = structuredClone(prd)
+  const block = nextPrd.blocks.find(b => b.id === blockId)
+  if (!block) return nextPrd
+  const idx = block.requirementIds.indexOf(requirementId)
+  const targetIdx = idx + delta
+  if (idx < 0 || targetIdx < 0 || targetIdx >= block.requirementIds.length) return nextPrd
+  const otherId = block.requirementIds[targetIdx]
+  block.requirementIds[idx] = otherId
+  block.requirementIds[targetIdx] = requirementId
+
+  const reqA = nextPrd.requirements.findIndex(r => r.id === requirementId)
+  const reqB = nextPrd.requirements.findIndex(r => r.id === otherId)
+  if (reqA >= 0 && reqB >= 0) {
+    const temp = nextPrd.requirements[reqA]
+    nextPrd.requirements[reqA] = nextPrd.requirements[reqB]
+    nextPrd.requirements[reqB] = temp
+  }
+  return nextPrd
+}
+
+export function countPrdStats(prd: StructuredPrd): {
+  moduleCount: number
+  requirementCount: number
+  charCount: number
+  fieldCount: number
+  criteriaCount: number
+} {
+  const moduleNames = new Set(prd.blocks.map(b => b.module?.trim() || '未分组功能'))
+  let charCount = (prd.title?.length ?? 0) + (prd.summary?.length ?? 0)
+  let fieldCount = 0
+  let criteriaCount = 0
+  for (const req of prd.requirements) {
+    charCount += (req.title?.length ?? 0) + (req.capability?.length ?? 0) + (req.scenario?.length ?? 0) + (req.description?.length ?? 0)
+    fieldCount += req.specification ? req.specification.fields.length : (req.fields?.length ?? 0)
+    criteriaCount += req.specification ? req.specification.criteria.length : req.acceptance.length
+    if (req.specification) {
+      for (const f of req.specification.fields) charCount += f.name.length + f.type.length + f.source.length
+      for (const r of req.specification.rules) charCount += r.business.length + r.detail.length
+      for (const e of req.specification.exceptions) charCount += e.condition.length + e.outcome.length
+      for (const c of req.specification.criteria) charCount += c.given.length + c.when.length + c.then.length
+    }
+  }
+  return {
+    moduleCount: moduleNames.size,
+    requirementCount: prd.requirements.length,
+    charCount,
+    fieldCount,
+    criteriaCount,
+  }
+}
+
 export function validateDraftPrdClient(prd: StructuredPrd): { valid: boolean; errors: string[] } {
   const errors: string[] = []
   if (!prd.title.trim()) errors.push('文档标题不能为空')
