@@ -1,4 +1,4 @@
-import { CopilotClient, defineTool, type CopilotSession, type SessionConfig, type SessionEvent } from '@github/copilot-sdk'
+import { defineTool, type CopilotSession, type SessionConfig, type SessionEvent } from '@github/copilot-sdk'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
@@ -19,6 +19,7 @@ import { readSourceFile } from './sources.js'
 import { RequirementOutputError } from './validation.js'
 import type { RequirementModelOptions, parseRequirementModelResult } from './model.js'
 import type { AgentExecution } from '../agents/runtime.js'
+import { getDefaultAiGateway } from '../ai/gateway.js'
 
 type Context = Parameters<RequirementModel['generate']>[2]
 const runFile = promisify(execFile)
@@ -217,10 +218,31 @@ export async function generatePrototypeAdjustment(project: RequirementProject, c
     })
     audit = new RequirementConversationAudit(context.recordConversation, [context.token], error => failureController.abort(error), binding.conversationId)
     await audit.start(config, { agent: agent.handoff, stage: 'design', purpose: context.designAdjustment!.validationFeedback ? 'static-validation-retry' : 'prototype-adjustment', prototypeId: input.prototypeId, projectVersion: project.version, prdRevisionId: project.revisions.at(-1)!.id, restored: !!saved, policyVersion })
-    client = (options.clientFactory ?? (config => new CopilotClient(config)))({ mode: 'empty', baseDirectory: directory, workingDirectory: directory, gitHubToken: context.token, useLoggedInUser: false, env: environment() })
+    const routed = await getDefaultAiGateway().createBridgeClient(
+      {
+        role: 'design',
+        capability: 'requirements.prototype-adjustment',
+        preferredModel: project.modelId,
+        requirements: {
+          vision: input.originalPages.length > 0,
+          tools: true,
+          runtime: 'llm',
+        },
+        idempotent: false,
+      },
+      { copilotToken: context.token },
+      signal,
+      {
+        agent,
+        copilotClientFactory: options.clientFactory,
+        copilotOptions: { mode: 'empty', baseDirectory: directory, workingDirectory: directory, gitHubToken: context.token, useLoggedInUser: false, env: environment() },
+      },
+    )
+    client = routed.client
+    const canRestoreSession = Boolean(saved) && routed.decision.primary.providerId === 'copilot'
     const open = async () => {
       let opened: CopilotSession
-      if (saved) {
+      if (canRestoreSession) {
         try {
           if (!client!.resumeSession) throw new Error('Session resume unavailable')
           opened = await client!.resumeSession(binding.sdkSessionId, { ...config, continuePendingWork: false })

@@ -1119,3 +1119,39 @@
   .prd-doc-paper { padding: 16px 12px 24px; }
   .prd-doc-search-box { max-width: none; }
 }
+
+/* ============================================================================
+   PRD-Specific Rich Document Extensions (Base styles live in src/styles/rich-doc.css)
+   ============================================================================ */
+
+.prd-rt-sync-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 14px; border: 1px solid #e6d1a3; border-radius: 6px; background: #fffaf0; color: #754e0f; font-size: 12px;
+}
+.prd-rt-sync-copy { display: grid; gap: 2px; min-width: 0; flex: 1 1 240px; }
+.prd-rt-sync-copy strong { display: inline-flex; align-items: center; gap: 6px; }
+.prd-rt-sync-copy p { margin: 0; color: #8c6320; }
+
+.prd-rt-prosemirror section.prd-rt-section {
+  margin: 14px 0; padding: 10px 14px; border: 1px solid #edf3ef; border-radius: 7px; background: #ffffff;
+  transition: border-color 140ms ease;
+}
+.prd-rt-prosemirror section.prd-rt-section:focus-within { border-color: #c2dfd0; }
+
+.prd-rt-ui-embed-wrapper { margin: 12px 0; }
+.prd-rt-ui-embed-placeholder {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  border: 1px dashed #b8d3c3; border-radius: 6px; background: #f4faf6; color: #214e39; font-size: 12.5px;
+}
+.prd-rt-ui-embed-meta { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.prd-rt-ui-embed-meta small { color: var(--muted); }
+
+/* Inline Quote Chip in Comments Drawer */
+.prd-comment-thread.is-focused { border-color: var(--green); box-shadow: 0 0 0 2px rgb(40 107 78 / 15%); }
+.requirements-workspace button.prd-comment-quote-chip {
+  justify-content: flex-start !important; width: 100%; min-height: 28px !important; padding: 5px 9px !important;
+  border: 0 !important; border-left: 3px solid #d4962a !important; border-radius: 0 4px 4px 0;
+  background: #fef9e7; color: #6e4f16; font-size: 11.5px; font-weight: 500; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.requirements-workspace button.prd-comment-quote-chip:hover { background: #fef08a; color: #543b0d; }

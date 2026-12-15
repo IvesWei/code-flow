@@ -1,4 +1,4 @@
-import { CopilotClient, type CopilotSession, type SessionConfig, type SessionEvent } from '@github/copilot-sdk'
+import type { CopilotClient, CopilotSession, SessionConfig, SessionEvent } from '@github/copilot-sdk'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -31,9 +31,10 @@ import { captureFingerprint, captureFingerprintMatches, scopeFingerprint, source
 import { requirementPreviewEntry } from '../../shared/requirement-preview.js'
 import { RequirementConversationAudit } from './conversation.js'
 import { generatePrototypeAdjustment } from './prototype-adjustment.js'
-import { runPrdLocalRefine } from './prd-local-refine.js'
+import { runAlignRichDocToPrd, runPrdInlineAiRewrite, runPrdLocalRefine } from './prd-local-refine.js'
 import { runAgent, type AgentExecution } from '../agents/runtime.js'
 import { jsonDigest } from '../storage/json-digest.js'
+import { getDefaultAiGateway } from '../ai/gateway.js'
 
 type Stage = Parameters<RequirementModel['generate']>[0]
 type Context = Parameters<RequirementModel['generate']>[2]
@@ -332,6 +333,18 @@ export class CopilotRequirementModel implements RequirementModel {
   ) {
     return runPrdLocalRefine(input, context, this.options.clientFactory)
   }
+  async inlineRewritePrd(
+    input: Parameters<NonNullable<RequirementModel['inlineRewritePrd']>>[0],
+    context: Parameters<NonNullable<RequirementModel['inlineRewritePrd']>>[1],
+  ) {
+    return runPrdInlineAiRewrite(input, context, this.options.clientFactory)
+  }
+  async alignRichDocToPrd(
+    input: Parameters<NonNullable<RequirementModel['alignRichDocToPrd']>>[0],
+    context: Parameters<NonNullable<RequirementModel['alignRichDocToPrd']>>[1],
+  ) {
+    return runAlignRichDocToPrd(input, context, this.options.clientFactory)
+  }
   generate(stage: Stage, project: RequirementProject, context: Context): Promise<RequirementModelResult> {
     return stage === 'design' ? this.design.generate(project, context) : this.requirements.generate(stage, project, context)
   }
@@ -462,7 +475,34 @@ class RequirementSession {
       if (promptCharacters > 2_000_000) throw new Error('Requirement prompt exceeds input limit; use a smaller code snapshot scope')
       signal.throwIfAborted()
       phase = 'session'
-      client = (this.options.clientFactory ?? (config => new CopilotClient(config)))({ mode: 'empty', workingDirectory: workspaceRoot, baseDirectory: join(directory, 'sessions'), gitHubToken: token, useLoggedInUser: false, env: safeEnvironment() })
+      const routed = await getDefaultAiGateway().createBridgeClient(
+        {
+          role: stage === 'design' ? 'design' : 'requirements',
+          capability: `requirements.${stage}`,
+          preferredModel: project.modelId,
+          requirements: {
+            vision: attachments.some(attachment => /\.(png|jpe?g|webp)$/i.test(attachment.path)) || (stage === 'design' && Boolean(project.preview)),
+            tools: true,
+            runtime: 'llm',
+          },
+          idempotent: false,
+        },
+        { copilotToken: token },
+        signal,
+        {
+          agent,
+          copilotClientFactory: this.options.clientFactory,
+          copilotOptions: {
+            mode: 'empty',
+            workingDirectory: workspaceRoot,
+            baseDirectory: join(directory, 'sessions'),
+            gitHubToken: token,
+            useLoggedInUser: false,
+            env: safeEnvironment(),
+          },
+        },
+      )
+      client = routed.client
       let progress = Promise.resolve()
       const openSubsession = async (purpose: string) => {
         signal.throwIfAborted()

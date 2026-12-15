@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import express from 'express'
 import { diffStructuredPrd } from '../../shared/prd-diff.js'
+import { extractRichDocOutline, prdToRichDoc, richDocToMarkdown, richDocToStructuredPrd, sanitizeRichDoc } from '../../shared/prd-rich-doc.js'
 import type { RequirementModel, StructuredPrd } from '../../shared/requirements.js'
 import { registerRequirementsRoutes } from '../http/requirements.js'
 import { createUiDesignRepository } from '../ui-design/repository.js'
@@ -325,6 +326,151 @@ test('online PRD editing, draft fork, local AI refinement with drift protection,
       activeOwner = 999
       activeLogin = 'mallory'
       assert.equal((await api(`/${project.id}/ui-design-previews?revision=${project.revisions[0].id}`)).status, 404)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('richDoc bidirectional conversion, XSS sanitization, permissive draft save, inline AI rewrite, AI align, inline comments and rich export', async () => {
+  const basePrd = sampleV2Prd('SRC-1')
+  const richDoc = prdToRichDoc(basePrd)
+  assert.equal(richDoc.type, 'doc')
+  const outline = extractRichDocOutline(richDoc)
+  assert.ok(outline.some(item => item.level === 1 && item.text.includes('订单中心升级需求')))
+  assert.ok(outline.some(item => item.level === 3 && item.requirementId === 'REQ-1'))
+
+  // Round-trip sync keeps dual-template PRD valid after editing title in richDoc
+  const editedDoc = structuredClone(richDoc)
+  editedDoc.content[0].content = [{ type: 'text', text: '订单中心升级需求（富文本已改）' }]
+  const synced = richDocToStructuredPrd(editedDoc, basePrd)
+  assert.equal(synced.synced, true)
+  assert.deepEqual(synced.issues, [])
+  assert.equal(synced.prd.title, '订单中心升级需求（富文本已改）')
+
+  // Sanitization strips unsafe javascript: links and data:text/html images while keeping safe content
+  const sanitized = sanitizeRichDoc({
+    type: 'doc',
+    content: [
+      { type: 'paragraph', content: [{ type: 'text', text: '点击链接', marks: [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }] }] },
+      { type: 'image', attrs: { src: 'data:text/html;base64,PHNjcmlwdD4=' } },
+      { type: 'paragraph', content: [{ type: 'text', text: '安全文本', marks: [{ type: 'bold' }] }] },
+    ],
+  })
+  assert.equal(sanitized.content[0].content?.[0].marks, undefined, 'javascript: link mark stripped')
+  assert.equal(sanitized.content[1].type, 'paragraph', 'unsafe image replaced with empty paragraph')
+  assert.match(richDocToMarkdown(editedDoc), /# 订单中心升级需求（富文本已改）/)
+
+  // HTTP end-to-end test for PATCH /rich-doc, POST /rich-doc/ai, POST /rich-doc/align, text-selection comments, and scope=rich-doc export
+  const root = await mkdtemp(join(tmpdir(), 'codeflow-req-rich-doc-'))
+  try {
+    const reqRepo = await createRequirementRepository('json', root)
+    const fakeModel: RequirementModel = {
+      async generate(stage, project) {
+        if (stage === 'analyze') {
+          return { evidence: project.sources.map(s => ({ sourceId: s.id, summary: '已读取', limitations: '' })), questions: [] }
+        }
+        return { prd: sampleV2Prd(project.sources[0].id) }
+      },
+      async inlineRewritePrd(input) {
+        return { replacementText: `${input.selectedText}（AI 已润色）`, summary: '已润色选区文案' }
+      },
+      async alignRichDocToPrd(input) {
+        const aligned = structuredClone(input.revision.prd)
+        aligned.title = '订单中心升级需求（AI 已对齐）'
+        return { prd: aligned, summary: '已按双模板规范对齐结构' }
+      },
+    }
+    const service = new RequirementService(reqRepo, root, {
+      model: fakeModel,
+      availableModels: async () => [{ id: 'auto', name: 'Auto', capabilities: { supports: { vision: true } } }] as never,
+    })
+    const app = express()
+    app.use('/api/requirements', express.json({ limit: '4mb' }))
+    registerRequirementsRoutes(app, reqRepo, {
+      root,
+      service,
+      authenticate: async () => ({ ownerId: 601, token: 'tok', login: 'editor' }),
+    })
+    const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/requirements/projects`
+    const origin = 'http://127.0.0.1:5174'
+    const api = (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') => fetch(`${base}${path}`, {
+      method,
+      headers: { Origin: origin, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+
+    try {
+      let project = await (await api('', { title: '在线文档协同', description: '自由富文本测试', modelId: 'auto' })).json()
+      project = await service.addSources(601, project.id, { expectedVersion: project.version }, [{ name: 'brief.md', buffer: Buffer.from('# 订单') }], 'tok')
+      await api(`/${project.id}/jobs`, { version: project.version, stage: 'analyze' })
+      await service.wait(project.id)
+      project = await (await api(`/${project.id}`)).json()
+      await api(`/${project.id}/jobs`, { version: project.version, stage: 'prd' })
+      await service.wait(project.id)
+      project = await (await api(`/${project.id}`)).json()
+
+      // 1. Save valid richDoc in-place -> syncs cleanly to revision.prd & revision.richDoc
+      const rev0Doc = prdToRichDoc(project.revisions[0].prd)
+      rev0Doc.content[0].content = [{ type: 'text', text: '订单中心在线协作文档' }]
+      const saveOk = await api(`/${project.id}/rich-doc`, { version: project.version, richDoc: rev0Doc, editMode: 'in-place' }, 'PATCH')
+      assert.equal(saveOk.status, 200)
+      project = await saveOk.json()
+      assert.equal(project.revisions[0].prd.title, '订单中心在线协作文档')
+      assert.equal(project.revisions[0].richDoc.type, 'doc')
+      assert.equal(project.revisions[0].richDocSyncIssues, undefined)
+
+      // 2. Permissive free-form draft save (no prdSection) -> still saves richDoc & records non-blocking syncIssues
+      const freeDoc = { type: 'doc', content: [{ type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: '自由草稿笔记' }] }, { type: 'paragraph', content: [{ type: 'text', text: '先记下核心思路' }] }] }
+      const saveFree = await api(`/${project.id}/rich-doc`, { version: project.version, richDoc: freeDoc, editMode: 'in-place' }, 'PATCH')
+      assert.equal(saveFree.status, 200)
+      project = await saveFree.json()
+      assert.ok(project.revisions[0].richDocSyncIssues?.length > 0)
+
+      // 3. Inline AI rewrite returns replacement text
+      const aiRes = await api(`/${project.id}/rich-doc/ai`, {
+        version: project.version,
+        revisionId: project.revisions[0].id,
+        action: 'polish',
+        selectedText: '先记下核心思路',
+        instruction: '润色',
+      })
+      assert.equal(aiRes.status, 200)
+      const aiBody = await aiRes.json()
+      assert.equal(aiBody.replacementText, '先记下核心思路（AI 已润色）')
+
+      // 4. AI Align restores canonical dual-template PRD & clears richDocSyncIssues
+      const alignRes = await api(`/${project.id}/rich-doc/align`, { version: project.version, revisionId: project.revisions[0].id })
+      assert.equal(alignRes.status, 200)
+      project = await alignRes.json()
+      assert.equal(project.revisions[0].prd.title, '订单中心升级需求（AI 已对齐）')
+      assert.equal(project.revisions[0].richDocSyncIssues, undefined)
+
+      // 5. Text-selection inline comment with quote persists cleanly
+      const cmtRes = await api(`/${project.id}/comments`, {
+        version: project.version,
+        revisionId: project.revisions[0].id,
+        anchor: { kind: 'text-selection', requirementId: 'REQ-1', label: '正文划词批注', quote: '输入订单号并选择状态' },
+        body: '建议增加模糊检索开关',
+      })
+      assert.equal(cmtRes.status, 201)
+      project = await cmtRes.json()
+      assert.equal(project.revisions[0].comments[0].anchor.kind, 'text-selection')
+      assert.equal(project.revisions[0].comments[0].anchor.quote, '输入订单号并选择状态')
+
+      // 6. Export richDoc as Markdown and Word (.docx)
+      const mdRes = await api(`/${project.id}/exports?revision=${project.revisions[0].id}&format=md&scope=rich-doc`)
+      assert.equal(mdRes.status, 200)
+      assert.match(await mdRes.text(), /订单中心升级需求（AI 已对齐）/)
+      const docxRes = await api(`/${project.id}/exports?revision=${project.revisions[0].id}&format=docx&scope=rich-doc`)
+      assert.equal(docxRes.status, 200)
+      const docxBytes = Buffer.from(await docxRes.arrayBuffer())
+      assert.equal(docxBytes.subarray(0, 2).toString('utf8'), 'PK', 'Word DOCX must be a valid ZIP container')
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }

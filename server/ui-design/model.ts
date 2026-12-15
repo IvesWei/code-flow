@@ -1,7 +1,3 @@
-import { CopilotClient, type CopilotSession, type SessionConfig } from '@github/copilot-sdk'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import type {
   UiArtboard,
   UiAsset,
@@ -14,10 +10,11 @@ import type {
   UiStyle,
   UiStyleVersion,
 } from '../../shared/ui-design.js'
-import { runAgent, type AgentEvent } from '../agents/runtime.js'
-import { executionEnvironment } from '../execution/execution-environment.js'
+import type { AgentEvent } from '../agents/runtime.js'
+import { getDefaultAiGateway } from '../ai/gateway.js'
+import type { CopilotClientFactory, CopilotLikeClient } from '../ai/providers/copilot.js'
 import { modelTimeouts } from '../execution/model-timeouts.js'
-import { SessionProgressWaiter, SessionStreamGuardError, type SessionStreamGuard } from '../execution/session-progress.js'
+import { SessionStreamGuardError, type SessionStreamGuard } from '../execution/session-progress.js'
 import { detectDevicePresetFromPrompt, UI_MAX_BATCH_SLOTS, type PlannedScreenSpec } from './planner.js'
 import { deduplicateRefinedNodeIds, type RegionAncestorSummary, type RegionSiblingSummary } from './region.js'
 import {
@@ -167,10 +164,10 @@ export interface UiDesignModel {
   generateAssets(input: UiAssetGenerationInput, context: UiDesignModelContext): Promise<UiAssetGenerationOutput>
 }
 
-export type UiDesignModelClient = Pick<CopilotClient, 'createSession' | 'stop'>
+export type UiDesignModelClient = CopilotLikeClient
 
 export interface CopilotUiDesignModelOptions {
-  clientFactory?: (options: ConstructorParameters<typeof CopilotClient>[0]) => UiDesignModelClient
+  clientFactory?: CopilotClientFactory
 }
 
 function summarizeAssetForPrompt(ref: UiAssetRef, asset: UiAsset) {
@@ -562,6 +559,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
 
   private async invokeJson<T>(
     resource: string,
+    capability: string,
     revision: number,
     modelId: string,
     initialPrompt: string,
@@ -569,102 +567,44 @@ export class CopilotUiDesignModel implements UiDesignModel {
     context: UiDesignModelContext,
     guardOptions: Omit<SessionStreamGuard, 'signal'> = {},
   ): Promise<{ value: T; agentRunId: string }> {
-    const workspaceRoot = await mkdtemp(join(tmpdir(), 'codeflow-ui-design-'))
-    const sessionsDir = join(context.root, 'ui-design', 'sessions')
-    await mkdir(sessionsDir, { recursive: true })
-    let client: UiDesignModelClient | undefined
-    let session: CopilotSession | undefined
-    const onParentAbort = () => {
-      if (session) void session.abort().catch(() => {})
-    }
-    context.signal.addEventListener('abort', onParentAbort, { once: true })
-    try {
-      return await runAgent(
-        'ui-design',
-        { resource, revision, modelId, promptLength: initialPrompt.length },
-        {
-          resource,
-          revision,
-          signal: context.signal,
-          onEvent: async event => { await context.onEvent?.(event) },
-        },
-        async (_snapshot, agent) => {
-          const factory = this.options.clientFactory ?? (config => new CopilotClient(config))
-          client = factory({
-            mode: 'empty',
-            workingDirectory: workspaceRoot,
-            baseDirectory: sessionsDir,
-            gitHubToken: context.token,
-            useLoggedInUser: false,
-            env: executionEnvironment(),
-          })
-          const config: SessionConfig = agent.configure({
-            model: modelId,
-            workingDirectory: workspaceRoot,
-            gitHubToken: context.token,
-            streaming: true,
-            availableTools: [],
-            tools: [],
-            systemMessage: { mode: 'replace', content: designSystemMessage() },
-            onPermissionRequest: async () => ({ kind: 'reject', feedback: 'UI Design agent cannot access tools, files, shell or network.' }),
-            onUserInputRequest: async () => { throw new Error('Return structured JSON directly instead of asking user input.') },
-          })
-          const opened = await client.createSession(config)
-          session = opened
-          if (context.signal.aborted) throw new Error('设计生成已取消')
-          const guarded = agent.session({
-            on: opened.on.bind(opened),
-            send: options => opened.send(typeof options === 'string' ? { prompt: options } : options),
-          })
-          const waiter = new SessionProgressWaiter(guarded)
-          const streamGuard: SessionStreamGuard = {
-            maxTotalMs: 180_000,
-            maxOutputChars: 120_000,
-            maxReasoningChars: 48_000,
-            maxTurns: 1,
-            detectRepetition: true,
-            ...guardOptions,
-            signal: context.signal,
-          }
-          const runTurn = async (prompt: string) => {
-            try {
-              return await waiter.send({ prompt, attachments: [] }, modelTimeouts(120_000), undefined, streamGuard)
-            } catch (error) {
-              await opened.abort().catch(() => {})
-              throw error
-            }
-          }
-          const first = await runTurn(initialPrompt)
-          const firstRaw = first?.data.content?.trim() ?? ''
-          try {
-            return { value: validate(firstRaw), agentRunId: agent.handoff.runId }
-          } catch (firstError) {
-            if (context.signal.aborted || firstError instanceof SessionStreamGuardError || !(firstError instanceof UiDesignValidationError)) {
-              throw firstError
-            }
-            const reason = firstError.message
-            const repairPrompt = `Your previous JSON response failed strict platform validation:\n${reason}\n\nFix the issue and return ONLY the complete valid compact JSON object matching the exact schema, with no extra text.`
-            const second = await runTurn(repairPrompt)
-            const secondRaw = second?.data.content?.trim() ?? ''
-            return { value: validate(secondRaw), agentRunId: agent.handoff.runId }
-          }
-        },
-      )
-    } finally {
-      context.signal.removeEventListener('abort', onParentAbort)
-      if (session) {
-        await session.abort().catch(() => {})
-        await session.disconnect().catch(() => {})
-      }
-      if (client) await client.stop().catch(() => {})
-      await rm(workspaceRoot, { recursive: true, force: true }).catch(() => {})
-    }
+    const { value, agentRunId } = await getDefaultAiGateway().runStructuredSession({
+      role: 'ui-design',
+      resource,
+      revision,
+      capability,
+      modelId,
+      systemMessage: designSystemMessage(),
+      initialPrompt,
+      validate,
+      buildRepairPrompt: firstError => {
+        if (firstError instanceof SessionStreamGuardError || !(firstError instanceof UiDesignValidationError)) return undefined
+        return `Your previous JSON response failed strict platform validation:\n${firstError.message}\n\nFix the issue and return ONLY the complete valid compact JSON object matching the exact schema, with no extra text.`
+      },
+      auth: { copilotToken: context.token },
+      signal: context.signal,
+      root: context.root,
+      sessionsSubdir: 'ui-design',
+      timeout: modelTimeouts(120_000),
+      streamGuard: {
+        maxTotalMs: 180_000,
+        maxOutputChars: 120_000,
+        maxReasoningChars: 48_000,
+        maxTurns: 1,
+        detectRepetition: true,
+        ...guardOptions,
+      },
+      idempotent: true,
+      onAgentEvent: context.onEvent,
+      copilotClientFactory: this.options.clientFactory,
+    })
+    return { value, agentRunId }
   }
 
   async planDesignScreens(input: UiDesignPlanInput, context: UiDesignModelContext): Promise<UiDesignPlanOutput> {
     const prompt = buildPlanPrompt(input)
     const { value, agentRunId } = await this.invokeJson(
       `ui-design:plan:${input.resourceId}`,
+      'ui-design.plan',
       input.revision,
       input.modelId,
       prompt,
@@ -680,6 +620,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
     const isSingle = Boolean(input.singleArtboard || input.screenPlan || input.mode === 'regenerate-artboard')
     const { value, agentRunId } = await this.invokeJson(
       `ui-design:doc:${input.resourceId}`,
+      'ui-design.generate',
       input.revision,
       input.modelId,
       prompt,
@@ -694,6 +635,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
     const prompt = buildRegionRefinePrompt(input)
     const { value, agentRunId } = await this.invokeJson(
       `ui-design:refine:${input.resourceId}`,
+      'ui-design.refine',
       input.revision,
       input.modelId,
       prompt,
@@ -708,6 +650,7 @@ export class CopilotUiDesignModel implements UiDesignModel {
     const prompt = buildAssetPrompt(input)
     const { value, agentRunId } = await this.invokeJson(
       `ui-design:asset:${input.resourceId}`,
+      'ui-design.asset',
       input.revision,
       input.modelId,
       prompt,

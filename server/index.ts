@@ -16,7 +16,8 @@ import { taskDetail } from './tasks/task-summary.js'
 import { registerTaskReads } from './http/task-reads.js'
 import { registerExecutionBindings } from './http/execution-binding.js'
 import { publicationSnapshot, publishBranch } from './git/publish.js'
-import { availableModels, defaultModel, validateModel } from './execution/models.js'
+import { availableAiModels, availableModels, defaultModel, validateModel } from './execution/models.js'
+import { getDefaultAiGateway } from './ai/gateway.js'
 import { initializeTaskStorage, loadStorageEnvironment } from './storage/storage-runtime.js'
 import { storageResponse } from './http/storage-response.js'
 import { StartupDiagnostics, startupErrorCode } from './execution/startup-diagnostics.js'
@@ -84,16 +85,26 @@ const coding = new RequirementCodingHandoff(root, store, launchGate, (...args) =
 const requirementsService = registerRequirementsRoutes(app, requirementsStorage.repository, { root, coding, design: designHandoff, uiDesign: uiDesignStorage.repository, testing: testingStorage.repository, authenticate: authenticatedUser, unavailableReason: requirementsStorage.error })
 const uiDesignService = registerUiDesignRoutes(app, uiDesignStorage.repository, { root, authenticate: authenticatedUser, requirements: requirementsStorage.repository, unavailableReason: uiDesignStorage.error })
 app.use('/api', storageResponse(store))
+app.get('/api/ai/models', async (request, response) => {
+  response.set('Cache-Control', 'no-store')
+  try {
+    const user = await authenticatedUser(request)
+    const gateway = getDefaultAiGateway()
+    if (!user && !gateway.hasNonCopilotProviders()) {
+      return response.status(401).json({ error: 'Copilot 登录已失效，请重新登录' })
+    }
+    const models = await availableAiModels({ copilotToken: user?.token })
+    return response.json({ defaultModelId: defaultModel(), models })
+  } catch { return response.status(503).json({ error: '暂时无法获取可用模型，请稍后重试' }) }
+})
+
 app.get('/api/copilot/models', async (request, response) => {
   response.set('Cache-Control', 'no-store')
   try {
     const user = await authenticatedUser(request)
     if (!user) return response.status(401).json({ error: 'Copilot 登录已失效，请重新登录' })
-    const models = await availableModels(user.token)
-    return response.json({ defaultModelId: defaultModel(), models: models.map((model) => ({
-      id: model.id, name: model.name, policy: model.policy?.state,
-      vision: model.capabilities.supports.vision, multiplier: model.billing?.multiplier,
-    })) })
+    const models = await availableAiModels({ copilotToken: user.token })
+    return response.json({ defaultModelId: defaultModel(), models })
   } catch { return response.status(503).json({ error: '暂时无法获取可用模型，请稍后重试' }) }
 })
 registerTaskReads(app, store, (request) => sessionUser(request)?.ownerId)
@@ -156,7 +167,7 @@ app.put('/api/tasks/:id/model', async (request, response) => {
     if (!user) return response.status(401).json({ error: 'Copilot 登录已失效，请重新登录' })
     const { modelId, expectedRevision } = request.body || {}
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision !== (task.modelRevision || 0)) return response.status(409).json({ error: '模型选择已更新，请刷新任务后重试', task: await committedTask(task.id) })
-    const selected = validateModel(modelId, modelId === 'auto' ? [] : await availableModels(user.token), task.designNames.length > 0)
+    const selected = validateModel(modelId, modelId === 'auto' ? [] : await availableModels(user.token), task.designNames.length > 0, { requireAgentSession: true })
     const latest = (await store.loadTask(task.id))!
     if (expectedRevision !== (latest.modelRevision || 0)) return response.status(409).json({ error: '模型选择已更新，请刷新任务后重试', task: await committedTask(task.id) })
     if (selected === latest.modelId) return response.json(await committedTask(task.id))

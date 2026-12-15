@@ -120,6 +120,21 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
   })
   route('post', '/:id/answers', async (request, response, user) => response.json(await service!.answers(user.ownerId, request.params.id, mutation(request.body, ['answers']))))
   route('patch', '/:id/prd', async (request, response, user) => response.json(await service!.editPrd(user.ownerId, request.params.id, mutation(request.body, ['prd', 'editMode']))))
+  route('patch', '/:id/rich-doc', async (request, response, user) => response.json(await service!.saveRichDoc(user.ownerId, request.params.id, mutation(request.body, ['richDoc', 'editMode']))))
+  route('post', '/:id/rich-doc/ai', async (request, response, user) => {
+    const controller = new AbortController()
+    const disconnect = () => { if (!response.writableEnded) controller.abort() }
+    response.once('close', disconnect)
+    try { return response.json(await service!.inlineRewriteRichDoc(user.ownerId, request.params.id, mutation(request.body, ['revisionId', 'action', 'selectedText', 'instruction', 'surroundingContext', 'requirementId']), user.token, controller.signal)) }
+    finally { response.removeListener('close', disconnect) }
+  })
+  route('post', '/:id/rich-doc/align', async (request, response, user) => {
+    const controller = new AbortController()
+    const disconnect = () => { if (!response.writableEnded) controller.abort() }
+    response.once('close', disconnect)
+    try { return response.json(await service!.alignRichDocToPrd(user.ownerId, request.params.id, mutation(request.body, ['revisionId']), user.token, controller.signal)) }
+    finally { response.removeListener('close', disconnect) }
+  })
   route('post', '/:id/revisions/draft', async (request, response, user) => response.status(201).json(await service!.forkDraftRevision(user.ownerId, request.params.id, mutation(request.body, []))))
   route('post', '/:id/prd/refine', async (request, response, user) => {
     const controller = new AbortController()

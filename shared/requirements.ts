@@ -1,4 +1,5 @@
 import type { RepositoryConfig, RepositoryConfigs, RepositoryRole } from './code-repositories.js'
+import type { RichDocInlineAiAction, RichDocInlineAiOutput, RichDocMark, RichDocNode, RichDocument } from './rich-doc.js'
 export type RequirementRemoteCodeConfig = RepositoryConfig
 export type RequirementCodingResult = { kind: 'task'; task: { id: string; status: import('./task.js').TaskStatus; baseCommit: string }; created: boolean } | { kind: 'choose-base'; role?: RepositoryRole; head: string; designCommits: string[] }
 export interface RequirementSource {
@@ -166,10 +167,35 @@ export interface RequirementStageState {
   prdClarificationJobId?: string
 }
 export interface RequirementDocCommentAnchor {
-  kind: 'prd' | 'requirement' | 'spec-item' | 'ui-link'
+  kind: 'prd' | 'requirement' | 'spec-item' | 'ui-link' | 'text-selection'
   requirementId?: string
   itemId?: string
   label: string
+  quote?: string
+}
+export type PrdRichDocMark = RichDocMark
+export type PrdRichDocNode = RichDocNode
+export type PrdRichDocument = RichDocument
+export type RequirementInlineAiAction = RichDocInlineAiAction
+export type RequirementInlineAiOutput = RichDocInlineAiOutput
+export interface RequirementInlineAiInput {
+  project: RequirementProject
+  revision: RequirementRevision
+  action: RequirementInlineAiAction
+  selectedText: string
+  instruction: string
+  surroundingContext?: string
+  requirementId?: string
+}
+export interface RequirementAlignPrdInput {
+  project: RequirementProject
+  revision: RequirementRevision
+  richDocMarkdown: string
+  syncIssues: string[]
+}
+export interface RequirementAlignPrdOutput {
+  prd: StructuredPrd
+  summary?: string
 }
 export interface RequirementDocCommentReply {
   id: string
@@ -237,6 +263,8 @@ export interface RequirementRevision {
   id: string
   createdAt: string
   prd: StructuredPrd
+  richDoc?: PrdRichDocument
+  richDocSyncIssues?: string[]
   businessReview?: BusinessReview & { revisionId: string }
   confirmedAt?: string
   screens: RequirementScreen[]
@@ -421,6 +449,16 @@ export interface RequirementModel {
     token: string
     signal: AbortSignal
   }): Promise<RequirementPrdLocalRefineOutput>
+  inlineRewritePrd?(input: RequirementInlineAiInput, context: {
+    root: string
+    token: string
+    signal: AbortSignal
+  }): Promise<RequirementInlineAiOutput>
+  alignRichDocToPrd?(input: RequirementAlignPrdInput, context: {
+    root: string
+    token: string
+    signal: AbortSignal
+  }): Promise<RequirementAlignPrdOutput>
   generate(stage: 'analyze' | 'prd' | 'design', project: RequirementProject, context: {
     root: string
     token: string

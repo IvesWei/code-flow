@@ -1,5 +1,7 @@
 import { prdSections, prdTextItems } from '../../shared/prd-sections.js'
 import { prdTemplateOutline, type PrdEdition, type PrdOutlineLine } from '../../shared/prd-template.js'
+import { prdToRichDoc, richDocToMarkdown } from '../../shared/prd-rich-doc.js'
+import { richDocToDocxBuffer } from '../documents/rich-doc-docx.js'
 import { businessChangeColors, businessReviewSections } from '../../shared/business-review.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
@@ -565,11 +567,39 @@ async function dualPrdDocxBuffer(revision: RequirementRevision, images: Map<stri
   }))
 }
 
-export async function exportRequirementRevision(project: RequirementProject, revision: RequirementRevision, format: 'md' | 'docx' | 'html' | 'zip', root: string, scope: 'full' | 'prd' = 'full'): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+async function richDocDocxBuffer(
+  project: RequirementProject,
+  revision: RequirementRevision,
+  images: Map<string, Buffer>,
+) {
+  const richDoc = revision.richDoc ?? prdToRichDoc(revision.prd, { revision, projectId: project.id })
+  return richDocToDocxBuffer(richDoc, {
+    title: revision.prd.title,
+    containerNodeTypes: ['prdSection'],
+    resolveImage: src => {
+      const shotMatch = /\/screenshots\/([a-f0-9-]{36})\?/i.exec(src)
+      const data = shotMatch ? images.get(shotMatch[1]) : undefined
+      return data ? { data, type: 'png' } : undefined
+    },
+    renderCustomNode: node => node.type === 'uiDesignEmbed'
+      ? { text: `[UI 设计工作室画板] ${String(node.attrs?.caption || node.attrs?.artboardId || '已关联画板')}` }
+      : undefined,
+  })
+}
+
+export async function exportRequirementRevision(project: RequirementProject, revision: RequirementRevision, format: 'md' | 'docx' | 'html' | 'zip', root: string, scope: 'full' | 'prd' | 'rich-doc' = 'full'): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
   identity(project, revision)
   if (!['md', 'docx', 'html', 'zip'].includes(format)) throw new Error('Unsupported requirement export format')
-  if (!['full', 'prd'].includes(scope) || (scope === 'prd' && format !== (revision.prd.templateVersion === 2 ? 'zip' : 'docx'))) throw new Error('Unsupported PRD export format or scope')
+  if (!['full', 'prd', 'rich-doc'].includes(scope) || (scope === 'prd' && format !== (revision.prd.templateVersion === 2 ? 'zip' : 'docx')) || (scope === 'rich-doc' && !['md', 'docx'].includes(format))) throw new Error('Unsupported PRD export format or scope')
   const images = await readScreenshots(project, revision, root)
+  if (scope === 'rich-doc') {
+    const richDoc = revision.richDoc ?? prdToRichDoc(revision.prd, { revision, projectId: project.id })
+    const filename = `prd-doc-${project.id}-${revision.id}.${format}`
+    if (format === 'md') {
+      return { buffer: Buffer.from(richDocToMarkdown(richDoc), 'utf8'), contentType: 'text/markdown; charset=utf-8', filename }
+    }
+    return { buffer: await richDocDocxBuffer(project, revision, images), contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', filename }
+  }
   const needsScreens = revision.prd.templateVersion !== 2 || revision.prd.requirements.some(requirement => !requirement.nonVisualReason)
   if (scope === 'prd' && ((needsScreens && !revision.screens.length) || images.size !== revision.screens.length)) throw new RequirementPrdExportError('当前修订缺少完整的原型截图，请先生成或验证设计后再导出 PRD。')
   if (scope === 'prd') {

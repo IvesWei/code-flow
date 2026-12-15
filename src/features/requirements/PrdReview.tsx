@@ -1,8 +1,11 @@
 import * as React from 'react'
-import { AlertTriangle, Check, FileEdit, Layers, Link2, ListTree, MessageSquare, Pencil, Save, Search, Sparkles, X } from 'lucide-react'
+import { AlertTriangle, Check, FileEdit, Layers, Link2, ListTree, MessageSquare, Pencil, Save, Sparkles, X } from 'lucide-react'
 import type {
   PrdRequirement,
+  PrdRichDocument,
   RequirementDocComment,
+  RequirementInlineAiAction,
+  RequirementInlineAiOutput,
   RequirementPrdRefinementCandidate,
   RequirementRevision,
   RequirementUiDesignPreviewItem,
@@ -12,9 +15,9 @@ import { diffSingleRequirement } from '../../../shared/prd-diff'
 import { prdSections, prdTextItems as textItems } from '../../../shared/prd-sections'
 import { prdEditionNames, validatePrdTemplate, type PrdEdition } from '../../../shared/prd-template'
 import { EmbeddedUiDesignCard } from './EmbeddedUiDesignCard'
-import { countPrdStats } from './prd-editor-state'
-import { PrdOnlineEditor } from './PrdOnlineEditor'
 import { PrdTemplateReview } from './PrdTemplateReview'
+
+const LazyPrdRichDocumentEditor = React.lazy(() => import('./rich-doc/PrdRichDocumentEditor'))
 
 export function parsePrd(text: string): StructuredPrd {
   const value = JSON.parse(text) as StructuredPrd
@@ -58,14 +61,19 @@ export function PrdReview({
   comments = [],
   pendingRefinements = [],
   uiPreviews = [],
-  sourceIds = [],
   onOpenComments,
+  onOpenCommentThread,
+  onAddInlineComment,
   onOpenRefine,
   onResolveRefinement,
   onOpenBindUi,
   onSyncUiSnapshot,
   onRemoveUiLink,
   onOpenUiStudio,
+  onSaveRichDoc,
+  onInlineAiRewrite,
+  onAlignPrd,
+  onExportRichDoc,
 }: {
   prd: StructuredPrd
   readOnly: boolean
@@ -88,6 +96,13 @@ export function PrdReview({
   uiPreviews?: RequirementUiDesignPreviewItem[]
   sourceIds?: string[]
   onOpenComments?: (requirementId: string) => void
+  onOpenCommentThread?: (commentId: string, requirementId?: string) => void
+  onAddInlineComment?: (payload: {
+    quote: string
+    body: string
+    requirementId?: string
+    label: string
+  }) => Promise<string | undefined>
   onOpenRefine?: (requirement: PrdRequirement, baseCandidate?: RequirementPrdRefinementCandidate) => void
   onResolveRefinement?: (
     candidateId: string,
@@ -98,6 +113,16 @@ export function PrdReview({
   onSyncUiSnapshot?: (linkId: string, latestSnapshotId: string) => void
   onRemoveUiLink?: (linkId: string) => void
   onOpenUiStudio?: (href: string) => void
+  onSaveRichDoc?: (doc: PrdRichDocument, editMode: 'in-place' | 'new-revision', options?: { silent?: boolean }) => Promise<void>
+  onInlineAiRewrite?: (payload: {
+    action: RequirementInlineAiAction
+    selectedText: string
+    instruction: string
+    surroundingContext?: string
+    requirementId?: string
+  }) => Promise<RequirementInlineAiOutput>
+  onAlignPrd?: () => Promise<void>
+  onExportRichDoc?: (format: 'docx' | 'md') => void
 }) {
   const [editMode, setEditMode] = React.useState<'none' | 'online' | 'json'>('none')
   const editing = editMode !== 'none'
@@ -111,27 +136,9 @@ export function PrdReview({
   const editor = React.useRef<HTMLTextAreaElement>(null)
   const [directoryOpen, setDirectoryOpen] = React.useState(false)
   const [directoryTarget, setDirectoryTarget] = React.useState('')
-  const [readOutlineOpen, setReadOutlineOpen] = React.useState(false)
-  const [readSearch, setReadSearch] = React.useState('')
   const directoryId = React.useId()
   const directoryTrigger = React.useRef<HTMLButtonElement>(null)
-  const business = edition === 'business' && prd.templateVersion === 2
-  const docStats = React.useMemo(() => countPrdStats(prd), [prd])
-  const normalizedReadSearch = readSearch.trim().toLowerCase()
-  const readSearchMatches = React.useMemo(() => {
-    if (!normalizedReadSearch) return []
-    return prd.requirements.filter(req => {
-      const hay = [
-        req.title,
-        req.scenario ?? '',
-        req.capability ?? '',
-        req.description,
-        ...(req.fields?.map(f => `${f.name} ${f.description}`) ?? []),
-        ...(req.specification?.rules.map(r => `${r.business} ${r.detail}`) ?? []),
-      ].join(' ').toLowerCase()
-      return hay.includes(normalizedReadSearch)
-    })
-  }, [prd.requirements, normalizedReadSearch])
+  const business = edition === 'business' && prd.templateVersion === 2 && editMode !== 'online'
   const editionAnchor = React.useRef('')
   const explicitBusinessAnchor = React.useRef('')
   const editionId = React.useId()
@@ -141,12 +148,15 @@ export function PrdReview({
     editionAnchor.current = (business && explicitBusinessAnchor.current) || content.current?.querySelector('[data-note-key][aria-pressed=true]')?.closest<HTMLElement>('[data-prd-requirement]')?.dataset.prdRequirement || selectedId || Array.from(content.current?.querySelectorAll<HTMLElement>('[data-prd-requirement]') || []).find(element => element.getBoundingClientRect().bottom > top)?.dataset.prdRequirement || ''
     onEditionChange?.(value)
   }
-  React.useLayoutEffect(() => {
+  const alignEditionAnchor = React.useCallback(() => {
     if (!editionAnchor.current) return
     const element = Array.from(content.current?.querySelectorAll<HTMLElement>('[data-prd-requirement]') || []).find(item => item.dataset.prdRequirement === editionAnchor.current)
     const pane = element?.closest('.requirements-prd-pane')
     if (pane && element) pane.scrollTop += element.getBoundingClientRect().top - pane.getBoundingClientRect().top - 16
-  }, [edition])
+  }, [])
+  React.useLayoutEffect(() => {
+    alignEditionAnchor()
+  }, [edition, alignEditionAnchor])
   const reportReading = React.useEffectEvent((id: string) => onRead?.(id))
   React.useEffect(() => {
     const pane = content.current?.closest<HTMLElement>('.requirements-prd-pane')
@@ -392,19 +402,23 @@ export function PrdReview({
     </div>
   }
 
-  const renderRequirement = (item: StructuredPrd['requirements'][number]) => <li key={item.id} className="requirements-prd-function"><article id={item.id} tabIndex={-1} data-prd-requirement={item.id} data-selected={selectedId === item.id}>
+  const isSsr = typeof window === 'undefined'
+  const renderStaticLegacyRequirement = (item: StructuredPrd['requirements'][number]) => <li key={item.id} className="requirements-prd-function"><article id={item.id} tabIndex={-1} data-prd-requirement={item.id} data-selected={selectedId === item.id}>
     <ul className="requirements-function-outline">
       <li>功能名称：<button aria-pressed={selectedId === item.id} onClick={event => selectFromButton(item.id, event.detail > 0)}>{item.title}</button></li>
       <li>对应场景：{item.scenario || '--'}</li>
       <li>功能描述：<ul className="requirements-description-list">
-        {textItems(item.description).map((text, index) => <li key={index}>{text}</li>)}
-        {!!item.fields?.length && <li>包含以下字段<ul className="requirements-field-list" aria-label={`${item.title}字段`}>{item.fields.map((field, index) => <li key={index}>{field.name}{field.description && <ul>{textItems(field.description).map((text, detailIndex) => <li key={detailIndex}>{text}</li>)}</ul>}</li>)}</ul></li>}
+        {textItems(item.description).map((line, index) => <li key={index}>{line}</li>)}
+        {!!item.fields?.length && <li>包含以下字段<ul className="requirements-field-list" aria-label={`${item.title}字段`}>{item.fields.map((field, index) => <li key={index}>{field.name}{field.description && <ul>{textItems(field.description).map((detail, detailIndex) => <li key={detailIndex}>{detail}</li>)}</ul>}</li>)}</ul></li>}
         {item.nonVisualReason && <li>非视觉需求：{item.nonVisualReason}</li>}
       </ul></li>
     </ul>
     {item.sourceIds.length > 0 && <details><summary>需求来源</summary><small>{item.sourceIds.join('、')}</small></details>}
     {renderRequirementExtras(item)}
   </article></li>
+
+  const focusedRequirement = prd.requirements.find(item => item.id === selectedId) ?? prd.requirements[0]
+
   React.useEffect(() => {
     if (!selectedId) return
     const element = Array.from(content.current?.querySelectorAll<HTMLElement>('[data-prd-requirement]') || []).find(item => item.dataset.prdRequirement === selectedId)
@@ -415,11 +429,21 @@ export function PrdReview({
       pane.scrollTo({ top: pane.scrollTop + target.top - bounds.top - 16, behavior: 'smooth' })
     }
     element?.toggleAttribute('data-pointer-focus', pointerSelection.current)
-    element?.focus({ preventScroll: true })
     pointerSelection.current = false
   }, [selectedId, selectionVersion])
   React.useEffect(() => { if (editMode === 'json') editor.current?.focus() }, [editMode])
   function finish() { setEditMode('none'); onEditing(false); setError('') }
+  function toggleWideOnlineDoc(nextWide: boolean) {
+    if (nextWide) {
+      if (prd.templateVersion === 2 && edition === 'business') onEditionChange?.('development')
+      setEditMode('online')
+      onEditing(true)
+    } else {
+      setEditMode('none')
+      onEditing(false)
+    }
+  }
+
   return <div className="requirements-prd" ref={content}>
     {reviewMode && !business && !editing && <div className="requirements-prd-directory" data-open={directoryOpen} onPointerEnter={event => { if (event.pointerType === 'mouse') setDirectoryOpen(true) }} onPointerLeave={event => { if (event.pointerType === 'mouse') setDirectoryOpen(false) }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && !event.currentTarget.matches(':hover')) setDirectoryOpen(false) }} onKeyDown={event => {
       if (event.key === 'Escape' && directoryOpen) { event.preventDefault(); event.stopPropagation(); setDirectoryOpen(false); directoryTrigger.current?.focus() }
@@ -431,150 +455,147 @@ export function PrdReview({
         {unassigned.length > 0 && <li>{directoryNode('其他功能', 'data-prd-unassigned', 'true')}<ul>{unassigned.map(item => <li key={item.id}>{directoryNode(item.title, 'data-prd-requirement', item.id)}</li>)}</ul></li>}</ul>
       </nav>
     </div>}
-    {!(business && reviewMode) && <div className="requirements-toolbar"><h2>PRD</h2>{prd.templateVersion === 2 && !editing && <fieldset className="requirements-segments requirements-prd-editions" disabled={busy}><legend className="requirements-sr-only">PRD 版本</legend>{(['business', 'development'] as const).map(value => <label key={value}><input type="radio" name={editionId} checked={edition === value} onChange={() => changeEdition(value)} />{prdEditionNames[value]}</label>)}</fieldset>}{!readOnly && !editing && <div className="prd-edit-triggers"><button type="button" className="requirements-primary-action" disabled={busy} onClick={() => { setEditMode('online'); onEditing(true) }}><FileEdit size={15} />在线编辑</button><button type="button" disabled={busy} onClick={() => { setText(JSON.stringify(prd, null, 2)); setEditMode('json'); onEditing(true) }}><Pencil size={15} />编辑 JSON</button></div>}</div>}
-    {!editing && !business && !reviewMode && (
-      <div className="prd-doc-read-bar" role="region" aria-label="在线文档阅读工具栏">
-        <div className="prd-doc-read-bar-left">
-          <button
-            type="button"
-            className="prd-bar-icon-btn"
-            aria-label="文档目录大纲"
-            aria-expanded={readOutlineOpen}
-            onClick={() => setReadOutlineOpen(v => !v)}
-          >
-            <ListTree size={14} aria-hidden="true" />
-            <span>目录大纲</span>
-          </button>
-          <span className="prd-doc-read-stats">
-            {docStats.moduleCount} 个模块 · {docStats.requirementCount} 项功能 · 约 {docStats.charCount} 字
-          </span>
-        </div>
-        <div className="prd-doc-search-box">
-          <Search size={13} aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="在文档中查找功能"
-            value={readSearch}
-            placeholder="查找功能、字段或规则…"
-            onChange={e => setReadSearch(e.target.value)}
-          />
-          {normalizedReadSearch && <small className="prd-doc-search-count">{readSearchMatches.length} 处</small>}
-        </div>
-      </div>
-    )}
-    {!editing && !business && !reviewMode && normalizedReadSearch && (
-      <div className="prd-doc-search-hits" role="region" aria-label="文档查找命中结果">
-        {readSearchMatches.length > 0 ? (
-          <>
-            <span>跳转命中：</span>
-            {readSearchMatches.map(item => (
-              <button
-                key={item.id}
-                type="button"
-                className="prd-chip-btn"
-                onClick={() => { selectFromButton(item.id, true); locate('data-prd-requirement', item.id, true) }}
-              >
-                {item.title}
-              </button>
+    {!(business && reviewMode) && (
+      <div className="requirements-toolbar">
+        <h2>PRD</h2>
+        {prd.templateVersion === 2 && editMode !== 'json' && (
+          <fieldset className="requirements-segments requirements-prd-editions" disabled={busy}>
+            <legend className="requirements-sr-only">PRD 版本</legend>
+            {(['business', 'development'] as const).map(value => (
+              <label key={value}>
+                <input
+                  type="radio"
+                  name={editionId}
+                  checked={edition === value}
+                  onChange={() => {
+                    if (value === 'business' && editMode === 'online') finish()
+                    changeEdition(value)
+                  }}
+                />
+                {prdEditionNames[value]}
+              </label>
             ))}
-          </>
-        ) : (
-          <span>未找到与「{readSearch.trim()}」匹配的功能或规则。</span>
+          </fieldset>
+        )}
+        {!readOnly && editMode !== 'json' && (
+          <div className="prd-edit-triggers">
+            <button
+              type="button"
+              className="requirements-primary-action"
+              disabled={busy}
+              onClick={() => toggleWideOnlineDoc(editMode !== 'online')}
+            >
+              <FileEdit size={15} />
+              {editMode === 'online' ? '退出全宽编辑' : '在线编辑'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => { setText(JSON.stringify(prd, null, 2)); setEditMode('json'); onEditing(true) }}
+            >
+              <Pencil size={15} />编辑 JSON
+            </button>
+          </div>
         )}
       </div>
     )}
-    {editMode === 'online' ? (
-      <PrdOnlineEditor
-        initialPrd={prd}
-        sourceIds={sourceIds}
-        busy={busy}
-        onSave={async (next, saveMode) => { await onSave(next, saveMode); finish() }}
-        onCancel={finish}
+
+    {editMode === 'json' ? (
+      <form onSubmit={event => {
+        event.preventDefault(); setError('')
+        void (async () => { try {
+          const next = parsePrd(text)
+          if (prd.templateVersion === 2 && next.templateVersion !== 2) throw new Error('双模板 PRD 不能移除 templateVersion 或降级为旧格式')
+          await onSave(next, 'new-revision'); finish()
+        } catch (caught) { setError(caught instanceof Error ? caught.message : '保存失败') } })()
+      }}>
+        <label>PRD JSON<textarea ref={editor} spellCheck={false} rows={25} value={text} disabled={busy} onChange={event => setText(event.target.value)} /></label>
+        {error && <p role="alert" className="requirements-error">{error}</p>}
+        <div className="requirements-toolbar"><button disabled={busy} type="submit"><Save size={15} />保存 PRD</button><button type="button" disabled={busy} onClick={finish}><X size={15} />放弃编辑</button></div>
+      </form>
+    ) : business ? (
+      <PrdTemplateReview
+        prd={prd}
+        edition={edition}
+        selectedId={selectedId}
+        onSelect={selectFromButton}
+        revision={revision}
+        projectId={projectId}
+        focused={reviewMode}
+        activeNote={activeNote}
+        onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }}
+        renderRequirementExtras={renderRequirementExtras}
       />
-    ) : editMode === 'json' ? <form onSubmit={event => {
-      event.preventDefault(); setError('')
-      void (async () => { try {
-        const next = parsePrd(text)
-        if (prd.templateVersion === 2 && next.templateVersion !== 2) throw new Error('双模板 PRD 不能移除 templateVersion 或降级为旧格式')
-        await onSave(next, 'new-revision'); finish()
-      } catch (caught) { setError(caught instanceof Error ? caught.message : '保存失败') } })()
-    }}>
-      <label>PRD JSON<textarea ref={editor} spellCheck={false} rows={25} value={text} disabled={busy} onChange={event => setText(event.target.value)} /></label>
-      {error && <p role="alert" className="requirements-error">{error}</p>}
-      <div className="requirements-toolbar"><button disabled={busy} type="submit"><Save size={15} />保存 PRD</button><button type="button" disabled={busy} onClick={finish}><X size={15} />放弃编辑</button></div>
-    </form> : business ? (
-      <PrdTemplateReview prd={prd} edition={edition} selectedId={selectedId} onSelect={selectFromButton} revision={revision} projectId={projectId} focused={reviewMode} activeNote={activeNote} onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }} renderRequirementExtras={renderRequirementExtras} />
+    ) : isSsr ? (
+      prd.templateVersion === 2 ? (
+        <PrdTemplateReview
+          prd={prd}
+          edition={edition}
+          selectedId={selectedId}
+          onSelect={selectFromButton}
+          revision={revision}
+          projectId={projectId}
+          focused={reviewMode}
+          activeNote={activeNote}
+          onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }}
+          renderRequirementExtras={renderRequirementExtras}
+        />
+      ) : (
+        <>
+          <h3>{prd.title}</h3><p className="requirements-prewrap">{prd.summary}</p>
+          <ul className="requirements-module-outline">{Array.from(modules, ([name, pages]) => <li key={name}><section className="requirements-prd-module" aria-label={name} data-prd-module={name} tabIndex={-1}>
+            <h3>模块：{name}</h3>
+            {pages.map(({ block, requirements }) => <section key={block.id} className="requirements-prd-page" aria-label={block.title} data-prd-page={block.id} tabIndex={-1}>
+              <ul className="requirements-function-list">{requirements.map(renderStaticLegacyRequirement)}</ul>
+              <details className="requirements-page-context"><summary>页面说明：{block.title}</summary><p className="requirements-prewrap">{block.content}</p>
+              {block.table && <ul className="requirements-field-list" aria-label={`${block.title}字段`}>{block.table.rows.map((row, index) => <li key={index}>{block.table!.columns[0]}：{row[0]}<ul>{row.slice(1).map((cell, cellIndex) => <li key={cellIndex}>{block.table!.columns[cellIndex + 1]}：{cell}</li>)}</ul></li>)}</ul>}
+              </details>
+              {block.sourceIds.length > 0 && <details><summary>页面来源</summary><small>{block.sourceIds.join('、')}</small></details>}
+            </section>)}
+          </section></li>)}
+          {unassigned.length > 0 && <li><section className="requirements-prd-module" aria-label="其他功能" data-prd-unassigned="true" tabIndex={-1}><h3>模块：其他功能</h3><ul className="requirements-function-list">{unassigned.map(renderStaticLegacyRequirement)}</ul></section></li>}</ul>
+        </>
+      )
     ) : (
-      <div className={`prd-doc-read-shell${readOutlineOpen && !reviewMode ? ' has-outline' : ''}`}>
-        {readOutlineOpen && !reviewMode && (
-          <aside className="prd-doc-outline prd-doc-read-outline" aria-label="文档大纲目录">
-            <div className="prd-doc-outline-head">
-              <ListTree size={14} aria-hidden="true" />
-              <strong>文档大纲</strong>
-            </div>
-            <nav aria-label="PRD 文档目录">
-              <ul className="prd-doc-outline-list">
-                {Array.from(modules, ([name, pages]) => (
-                  <li key={name} className="prd-doc-outline-module">
-                    <button type="button" className="is-module" onClick={() => locate('data-prd-module', name, true)}>{name}</button>
-                    <ul>
-                      {pages.flatMap(page => page.requirements).map(item => (
-                        <li key={item.id}>
-                          <button
-                            type="button"
-                            className={selectedId === item.id ? 'is-active' : undefined}
-                            onClick={() => { selectFromButton(item.id, true); locate('data-prd-requirement', item.id, true) }}
-                          >
-                            {item.title}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </li>
-                ))}
-                {unassigned.length > 0 && (
-                  <li className="prd-doc-outline-module">
-                    <button type="button" className="is-module" onClick={() => locate('data-prd-unassigned', 'true', true)}>其他功能</button>
-                    <ul>
-                      {unassigned.map(item => (
-                        <li key={item.id}>
-                          <button
-                            type="button"
-                            className={selectedId === item.id ? 'is-active' : undefined}
-                            onClick={() => { selectFromButton(item.id, true); locate('data-prd-requirement', item.id, true) }}
-                          >
-                            {item.title}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </li>
-                )}
-              </ul>
-            </nav>
-          </aside>
-        )}
-        <div className="prd-doc-read-paper">
-          {prd.templateVersion === 2 ? (
-            <PrdTemplateReview prd={prd} edition={edition} selectedId={selectedId} onSelect={selectFromButton} revision={revision} projectId={projectId} focused={reviewMode} activeNote={activeNote} onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }} renderRequirementExtras={renderRequirementExtras} />
-          ) : (
-            <>
-              <h3>{prd.title}</h3><p className="requirements-prewrap">{prd.summary}</p>
-              <ul className="requirements-module-outline">{Array.from(modules, ([name, pages]) => <li key={name}><section className="requirements-prd-module" aria-label={name} data-prd-module={name} tabIndex={-1}>
-                <h3>模块：{name}</h3>
-                {pages.map(({ block, requirements }) => <section key={block.id} className="requirements-prd-page" aria-label={block.title} data-prd-page={block.id} tabIndex={-1}>
-                <ul className="requirements-function-list">{requirements.map(renderRequirement)}</ul>
-                <details className="requirements-page-context"><summary>页面说明：{block.title}</summary><p className="requirements-prewrap">{block.content}</p>
-                {block.table && <ul className="requirements-field-list" aria-label={`${block.title}字段`}>{block.table.rows.map((row, index) => <li key={index}>{block.table!.columns[0]}：{row[0]}<ul>{row.slice(1).map((cell, cellIndex) => <li key={cellIndex}>{block.table!.columns[cellIndex + 1]}：{cell}</li>)}</ul></li>)}</ul>}
-                </details>
-                {block.sourceIds.length > 0 && <details><summary>页面来源</summary><small>{block.sourceIds.join('、')}</small></details>}
-                </section>)}
-              </section></li>)}
-              {unassigned.length > 0 && <li><section className="requirements-prd-module" aria-label="其他功能" data-prd-unassigned="true" tabIndex={-1}><h3>模块：其他功能</h3><ul className="requirements-function-list">{unassigned.map(renderRequirement)}</ul></section></li>}</ul>
-            </>
-          )}
-        </div>
-      </div>
+      <>
+        {!reviewMode && focusedRequirement && renderRequirementExtras(focusedRequirement)}
+        {!reviewMode && pendingRefinements
+          .filter(cand => cand.status === 'pending' && cand.targetRequirementId !== focusedRequirement?.id)
+          .map(cand => {
+            const req = prd.requirements.find(item => item.id === cand.targetRequirementId)
+            return req ? <div key={cand.id}>{renderRequirementExtras(req)}</div> : null
+          })}
+        <React.Suspense fallback={<div className="prd-rt-loading" role="status">正在加载在线文档编辑器…</div>}>
+          <LazyPrdRichDocumentEditor
+            key={revision?.id ?? 'prd-rich'}
+            prd={prd}
+            revision={revision}
+            projectId={projectId}
+            readOnly={readOnly}
+            busy={busy}
+            focusedWide={editMode === 'online'}
+            reviewMode={reviewMode}
+            selectedId={selectedId}
+            comments={comments}
+            uiPreviews={uiPreviews}
+            onToggleWide={toggleWideOnlineDoc}
+            onSelectRequirement={id => selectFromButton(id, true)}
+            onReadRequirement={id => onRead?.(id)}
+            onReady={alignEditionAnchor}
+            onSaveRichDoc={onSaveRichDoc}
+            onInlineAiRewrite={onInlineAiRewrite}
+            onAlignPrd={onAlignPrd}
+            onAddInlineComment={onAddInlineComment}
+            onOpenCommentThread={onOpenCommentThread}
+            onOpenRefine={req => onOpenRefine?.(req, pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === req.id))}
+            onOpenBindUi={onOpenBindUi}
+            onSyncUiSnapshot={onSyncUiSnapshot}
+            onRemoveUiLink={onRemoveUiLink}
+            onOpenUiStudio={onOpenUiStudio}
+            onExportRichDoc={onExportRichDoc}
+          />
+        </React.Suspense>
+      </>
     )}
   </div>
 }

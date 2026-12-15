@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type {
+  PrdRichDocument,
   RequirementContextCatalog,
   RequirementContextCatalogItem,
   RequirementContextSourceKind,
@@ -7,6 +8,7 @@ import type {
   RequirementDesignValidationFeedback,
   RequirementDocComment,
   RequirementDocCommentAnchor,
+  RequirementInlineAiAction,
   RequirementJobStage,
   RequirementLoginControls,
   RequirementModel,
@@ -23,9 +25,10 @@ import type { TestingRepository } from '../../shared/testing.js'
 import type { UiDesignRepository } from '../../shared/ui-design.js'
 import { buildRequirementPrdContext, buildTestingPackageContext, buildUiDesignContext } from './context-import.js'
 import { prototypeScreens } from '../../shared/requirement-prototypes.js'
+import { prdToRichDoc, richDocToMarkdown, richDocToStructuredPrd, sanitizeRichDoc } from '../../shared/prd-rich-doc.js'
 import { readBusinessReview } from '../../shared/business-review.js'
 import { jsonDigest } from '../storage/json-digest.js'
-import { availableModels, validateModel } from '../execution/models.js'
+import { availableAiModels, availableModels, validateModel } from '../execution/models.js'
 import { exportRequirementRevision, RequirementPrdExportError, validatePrototypeRevision, validationInputMatches } from './artifacts.js'
 import { CopilotRequirementModel, requirementAgentFingerprint } from './model.js'
 import { AgentBoundaryError } from '../agents/runtime.js'
@@ -168,10 +171,21 @@ export class RequirementService {
   private unresolved(project: RequirementProject) {
     return project.questions.filter(question => !project.decisions.some(decision => decision.question.id === question.id))
   }
-  private async selectedModel(modelId: unknown, token: string, images: boolean) {
+  private async selectedModel(modelId: unknown, token: string, images: boolean, requireAgentSession = false) {
     requirementText(modelId, 120)
-    try { return validateModel(modelId, modelId === 'auto' ? [] : await (this.options.availableModels ?? availableModels)(token), images) }
-    catch { throw new RequirementServiceError(400, 'Selected model is unavailable or does not support image sources') }
+    try {
+      const catalog = modelId === 'auto'
+        ? []
+        : this.options.availableModels
+          ? await this.options.availableModels(token)
+          : await availableAiModels({ copilotToken: token })
+      return validateModel(modelId, catalog, images, { requireAgentSession })
+    } catch (error) {
+      const message = error instanceof Error && /本地 Agent 运行时/.test(error.message)
+        ? error.message
+        : 'Selected model is unavailable or does not support image sources'
+      throw new RequirementServiceError(400, message)
+    }
   }
   async create(ownerId: number, value: unknown, token: string): Promise<RequirementProject> {
     const body = requirementObject(value, ['title', 'description', 'modelId', 'remoteCodeConfig', 'repositories'])
@@ -351,7 +365,7 @@ export class RequirementService {
       if (!revision.designConfirmedAt || !validation?.allScreensValidated || validation.errors.length || !validationInputMatches(validation.inputSha256, project, revision)) conflict('当前设计缺少有效的人工确认和静态校验')
     }
     validatePrd(revision.prd, project.sources.map(source => source.id))
-    return { project, revision, modelId: await this.selectedModel(requestedModel ?? project.modelId, token, !!revision.screens.length) }
+    return { project, revision, modelId: await this.selectedModel(requestedModel ?? project.modelId, token, !!revision.screens.length, true) }
   }
   async reserveCoding(ownerId: number, id: string, expected: number, revisionId: string, taskId: string, settings?: RequirementProject['remoteCodeConfig']) {
     const project = await this.editable(ownerId, id, expected)
@@ -494,6 +508,8 @@ export class RequirementService {
     }
     if (editMode === 'in-place') {
       revision.prd = prd
+      delete revision.richDoc
+      delete revision.richDocSyncIssues
       if (!canKeepScreens(revision.screens, revision.prototypes)) {
         revision.screens = []
         delete revision.prototypes
@@ -544,6 +560,8 @@ export class RequirementService {
     const nextId = randomUUID()
     const clonedScreens = structuredClone(revision.screens)
     const clonedPrototypes = revision.prototypes ? structuredClone(revision.prototypes) : undefined
+    const clonedRichDoc = revision.richDoc ? structuredClone(revision.richDoc) : undefined
+    const clonedSyncIssues = revision.richDocSyncIssues?.length ? [...revision.richDocSyncIssues] : undefined
     let clonedBusinessReview: RequirementRevision['businessReview']
     if (revision.businessReview && (revision.businessReview.changes.length > 0 || revision.businessReview.pending.length > 0)) {
       try {
@@ -557,6 +575,8 @@ export class RequirementService {
       id: nextId,
       createdAt: now(),
       prd,
+      ...(clonedRichDoc ? { richDoc: clonedRichDoc } : {}),
+      ...(clonedSyncIssues ? { richDocSyncIssues: clonedSyncIssues } : {}),
       screens: clonedScreens,
       ...(clonedPrototypes ? { prototypes: clonedPrototypes } : {}),
       ...(clonedBusinessReview ? { businessReview: clonedBusinessReview } : {}),
@@ -566,6 +586,183 @@ export class RequirementService {
     project.status = 'prd_review'
     this.event(project, '已基于已确认修订派生可编辑草稿修订')
     return this.save(project)
+  }
+  async saveRichDoc(ownerId: number, id: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'richDoc', 'editMode'])
+    const rawEditMode = body.editMode === undefined ? 'in-place' : String(body.editMode)
+    if (rawEditMode !== 'in-place' && rawEditMode !== 'new-revision') {
+      throw new RequirementServiceError(400, 'editMode 必须为 in-place 或 new-revision')
+    }
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = project.revisions.at(-1)
+    if (!revision || revision.confirmedAt || !this.analyzed(project) || this.unresolved(project).length) {
+      conflict('仅支持在当前未确认的草稿修订上保存在线文档；若已确认请先派生可编辑草稿')
+    }
+    let cleanDoc: PrdRichDocument
+    try { cleanDoc = sanitizeRichDoc(body.richDoc) }
+    catch (error) {
+      throw new RequirementServiceError(400, error instanceof Error ? error.message : '在线文档内容格式无效')
+    }
+
+    const synced = richDocToStructuredPrd(cleanDoc, revision.prd)
+    let nextPrd = revision.prd
+    let syncIssues: string[] = synced.issues
+    if (synced.synced) {
+      try {
+        const validated = validatePrd(synced.prd, project.sources.map(source => source.id))
+        if (revision.prd.templateVersion === 2 && validated.templateVersion !== 2) {
+          syncIssues = ['双模板 PRD 不能降级为旧格式']
+        } else {
+          nextPrd = validated
+          syncIssues = []
+        }
+      } catch (error) {
+        if (error instanceof RequirementOutputError) {
+          syncIssues = [error.context ? `${error.rule}：${error.context}` : error.rule]
+        } else {
+          syncIssues = ['结构化同步校验未通过，草稿已保存为富文本文档']
+        }
+      }
+    }
+
+    const baseline = this.preserveCaptureBaseline(project, revision, nextPrd)
+    const validReqIds = new Set(nextPrd.requirements.map(req => req.id))
+    const validAccIds = new Set(nextPrd.requirements.flatMap(req => req.acceptance.map(item => item.id)))
+    const preservedLinks = revision.uiDesignLinks?.filter(link => validReqIds.has(link.requirementId))
+    const canKeepScreens = () => {
+      if (!revision.screens.length) return false
+      if (revision.screens.some(screen => screen.requirementIds.some(reqId => !validReqIds.has(reqId)) || screen.acceptanceIds.some(accId => !validAccIds.has(accId)))) return false
+      try {
+        assertPrototypeSources({ id: revision.id, createdAt: revision.createdAt, prd: nextPrd, screens: revision.screens, ...(revision.prototypes ? { prototypes: revision.prototypes } : {}) })
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    if (rawEditMode === 'in-place') {
+      revision.richDoc = cleanDoc
+      if (syncIssues.length) revision.richDocSyncIssues = syncIssues
+      else delete revision.richDocSyncIssues
+      if (syncIssues.length === 0) {
+        revision.prd = nextPrd
+        if (!canKeepScreens()) {
+          revision.screens = []
+          delete revision.prototypes
+        }
+        delete revision.screenshots
+        delete revision.validation
+        delete revision.businessReview
+        if (baseline.capturePlan) revision.capturePlan = baseline.capturePlan
+        else delete revision.capturePlan
+        if (baseline.existingPages) revision.existingPages = baseline.existingPages
+        else delete revision.existingPages
+        if (preservedLinks?.length) revision.uiDesignLinks = preservedLinks
+        else delete revision.uiDesignLinks
+        if (project.stageState?.analysisFingerprint) {
+          project.stageState = {
+            ...project.stageState,
+            prdRevisionId: revision.id,
+            prdInputFingerprint: requirementPrdSignature(project),
+          }
+          delete project.stageState.prdClarificationJobId
+        }
+      }
+      this.event(project, `prd:rich-doc:saved:${revision.id}`)
+    } else {
+      this.appendRevision(project, {
+        id: randomUUID(),
+        createdAt: now(),
+        prd: nextPrd,
+        richDoc: cleanDoc,
+        ...(syncIssues.length ? { richDocSyncIssues: syncIssues } : {}),
+        screens: [],
+        ...baseline,
+        ...(preservedLinks?.length ? { uiDesignLinks: preservedLinks.map(link => ({ ...structuredClone(link), id: randomUUID() })) } : {}),
+      })
+    }
+    project.status = 'prd_review'
+    return this.save(project)
+  }
+  async inlineRewriteRichDoc(ownerId: number, id: string, value: unknown, token: string, signal: AbortSignal) {
+    const body = requirementObject(value, ['expectedVersion', 'revisionId', 'action', 'selectedText', 'instruction', 'surroundingContext', 'requirementId'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.at(-1)
+    if (!revision) throw new RequirementServiceError(404, '指定修订不存在')
+    if (revision.confirmedAt) conflict('已确认修订为只读，请先派生可编辑草稿后再使用选区 AI 改写')
+    if (!this.model.inlineRewritePrd) throw new RequirementServiceError(503, '当前模型适配器不支持文档选区 AI 写作')
+    const rawAction = String(body.action ?? 'rewrite')
+    if (!['rewrite', 'expand', 'concise', 'polish', 'to-spec-table', 'custom'].includes(rawAction)) {
+      throw new RequirementServiceError(400, '不支持的选区 AI 写作动作')
+    }
+    const selectedText = requirementText(body.selectedText, 8000)
+    const instruction = body.instruction !== undefined && String(body.instruction).trim()
+      ? requirementText(body.instruction, 2000)
+      : rawAction
+    const surroundingContext = body.surroundingContext !== undefined && String(body.surroundingContext).trim()
+      ? requirementText(body.surroundingContext, 3000)
+      : undefined
+    const requirementId = body.requirementId !== undefined && String(body.requirementId).trim()
+      ? requirementText(body.requirementId, 80)
+      : undefined
+    try {
+      return await this.model.inlineRewritePrd({
+        project,
+        revision,
+        action: rawAction as RequirementInlineAiAction,
+        selectedText,
+        instruction,
+        ...(surroundingContext ? { surroundingContext } : {}),
+        ...(requirementId ? { requirementId } : {}),
+      }, { root: this.root, token, signal })
+    } catch (error) {
+      if (error instanceof RequirementOutputError) throw new RequirementServiceError(400, error.rule)
+      if (error instanceof AgentBoundaryError) throw new RequirementServiceError(409, error.message)
+      throw new RequirementServiceError(503, error instanceof Error ? error.message : '选区 AI 写作失败')
+    }
+  }
+  async alignRichDocToPrd(ownerId: number, id: string, value: unknown, token: string, signal: AbortSignal) {
+    const body = requirementObject(value, ['expectedVersion', 'revisionId'])
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    const revision = body.revisionId !== undefined
+      ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
+      : project.revisions.at(-1)
+    if (!revision || revision.confirmedAt || !this.analyzed(project) || this.unresolved(project).length) {
+      conflict('仅支持对当前未确认草稿修订执行 AI 结构对齐')
+    }
+    if (!this.model.alignRichDocToPrd) throw new RequirementServiceError(503, '当前模型适配器不支持 PRD 结构对齐')
+    const currentDoc = revision.richDoc ?? prdToRichDoc(revision.prd, { revision, projectId: project.id })
+    const richDocMarkdown = richDocToMarkdown(currentDoc)
+    let aligned: Awaited<ReturnType<NonNullable<RequirementModel['alignRichDocToPrd']>>>
+    try {
+      aligned = await this.model.alignRichDocToPrd({
+        project,
+        revision,
+        richDocMarkdown,
+        syncIssues: revision.richDocSyncIssues ?? [],
+      }, { root: this.root, token, signal })
+    } catch (error) {
+      if (error instanceof RequirementOutputError) throw new RequirementServiceError(400, error.context ? `${error.rule}：${error.context}` : error.rule)
+      if (error instanceof AgentBoundaryError) throw new RequirementServiceError(409, error.message)
+      throw new RequirementServiceError(503, error instanceof Error ? error.message : 'AI 对齐双模板 PRD 失败')
+    }
+    const latestProject = await this.detail(ownerId, id)
+    const latestRev = latestProject.revisions.find(r => r.id === revision.id)
+    if (!latestRev || latestRev.confirmedAt) conflict('目标修订状态已变更，请刷新后重试')
+    const validated = validatePrd(aligned.prd, latestProject.sources.map(s => s.id))
+    const baseline = this.preserveCaptureBaseline(latestProject, latestRev, validated)
+    latestRev.prd = validated
+    latestRev.richDoc = prdToRichDoc(validated, { revision: latestRev, projectId: latestProject.id })
+    delete latestRev.richDocSyncIssues
+    delete latestRev.businessReview
+    if (baseline.capturePlan) latestRev.capturePlan = baseline.capturePlan
+    else delete latestRev.capturePlan
+    if (baseline.existingPages) latestRev.existingPages = baseline.existingPages
+    else delete latestRev.existingPages
+    this.event(latestProject, `prd:rich-doc:aligned:${latestRev.id}`)
+    return this.save(latestProject)
   }
   async refinePrdRequirement(ownerId: number, id: string, value: unknown, token: string, signal: AbortSignal) {
     const body = requirementObject(value, ['expectedVersion', 'requirementId', 'instruction', 'commentIds', 'baseCandidateId'])
@@ -690,6 +887,8 @@ export class RequirementService {
 
     const baseline = this.preserveCaptureBaseline(project, revision, validatedPrd)
     revision.prd = validatedPrd
+    delete revision.richDoc
+    delete revision.richDocSyncIssues
     delete revision.businessReview
     if (baseline.capturePlan) revision.capturePlan = baseline.capturePlan
     else delete revision.capturePlan
@@ -718,14 +917,15 @@ export class RequirementService {
       ? project.revisions.find(r => r.id === requirementText(body.revisionId, 80))
       : project.revisions.at(-1)
     if (!revision) throw new RequirementServiceError(404, '指定修订不存在')
-    const anchorInput = requirementObject(body.anchor, ['kind', 'requirementId', 'itemId', 'label'])
+    const anchorInput = requirementObject(body.anchor, ['kind', 'requirementId', 'itemId', 'label', 'quote'])
     const kind = String(anchorInput.kind)
-    if (!['prd', 'requirement', 'spec-item', 'ui-link'].includes(kind)) throw new RequirementServiceError(400, '批注锚点类型无效')
+    if (!['prd', 'requirement', 'spec-item', 'ui-link', 'text-selection'].includes(kind)) throw new RequirementServiceError(400, '批注锚点类型无效')
     const anchor: RequirementDocCommentAnchor = {
       kind: kind as RequirementDocCommentAnchor['kind'],
       label: requirementText(anchorInput.label, 200),
       ...(anchorInput.requirementId !== undefined ? { requirementId: requirementText(anchorInput.requirementId, 80) } : {}),
       ...(anchorInput.itemId !== undefined ? { itemId: requirementText(anchorInput.itemId, 80) } : {}),
+      ...(anchorInput.quote !== undefined && String(anchorInput.quote).trim() ? { quote: requirementText(anchorInput.quote, 500) } : {}),
     }
     if (anchor.requirementId && !revision.prd.requirements.some(req => req.id === anchor.requirementId)) {
       throw new RequirementServiceError(400, '批注关联的功能需求不存在')
@@ -1094,8 +1294,9 @@ export class RequirementService {
       if (signal.aborted) reject(new Error('Cancelled'))
       else signal.addEventListener('abort', () => reject(new Error('Cancelled')), { once: true })
     })
+    let taskWork: Promise<unknown> | undefined
     try {
-      const output = await Promise.race([Promise.resolve().then(async () => {
+      const innerWork = Promise.resolve().then(async () => {
         signal.throwIfAborted()
         if (stage === 'business-review') return { prepared: (await prepareReview(project.revisions.at(-1)!)).businessReview! }
         if (stage === 'validate') {
@@ -1250,7 +1451,10 @@ export class RequirementService {
           adjustedPrototypeId = targetPrototype?.id
           return prepareReview(validated)
         }
-      }), abort])
+      })
+      taskWork = innerWork
+      void innerWork.catch(() => {})
+      const output = await Promise.race([innerWork, abort])
       signal.throwIfAborted()
       phase = 'storage'
       await this.updateJob(project.ownerId, project.id, jobId, current => {
@@ -1334,6 +1538,18 @@ export class RequirementService {
       }).catch(() => {
         console.error('[requirements:failure_save_failed]', JSON.stringify({ projectId: project.id, jobId, stage, code: 'STORAGE' }))
       })
+    } finally {
+      if (taskWork) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          taskWork.catch(() => {}),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, 2000)
+            timer.unref()
+          }),
+        ])
+        if (timer) clearTimeout(timer)
+      }
     }
   }
   private async loginRequired(project: RequirementProject, jobId: string, stage: RequirementJobStage, controls: RequirementLoginControls, signal: AbortSignal) {
@@ -1419,8 +1635,9 @@ export class RequirementService {
     const revision = project.revisions.find(item => item.id === revisionId)
     if (!revision) throw new RequirementServiceError(404, 'Revision not found')
     if (!['md', 'docx', 'html', 'zip'].includes(format)) throw new RequirementServiceError(400, 'Invalid export format')
-    if (scope !== 'full' && scope !== 'prd') throw new RequirementServiceError(400, 'Invalid export scope')
+    if (scope !== 'full' && scope !== 'prd' && scope !== 'rich-doc') throw new RequirementServiceError(400, 'Invalid export scope')
     if (scope === 'prd' && format !== (revision.prd.templateVersion === 2 ? 'zip' : 'docx')) throw new RequirementServiceError(400, revision.prd.templateVersion === 2 ? 'Dual PRD export requires ZIP format' : 'PRD export requires Word format')
+    if (scope === 'rich-doc' && format !== 'md' && format !== 'docx') throw new RequirementServiceError(400, 'Online document export supports md or docx')
     try { return await (this.options.exportRevision ?? exportRequirementRevision)(project, revision, format as 'md' | 'docx' | 'html' | 'zip', this.root, scope) }
     catch (error) {
       if (error instanceof RequirementPrdExportError) throw new RequirementServiceError(409, error.message)

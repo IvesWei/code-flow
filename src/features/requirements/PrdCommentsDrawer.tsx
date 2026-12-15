@@ -10,11 +10,13 @@ interface PrdCommentsDrawerProps {
   comments: RequirementDocComment[]
   requirements: PrdRequirement[]
   focusRequirementId?: string
+  focusCommentId?: string
   onClose: () => void
   onAddComment: (anchor: RequirementDocCommentAnchor, body: string) => Promise<void>
   onReplyComment: (commentId: string, body: string) => Promise<void>
   onToggleStatus: (commentId: string, nextStatus: 'open' | 'resolved') => Promise<void>
   onRefineWithComments?: (requirementId: string, commentIds: string[]) => void
+  onLocateInlineComment?: (commentId: string) => void
 }
 
 export function PrdCommentsDrawer({
@@ -24,11 +26,13 @@ export function PrdCommentsDrawer({
   comments,
   requirements,
   focusRequirementId,
+  focusCommentId,
   onClose,
   onAddComment,
   onReplyComment,
   onToggleStatus,
   onRefineWithComments,
+  onLocateInlineComment,
 }: PrdCommentsDrawerProps) {
   const [statusFilter, setStatusFilter] = React.useState<'all' | 'open' | 'resolved'>('open')
   const [scopeReqId, setScopeReqId] = React.useState<string>(focusRequirementId ?? 'all')
@@ -154,7 +158,7 @@ export function PrdCommentsDrawer({
     <div className="prd-comments-list">
       {filtered.length === 0 && <p className="prd-comments-empty">当前筛选条件下暂无批注。</p>}
       {filtered.map(comment => (
-        <article key={comment.id} className={`prd-comment-thread is-${comment.status}`}>
+        <article key={comment.id} className={`prd-comment-thread is-${comment.status}${focusCommentId === comment.id ? ' is-focused' : ''}`}>
           <header className="prd-comment-thread-head">
             <div>
               <span className="prd-comment-anchor-badge">{comment.anchor.label}</span>
@@ -172,6 +176,16 @@ export function PrdCommentsDrawer({
                 : <><RotateCcw size={12} aria-hidden="true" /> 重新打开</>}
             </button>
           </header>
+          {comment.anchor.quote && (
+            <button
+              type="button"
+              className="prd-comment-quote-chip"
+              title="点击定位正文中的划词批注"
+              onClick={() => onLocateInlineComment?.(comment.id)}
+            >
+              “{comment.anchor.quote}”
+            </button>
+          )}
           <p className="prd-comment-body">{comment.body}</p>
           {comment.replies.length > 0 && (
             <ul className="prd-comment-replies">

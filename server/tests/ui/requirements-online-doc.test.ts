@@ -200,12 +200,26 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
         project.version++
         return reply(project)
       }
+      if (method === 'PATCH' && path === `${root}/${projectId}/rich-doc`) {
+        const body = req.postDataJSON() as { richDoc: NonNullable<RequirementProject['revisions'][number]['richDoc']>; editMode?: string }
+        savedEditModes.push(body.editMode ?? 'in-place')
+        project.revisions[1].richDoc = body.richDoc
+        project.version++
+        return reply(project)
+      }
+      if (method === 'POST' && path === `${root}/${projectId}/rich-doc/ai`) {
+        const body = req.postDataJSON() as { selectedText: string; action: string }
+        return reply({
+          replacementText: `${body.selectedText}（AI 选区已润色）`,
+          summary: `已完成 ${body.action} 润色`,
+        })
+      }
       if (method === 'POST' && path === `${root}/${projectId}/comments`) {
-        const body = req.postDataJSON() as { anchor: { kind: 'requirement' | 'prd'; requirementId?: string; label: string }; body: string }
+        const body = req.postDataJSON() as { anchor: { kind: 'requirement' | 'prd' | 'text-selection'; requirementId?: string; label: string; quote?: string }; body: string }
         project.revisions[1].comments = [
           ...(project.revisions[1].comments ?? []),
           {
-            id: 'cmt-1',
+            id: `cmt-${(project.revisions[1].comments?.length ?? 0) + 1}`,
             anchor: body.anchor,
             authorLogin: 'reviewer',
             body: body.body,
@@ -249,6 +263,7 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
         const cand = project.revisions[1].prdRefinements![0]
         const idx = project.revisions[1].prd.requirements.findIndex(r => r.id === cand.targetRequirementId)
         project.revisions[1].prd.requirements[idx] = cand.refinedRequirement
+        delete project.revisions[1].richDoc
         cand.status = 'adopted'
         cand.resolvedAt = at
         if (body.resolveComments !== false) {
@@ -283,30 +298,66 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await expect(page.getByRole('button', { name: /查看完整在线 PRD 文档/ })).toBeVisible()
     await page.getByRole('button', { name: /查看完整在线 PRD 文档/ }).click()
 
-    // Reading-mode DingTalk-doc chrome: outline drawer & in-doc search
-    await page.getByRole('button', { name: '文档目录大纲' }).click()
+    // Phase 1+2 check: Tiptap DingTalk-style rich online document canvas (outline, find, slash menu, native table, direct typing & in-place save)
+    const richCanvas = page.getByRole('textbox', { name: 'PRD 在线文档正文' })
+    await expect(richCanvas).toBeVisible()
+
+    // Outline drawer & in-doc find bar
+    await page.getByRole('button', { name: '切换文档大纲' }).click()
     await expect(page.getByRole('navigation', { name: 'PRD 文档目录' })).toBeVisible()
-    await page.getByRole('searchbox', { name: '在文档中查找功能' }).fill('创建订单')
-    await expect(page.getByRole('region', { name: '文档查找命中结果' })).toContainText('创建订单')
-    await page.getByRole('searchbox', { name: '在文档中查找功能' }).fill('')
-    await page.getByRole('button', { name: '文档目录大纲' }).click()
+    await page.getByRole('button', { name: '文档内查找' }).click()
+    await page.getByRole('searchbox', { name: '查找正文内容' }).fill('创建订单')
+    await expect(page.locator('.prd-rt-find-badge')).toContainText('处匹配')
+    await page.getByRole('button', { name: '关闭查找栏' }).click()
+    await page.getByRole('button', { name: '切换文档大纲' }).click()
 
     // Phase 3 check: Live embedded UI Design card with snapshot drift badge & one-click sync
-    await expect(page.getByText('订单中心设计稿 · 订单主列表')).toBeVisible()
-    await expect(page.getByRole('button', { name: '同步至 v2' })).toBeVisible()
-    await page.getByRole('button', { name: '同步至 v2' }).click()
-    await expect(page.getByText('快照 v2')).toBeVisible()
+    await expect(page.getByText('订单中心设计稿 · 订单主列表').first()).toBeVisible()
+    await expect(page.getByRole('button', { name: '同步至 v2' }).first()).toBeVisible()
+    await page.getByRole('button', { name: '同步至 v2' }).first().click()
+    await expect(page.getByText('快照 v2').first()).toBeVisible()
 
-    // Phase 1 check: DingTalk-doc style WYSIWYG Online PRD Editor (outline, insert menu, in-place save)
+    // Enter full-width DingTalk online document mode, use formatting toolbar + slash command + direct typing + save
     await page.getByRole('button', { name: '在线编辑', exact: true }).click()
-    const titleInput = page.getByRole('textbox', { name: 'PRD 文档标题' })
-    await expect(titleInput).toBeVisible()
+    await expect(page.getByRole('toolbar', { name: '在线文档格式工具栏' })).toBeVisible()
     await page.getByRole('button', { name: '插入', exact: true }).click()
-    await expect(page.getByRole('menu', { name: '插入文档块' })).toBeVisible()
-    await page.keyboard.press('Escape')
-    await titleInput.fill(`${prdRev2.title}（已校对）`)
+    const slashMenu = page.getByRole('listbox', { name: '插入文档块命令菜单' })
+    await expect(slashMenu).toBeVisible()
+    const slashBox = await slashMenu.boundingBox()
+    assert.ok(slashBox && slashBox.x >= 0 && slashBox.x + slashBox.width <= 1441, 'Slash menu must fit viewport')
+    await slashMenu.getByRole('option', { name: /自由表格/ }).click()
+    await expect(page.getByRole('toolbar', { name: '文档表格操作栏' })).toBeVisible()
+
+    // Type directly into rich text canvas & save via PATCH /rich-doc
+    await richCanvas.locator('h1').click()
+    await page.keyboard.type('（已校对）')
     await page.getByRole('button', { name: '保存在线文档' }).click()
-    assert.deepEqual(savedEditModes, ['in-place'])
+    await expect.poll(() => savedEditModes.length).toBeGreaterThanOrEqual(1)
+    assert.equal(savedEditModes[0], 'in-place')
+
+    // Phase 2 check: Select text inside Tiptap -> BubbleMenu -> Inline AI polish -> replace selection & inline CommentMark
+    await richCanvas.locator('h1').click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Shift+End')
+    const bubbleAiBtn = page.getByRole('button', { name: 'AI 写作', exact: true })
+    await expect(bubbleAiBtn).toBeVisible()
+    await bubbleAiBtn.click()
+    await page.getByRole('button', { name: '润色表达', exact: true }).click()
+    await expect(page.getByText(/AI 选区已润色/)).toBeVisible()
+    await page.getByRole('button', { name: '替换选中内容' }).click()
+    await expect(richCanvas.locator('h1')).toContainText('AI 选区已润色')
+
+    // Inline text-selection comment via BubbleMenu -> adds <mark data-comment-id> highlight
+    await richCanvas.locator('h1').click()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Shift+End')
+    await page.getByRole('toolbar', { name: '选中文本快捷工具栏' }).getByRole('button', { name: '批注', exact: true }).click()
+    await page.getByRole('textbox', { name: '划词批注内容' }).fill('标题需确认版本号口径')
+    await page.getByRole('button', { name: '提交批注' }).click()
+    await expect(richCanvas.locator('mark[data-comment-id]').first()).toBeVisible()
+
+    // Exit full-width mode back to side-by-side collaboration
+    await page.getByRole('button', { name: '退出全宽编辑', exact: true }).click()
 
     // Phase 2 check: Comments Drawer -> AI Local Refine -> 409 Conflict -> Force Adopt
     await page.getByRole('button', { name: /^批注/ }).first().click()
@@ -323,7 +374,16 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await page.getByRole('button', { name: '采纳到草稿' }).click()
     await expect(page.getByRole('alert').filter({ hasText: '强制覆盖' })).toBeVisible()
     await page.getByRole('button', { name: '强制覆盖采纳' }).click()
-    await expect(page.getByText(/防重复提交校验/)).toBeVisible()
+    await expect(page.getByText(/防重复提交校验/).first()).toBeVisible()
+
+    // Verify Tiptap online document responsive layout & zero horizontal overflow at 1440, 1367, 390 and 320px
+    for (const width of [1440, 1367, 390, 320]) {
+      await page.setViewportSize({ width, height: 960 })
+      const noOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+      assert.equal(noOverflow, true, `Tiptap rich doc horizontal overflow at ${width}px`)
+      await page.screenshot({ path: join(temporary, `tiptap-online-doc-${width}.png`) })
+    }
+    await page.setViewportSize({ width: 1440, height: 960 })
 
     // Phase 1 Diff check + Responsive widths (1440, 1367, 390, 320) & expanded FilterSelect bounds
     await page.getByRole('button', { name: '版本对比', exact: true }).click()

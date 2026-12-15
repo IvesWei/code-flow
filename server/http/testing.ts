@@ -226,7 +226,7 @@ export function registerTestingRoutes(app: Express, repository: TestingRepositor
     const id = String(request.params.id), project = await owned('project', id, user.ownerId)
     idle(`project:${user.ownerId}:${id}`)
     if (project.status === 'running') throw new HttpError(409, '规划正在进行，请稍后刷新。')
-    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name))) }
+    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name)), { requireAgentSession: true }) }
     catch { throw new HttpError(400, '无法使用所选模型，请检查账号权限及图片支持后重新选择。') }
     return launch('project', id, user.ownerId, () => planning!.generate(user.ownerId, id, user.token), response)
   })
@@ -236,7 +236,7 @@ export function registerTestingRoutes(app: Express, repository: TestingRepositor
     if (!planning?.answer) throw new HttpError(503, '当前服务尚不支持规划问题答复。')
     const body = object(request.body)
     if (typeof body.questionId !== 'string' || typeof body.answer !== 'string' || !body.answer.trim() || body.answer.length > 3000 || !Number.isSafeInteger(body.version)) throw new HttpError(400, '请选择选项或填写不超过 3000 字的答复。')
-    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name))) }
+    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name)), { requireAgentSession: true }) }
     catch { throw new HttpError(400, '无法使用所选模型，请检查账号权限及图片支持。') }
     const answered = await planning.answer(user.ownerId, id, body.questionId, body.answer, body.version as number)
     return launch('project', id, user.ownerId, () => planning!.generate(user.ownerId, id, user.token, answered.draft?.repairFlow ? { mode: 'continue', version: answered.version } : undefined), response)
@@ -260,7 +260,7 @@ export function registerTestingRoutes(app: Express, repository: TestingRepositor
     if (action === 'optimize' && (Object.keys(body).some(key => !['version', 'caseIds', 'reason', 'regenerate'].includes(key)) || !Array.isArray(body.caseIds) || body.caseIds.length !== 1 || body.regenerate !== undefined && typeof body.regenerate !== 'boolean')) throw new HttpError(400, '请选择一条用例并提交有效的优化或重新生成请求。')
     if (body.fullAudit !== undefined && (action !== 'review' || body.fullAudit !== true || body.caseIds !== undefined || body.reason !== undefined)) throw new HttpError(400, '全量复审不能同时指定用例范围。')
     if (body.caseIds !== undefined && (action === 'continue' || !Array.isArray(body.caseIds) || !body.caseIds.length || body.caseIds.length > 1000 || body.caseIds.some(id => typeof id !== 'string') || new Set(body.caseIds).size !== body.caseIds.length || typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 2000)) throw new HttpError(400, '请选择有效用例范围并填写不超过 2000 字的理由。')
-    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name))) }
+    try { validateModel(project.input.modelId, project.input.modelId === 'auto' ? [] : await (options.availableModels ?? availableModels)(user.token), project.input.sources.some(source => /\.(png|jpe?g|webp)$/i.test(source.name)), { requireAgentSession: true }) }
     catch { throw new HttpError(400, '无法使用所选模型，请检查账号权限及图片支持。') }
     return launch('project', id, user.ownerId, () => planning!.generate(user.ownerId, id, user.token, { mode: action, version: body.version as number, ...(body.caseIds === undefined ? {} : { caseIds: body.caseIds as string[], reason: body.reason as string }), ...(action === 'optimize' && body.regenerate !== undefined ? { regenerate: body.regenerate as boolean } : {}), ...(body.fullAudit === true ? { fullAudit: true as const } : {}) }), response)
   })

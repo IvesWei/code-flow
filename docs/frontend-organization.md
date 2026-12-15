@@ -10,7 +10,7 @@ src/
   app/
     AppRouter.tsx             # 页面路由、懒加载与加载状态
     navigation.ts             # 供业务操作使用的导航上下文
-  components/                 # 共享筛选器、模型选择、FeatureMenu、WorkbenchHeader、RecordSidebar
+  components/                 # 共享筛选器、模型选择、FeatureMenu、WorkbenchHeader、RecordSidebar、rich-doc 公共在线文档编辑器
   features/
     auth/                     # 登录界面、认证上下文与会话状态
     requirements/             # 需求与设计工作区、取证、澄清、PRD/原型审阅与下游交接

@@ -6,6 +6,7 @@ import { requirementReplyPageSize, type RequirementConversationEntry, type Requi
 import { requirementPreviewOrigin, requirementPreviewPath } from '../../shared/requirement-preview.js'
 import { assertPrototypeSources } from './prototype-design.js'
 import { validateCapturePlan, validateScopeCheckpoint } from './capture-plan.js'
+import { sanitizeRichDoc } from '../../shared/prd-rich-doc.js'
 import { validatePrototypeCapture, validateQuestions, validateSourceAnchors } from './validation.js'
 import { validatePrdTemplate } from '../../shared/prd-template.js'
 import { readBusinessReview } from '../../shared/business-review.js'
@@ -261,10 +262,11 @@ function validate(value: unknown): asserts value is RequirementProject {
         timestamp(comment.createdAt); timestamp(comment.updatedAt); requireValue(comment.updatedAt >= comment.createdAt)
         if (comment.resolvedAt !== undefined) timestamp(comment.resolvedAt)
         object(comment.anchor)
-        requireValue(['prd', 'requirement', 'spec-item', 'ui-link'].includes(String(comment.anchor.kind)))
+        requireValue(['prd', 'requirement', 'spec-item', 'ui-link', 'text-selection'].includes(String(comment.anchor.kind)))
         text(comment.anchor.label); requireValue(comment.anchor.label.length > 0 && comment.anchor.label.length <= 200)
         if (comment.anchor.requirementId !== undefined) { text(comment.anchor.requirementId); requireValue(comment.anchor.requirementId.length <= 80) }
         if (comment.anchor.itemId !== undefined) { text(comment.anchor.itemId); requireValue(comment.anchor.itemId.length <= 80) }
+        if (comment.anchor.quote !== undefined) { text(comment.anchor.quote); requireValue(comment.anchor.quote.length <= 500) }
         requireValue(Array.isArray(comment.replies) && comment.replies.length <= 50)
         const replyIds = new Set<string>()
         for (const reply of comment.replies) {
@@ -292,6 +294,13 @@ function validate(value: unknown): asserts value is RequirementProject {
         if (entry.caption !== undefined) { text(entry.caption); requireValue(entry.caption.length <= 300) }
         timestamp(entry.linkedAt)
       }
+    }
+    if (revision.richDoc !== undefined) {
+      try { sanitizeRichDoc(revision.richDoc) } catch { throw new RequirementContractError() }
+    }
+    if (revision.richDocSyncIssues !== undefined) {
+      strings(revision.richDocSyncIssues)
+      requireValue(revision.richDocSyncIssues.length <= 100)
     }
     if (revision.prdRefinements !== undefined) {
       requireValue(Array.isArray(revision.prdRefinements) && revision.prdRefinements.length <= 40)

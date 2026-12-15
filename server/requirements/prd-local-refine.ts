@@ -1,19 +1,19 @@
-import { CopilotClient, type CopilotSession, type SessionConfig } from '@github/copilot-sdk'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { prdFunctionCode } from '../../shared/prd-template.js'
 import type {
   PrdRequirement,
+  RequirementAlignPrdInput,
+  RequirementAlignPrdOutput,
+  RequirementInlineAiInput,
+  RequirementInlineAiOutput,
   RequirementPrdLocalRefineInput,
   RequirementPrdLocalRefineOutput,
   StructuredPrd,
 } from '../../shared/requirements.js'
-import { runAgent } from '../agents/runtime.js'
-import { executionEnvironment } from '../execution/execution-environment.js'
+import { getDefaultAiGateway } from '../ai/gateway.js'
+import type { CopilotClientFactory } from '../ai/providers/copilot.js'
 import { modelTimeouts } from '../execution/model-timeouts.js'
-import { SessionProgressWaiter, SessionStreamGuardError, type SessionStreamGuard } from '../execution/session-progress.js'
-import type { RequirementModelClient } from './model.js'
+import { SessionStreamGuardError } from '../execution/session-progress.js'
+import { InlineDocAiOutputError, runInlineDocAiRewrite } from '../documents/inline-ai-rewrite.js'
 import { RequirementOutputError, validatePrd } from './validation.js'
 
 const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
@@ -141,97 +141,135 @@ export function parseLocalPrdRefineResponse(
 export async function runPrdLocalRefine(
   input: RequirementPrdLocalRefineInput,
   context: { root: string; token: string; signal: AbortSignal },
-  clientFactory?: (options: ConstructorParameters<typeof CopilotClient>[0]) => RequirementModelClient,
+  clientFactory?: CopilotClientFactory,
 ): Promise<RequirementPrdLocalRefineOutput> {
-  const workspaceRoot = await mkdtemp(join(tmpdir(), 'codeflow-prd-refine-'))
-  const sessionsDir = join(context.root, 'requirements', 'refine-sessions')
-  await mkdir(sessionsDir, { recursive: true })
-  let client: RequirementModelClient | undefined
-  let session: CopilotSession | undefined
-  const onAbort = () => { if (session) void session.abort().catch(() => {}) }
-  context.signal.addEventListener('abort', onAbort, { once: true })
+  const { value } = await getDefaultAiGateway().runStructuredSession({
+    role: 'requirements',
+    resource: `requirements:refine:${input.project.id}:${input.targetRequirement.id}`,
+    revision: input.project.version,
+    capability: 'prd.local-refine',
+    modelId: input.project.modelId,
+    systemMessage: 'You refine a single structured PRD requirement in Code/Flow and return ONLY strict JSON {"summary":"...","requirement":{...}}. No prose, no markdown fences, no tool calls. Preserve all global schema and template invariants.',
+    initialPrompt: buildLocalPrdRefinePrompt(input),
+    validate: raw => parseLocalPrdRefineResponse(raw, input),
+    buildRepairPrompt: firstError => {
+      if (firstError instanceof SessionStreamGuardError || !(firstError instanceof RequirementOutputError)) return undefined
+      const reason = `${firstError.rule}${firstError.context ? ` (${firstError.context})` : ''}`
+      return `Your previous JSON failed strict PRD validation:\n${reason}\n\nFix ONLY the validation error and return ONLY the complete valid compact JSON object {"summary":"...","requirement":{...}}.`
+    },
+    auth: { copilotToken: context.token },
+    signal: context.signal,
+    root: context.root,
+    sessionsSubdir: 'requirements',
+    timeout: modelTimeouts(60_000),
+    streamGuard: {
+      maxTotalMs: 75_000,
+      maxOutputChars: 36_000,
+      maxReasoningChars: 16_000,
+      maxTurns: 1,
+      detectRepetition: true,
+    },
+    idempotent: true,
+    copilotClientFactory: clientFactory,
+  })
+  return value
+}
 
+export async function runPrdInlineAiRewrite(
+  input: RequirementInlineAiInput,
+  context: { root: string; token: string; signal: AbortSignal },
+  clientFactory?: CopilotClientFactory,
+): Promise<RequirementInlineAiOutput> {
   try {
-    return await runAgent(
-      'requirements',
-      { projectId: input.project.id, revisionId: input.revision.id, requirementId: input.targetRequirement.id, instructionLength: input.instruction.length },
-      {
-        resource: `requirements:refine:${input.project.id}:${input.targetRequirement.id}`,
-        revision: input.project.version,
-        signal: context.signal,
-        onEvent: async () => {},
-      },
-      async (_snapshot, agent) => {
-        const factory = clientFactory ?? (config => new CopilotClient(config))
-        client = factory({
-          mode: 'empty',
-          workingDirectory: workspaceRoot,
-          baseDirectory: sessionsDir,
-          gitHubToken: context.token,
-          useLoggedInUser: false,
-          env: executionEnvironment(),
-        })
-        const config: SessionConfig = agent.configure({
-          model: input.project.modelId,
-          workingDirectory: workspaceRoot,
-          gitHubToken: context.token,
-          streaming: true,
-          availableTools: [],
-          tools: [],
-          systemMessage: {
-            mode: 'replace',
-            content: 'You refine a single structured PRD requirement in Code/Flow and return ONLY strict JSON {"summary":"...","requirement":{...}}. No prose, no markdown fences, no tool calls. Preserve all global schema and template invariants.',
-          },
-          onPermissionRequest: async () => ({ kind: 'reject', feedback: 'Local PRD refinement cannot access tools, files, shell or network.' }),
-          onUserInputRequest: async () => { throw new Error('Return structured JSON directly without asking user input.') },
-        })
-        const opened = await client.createSession(config)
-        session = opened
-        if (context.signal.aborted) throw new Error('局部 PRD 改写已取消')
-        const guarded = agent.session({
-          on: opened.on.bind(opened),
-          send: options => opened.send(typeof options === 'string' ? { prompt: options } : options),
-        })
-        const waiter = new SessionProgressWaiter(guarded)
-        const streamGuard: SessionStreamGuard = {
-          maxTotalMs: 75_000,
-          maxOutputChars: 36_000,
-          maxReasoningChars: 16_000,
-          maxTurns: 1,
-          detectRepetition: true,
-          signal: context.signal,
-        }
-        const sendTurn = async (prompt: string) => {
-          try {
-            return await waiter.send({ prompt, attachments: [] }, modelTimeouts(60_000), undefined, streamGuard)
-          } catch (error) {
-            await opened.abort().catch(() => {})
-            throw error
-          }
-        }
-        const initialPrompt = buildLocalPrdRefinePrompt(input)
-        const first = await sendTurn(initialPrompt)
-        const firstRaw = first?.data.content?.trim() ?? ''
-        try {
-          return parseLocalPrdRefineResponse(firstRaw, input)
-        } catch (firstError) {
-          if (context.signal.aborted || firstError instanceof SessionStreamGuardError || !(firstError instanceof RequirementOutputError)) {
-            throw firstError
-          }
-          const reason = `${firstError.rule}${firstError.context ? ` (${firstError.context})` : ''}`
-          const repairPrompt = `Your previous JSON failed strict PRD validation:\n${reason}\n\nFix ONLY the validation error and return ONLY the complete valid compact JSON object {"summary":"...","requirement":{...}}.`
-          const second = await sendTurn(repairPrompt)
-          return parseLocalPrdRefineResponse(second?.data.content?.trim() ?? '', input)
-        }
-      },
-    )
-  } finally {
-    context.signal.removeEventListener('abort', onAbort)
-    if (session) {
-      await session.abort().catch(() => {})
-      await session.disconnect().catch(() => {})
-    }
-    if (client) await client.stop().catch(() => {})
-    await rm(workspaceRoot, { recursive: true, force: true }).catch(() => {})
+    return await runInlineDocAiRewrite({
+      role: 'requirements',
+      resource: `requirements:inline-ai:${input.project.id}:${input.revision.id}`,
+      revision: input.project.version,
+      modelId: input.project.modelId,
+      documentTitle: input.revision.prd.title,
+      documentSummary: input.revision.prd.summary,
+      action: input.action,
+      selectedText: input.selectedText,
+      instruction: input.instruction,
+      surroundingContext: input.surroundingContext,
+      extraGuidance: 'Do not invent developer IDs (MOD/FR/FLD/BR/EX/RM/AC) inside business prose.',
+      sessionsSubdir: 'requirements',
+    }, context, clientFactory)
+  } catch (error) {
+    if (error instanceof InlineDocAiOutputError) throw new RequirementOutputError(error.message)
+    throw error
   }
+}
+
+export async function runAlignRichDocToPrd(
+  input: RequirementAlignPrdInput,
+  context: { root: string; token: string; signal: AbortSignal },
+  clientFactory?: CopilotClientFactory,
+): Promise<RequirementAlignPrdOutput> {
+  const parseAndValidate = (raw: string): RequirementAlignPrdOutput => {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```\s*$/i, '$1').trim()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(cleaned, (key, value: unknown) => {
+        if (forbiddenKeys.has(key)) throw new RequirementOutputError('对齐结果包含禁止键名')
+        return value
+      })
+    } catch (err) {
+      if (err instanceof RequirementOutputError) throw err
+      throw new RequirementOutputError('对齐结果不是合法 JSON')
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new RequirementOutputError('对齐结果必须是对象')
+    const rec = parsed as Record<string, unknown>
+    if (!rec.prd || typeof rec.prd !== 'object') throw new RequirementOutputError('对齐结果缺少 prd 对象')
+    const validated = validatePrd(rec.prd, input.project.sources.map(s => s.id))
+    if (input.revision.prd.templateVersion === 2 && validated.templateVersion !== 2) {
+      throw new RequirementOutputError('双模板 PRD 对齐后必须保持 templateVersion: 2')
+    }
+    const summary = typeof rec.summary === 'string' && rec.summary.trim() ? rec.summary.trim().slice(0, 240) : undefined
+    return { prd: validated, ...(summary ? { summary } : {}) }
+  }
+
+  const prompt = [
+    'ALIGN EDITED ONLINE PRD DOCUMENT TO CANONICAL STRUCTURED PRD.',
+    'Return ONLY JSON {"summary":"一句中文总结对齐内容","prd":{...}}.',
+    'Incorporate all business edits from richDocMarkdown into prd, preserve existing requirement/block IDs where matching, keep validSourceIds only, and resolve all listed syncIssues.',
+    '',
+    JSON.stringify({
+      validSourceIds: input.project.sources.map(s => s.id),
+      syncIssues: input.syncIssues,
+      basePrd: input.revision.prd,
+      richDocMarkdown: input.richDocMarkdown.slice(0, 80_000),
+    }),
+  ].join('\n')
+
+  const { value } = await getDefaultAiGateway().runStructuredSession({
+    role: 'requirements',
+    resource: `requirements:align:${input.project.id}:${input.revision.id}`,
+    revision: input.project.version,
+    capability: 'prd.align',
+    modelId: input.project.modelId,
+    systemMessage: 'You align a user-edited rich PRD document back into Code/Flow strict StructuredPrd JSON. Return ONLY compact JSON {"summary":"...","prd":{...}}. Preserve user business intent and keep templateVersion:2 invariants intact when basePrd uses templateVersion:2. No tools, no markdown fences.',
+    initialPrompt: prompt,
+    validate: parseAndValidate,
+    buildRepairPrompt: firstError => {
+      if (firstError instanceof SessionStreamGuardError || !(firstError instanceof RequirementOutputError)) return undefined
+      const reason = `${firstError.rule}${firstError.context ? ` (${firstError.context})` : ''}`
+      return `Your previous JSON failed PRD validation (${reason}). Fix ONLY the schema/template violation and return ONLY valid compact JSON {"summary":"...","prd":{...}}.`
+    },
+    auth: { copilotToken: context.token },
+    signal: context.signal,
+    root: context.root,
+    sessionsSubdir: 'requirements',
+    timeout: modelTimeouts(80_000),
+    streamGuard: {
+      maxTotalMs: 90_000,
+      maxOutputChars: 120_000,
+      maxReasoningChars: 24_000,
+      maxTurns: 1,
+      detectRepetition: true,
+    },
+    idempotent: true,
+    copilotClientFactory: clientFactory,
+  })
+  return value
 }

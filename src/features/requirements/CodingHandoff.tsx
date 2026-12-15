@@ -87,7 +87,7 @@ export function CodingHandoff({ project, revision, disabled, models, load, start
         {!configs && !saved && <label>开发仓库<input type="url" required value={repository} onChange={event => setRepository(event.target.value)} aria-invalid={!!issue} /></label>}
         {!configs && <label>本次源分支<input value={branch} placeholder="默认分支" onChange={event => setBranch(event.target.value)} /></label>}
         {!configs && !saved && <label>模块目录（可选）<input value={directory} onChange={event => setDirectory(event.target.value)} /></label>}
-        <div className="requirements-model"><span>本次开发模型</span><ModelPicker label="本次开发模型" models={models} value={model} hasImages={!!revision.screens.length} onSelect={setModel} /></div>
+        <div className="requirements-model"><span>本次开发模型</span><ModelPicker label="本次开发模型" models={models} value={model} hasImages={!!revision.screens.length} requireAgentSession onSelect={setModel} /></div>
       </fieldset>}
       {adjust && issue && <p className="requirements-error" role="alert">{issue}</p>}
       {baselines && <fieldset className="requirements-base-options"><legend>{baselines.role && repositoryLabels[baselines.role]}代码起点与设计快照不一致</legend>{[...new Set([...baselines.designCommits, baselines.head])].map(commit => <label key={commit}><input type="radio" name="development-base" checked={choice === commit} onChange={() => setChoice(commit)} /><span>{commit === baselines.head ? '已复核当前分支提交' : '沿用设计快照'} <code>{commit}</code></span></label>)}</fieldset>}

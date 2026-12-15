@@ -47,7 +47,7 @@ export function registerTaskCreation(app: Express, { root, store, gate, dispatch
       if (!prd || !/\.(md|txt|pdf)$/i.test(prd.originalname)) throw new Error('请上传 Markdown、TXT 或 PDF 格式的 PRD')
       if (designs.some(file => !/\.(png|jpe?g|webp)$/i.test(file.originalname))) throw new Error('设计图支持 PNG、JPG 或 WebP')
       const requestedModel = request.body.modelId === undefined ? defaultModel() : request.body.modelId
-      const modelId = validateModel(requestedModel, requestedModel === 'auto' ? [] : await availableModels(user.token), designs.length > 0)
+      const modelId = validateModel(requestedModel, requestedModel === 'auto' ? [] : await availableModels(user.token), designs.length > 0, { requireAgentSession: true })
       const plan = requestedTargets === undefined ? undefined : await resolveRepositoryPlan(requestedTargets, [], head)
       if (plan && 'kind' in plan) return response.status(409).json({ error: '仓库基线已变化，请重新确认' })
       const primary = plan?.targets.find(item => item.writable), id = randomUUID(), uploads = join(root, 'uploads', id)

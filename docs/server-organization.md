@@ -10,6 +10,8 @@
 server/
   index.ts
   agents/
+  ai/
+  documents/
   security/
   tasks/
   execution/
@@ -26,12 +28,14 @@ server/
 | --- | --- | --- |
 | index.ts | 组装服务、注册路由、启动与关闭；直接建任务与需求交接共用启动互斥 | index.ts |
 | agents | 跨功能共用的角色配置、交接、执行边界及文件权限；不拥有业务状态或流程审批 | profiles.ts、runtime.ts、workspace.ts |
+| ai | 多供应商 AI 接入抽象层与模型路由网关（统一流式事件、错误归一化、安全熔断、工具循环、Copilot 与 OpenAI-Compatible 驱动） | types.ts、errors.ts、config.ts、stream-guard.ts、tool-loop.ts、router.ts、gateway.ts、providers/copilot.ts、providers/openai-compatible.ts |
 | security | OAuth、登录状态、来源与任务归属控制 | auth.ts、oauth-config.ts、access.ts |
 | tasks | 任务状态、变更、重启恢复、展示数据和上传名 | store.ts、task-summary.ts、upload-name.ts |
 | execution | 编排编码流程、SDK 会话恢复、历史兼容修复、模型对话、执行环境和工具记录 | worker.ts、copilot-session.ts、session-history.ts、resume-context.ts、model-turn.ts、models.ts、execution-environment.ts、tool-detail.ts |
 | verification | 需求验收、测试计划、单文件测试、浏览器自动化及证据 | acceptance.ts、self-test.ts、browser-automation.ts |
 | git | 仓库与分支基线、模块文件权限、文件变更和逐仓发布 | repository-plan.ts、repository-workspace.ts、git.ts、git-guard.ts、changes.ts、publish.ts |
 | storage | JSON/MySQL 存储初始化、MySQL 适配器、配置和检查工具 | storage-runtime.ts、database.ts、database-config.ts、db-check.ts |
+| documents | 跨工作区复用的富文本在线文档导出（ProseMirror JSON → Word）与零工具选区 AI 写作底座 | rich-doc-docx.ts、inline-ai-rewrite.ts |
 | http | 路由、上传和 HTTP 中间件；直接创建编码任务的 multipart 请求在此解析 | task-creation.ts、task-reads.ts、requirements.ts、ui-design.ts、storage-response.ts |
 | ui-design | UI 设计工作室的风格/资产版本、结构化画布校验、SVG 净化、AI 提案与存储 | service.ts、model.ts、validation.ts、presets.ts、repository.ts、runtime.ts |
 | tests/integration | 跨模块工作流和持久化协作测试 | workflow.test.ts、acceptance-worker.test.ts、storage-persistence.test.ts、conversation.test.ts |

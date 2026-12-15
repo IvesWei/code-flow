@@ -3,9 +3,12 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Copy, Download, ExternalLink, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
 import type {
   PrdRequirement,
+  PrdRichDocument,
   RequirementCodingResult,
   RequirementContextCatalog,
   RequirementDocCommentAnchor,
+  RequirementInlineAiAction,
+  RequirementInlineAiOutput,
   RequirementJobStage,
   RequirementPrdRefinementCandidate,
   RequirementProject,
@@ -159,6 +162,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [docView, setDocView] = React.useState<'doc' | 'diff'>('doc')
   const [commentsOpen, setCommentsOpen] = React.useState(false)
   const [commentsFocusReqId, setCommentsFocusReqId] = React.useState<string | undefined>(undefined)
+  const [commentsFocusCommentId, setCommentsFocusCommentId] = React.useState<string | undefined>(undefined)
   const [refineModalState, setRefineModalState] = React.useState<{
     requirement: PrdRequirement
     baseCandidate?: RequirementPrdRefinementCandidate
@@ -609,6 +613,114 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   function handleOpenBindUi(req: PrdRequirement) {
     setBindUiReq(req)
     void uiDesignApi.listDocuments().then(setUiDocuments).catch(() => {})
+  }
+  async function handleSaveRichDoc(
+    richDoc: PrdRichDocument,
+    saveMode: 'in-place' | 'new-revision',
+    options?: { silent?: boolean },
+  ) {
+    if (!project || !scope.current) return
+    const signal = scope.current.signal
+    if (options?.silent) {
+      if (lock.current) return
+      const updated = await request<RequirementProject>(`${endpoint}/rich-doc`, signal, { version: project.version, richDoc, editMode: saveMode }, 'PATCH')
+      acceptProject(updated)
+      return
+    }
+    await action(async sig => {
+      await mutate('/rich-doc', { richDoc, editMode: saveMode }, sig, 'PATCH')
+    }, 'save-prd')
+  }
+  async function handleInlineAiRewrite(payload: {
+    action: RequirementInlineAiAction
+    selectedText: string
+    instruction: string
+    surroundingContext?: string
+    requirementId?: string
+  }): Promise<RequirementInlineAiOutput> {
+    if (!project || !revision || !scope.current) throw new Error('当前文档尚未就绪')
+    return request<RequirementInlineAiOutput>(
+      `${endpoint}/rich-doc/ai`,
+      scope.current.signal,
+      {
+        version: project.version,
+        revisionId: revision.id,
+        ...payload,
+      },
+      'POST',
+    )
+  }
+  async function handleAlignPrd() {
+    if (!project || !revision) return
+    await action(async signal => {
+      await mutate('/rich-doc/align', { revisionId: revision.id }, signal, 'POST')
+    }, 'save-prd')
+  }
+  async function handleAddInlineComment(payload: {
+    quote: string
+    body: string
+    requirementId?: string
+    label: string
+  }): Promise<string | undefined> {
+    if (!project || !revision || !scope.current) return undefined
+    const beforeIds = new Set((revision.comments ?? []).map(c => c.id))
+    const anchor: RequirementDocCommentAnchor = {
+      kind: 'text-selection',
+      label: payload.label,
+      quote: payload.quote,
+      ...(payload.requirementId ? { requirementId: payload.requirementId } : {}),
+    }
+    const updated = await request<RequirementProject>(
+      `${endpoint}/comments`,
+      scope.current.signal,
+      { version: project.version, revisionId: revision.id, anchor, body: payload.body },
+      'POST',
+    )
+    acceptProject(updated)
+    const nextRev = updated.revisions.find(r => r.id === revision.id)
+    const created = nextRev?.comments?.find(c => !beforeIds.has(c.id)) ?? nextRev?.comments?.at(-1)
+    if (created) {
+      setCommentsFocusReqId(payload.requirementId)
+      setCommentsFocusCommentId(created.id)
+    }
+    return created?.id
+  }
+  function handleLocateInlineComment(commentId: string) {
+    const el = document.querySelector<HTMLElement>(`mark[data-comment-id="${CSS.escape(commentId)}"]`)
+    if (!el) return
+    el.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center' })
+    el.classList.add('is-flash')
+    window.setTimeout(() => el.classList.remove('is-flash'), 1600)
+  }
+  function handleExportRichDoc(format: 'docx' | 'md') {
+    if (!revision) return
+    const target = revision.id
+    run('export', async signal => {
+      setExporting(true)
+      setExportStatus({ revisionId: target, error: false, text: format === 'docx' ? '正在导出在线文档 Word (.docx)…' : '正在导出在线文档 Markdown (.md)…' })
+      try {
+        const response = await fetch(`${endpoint}/exports?format=${format}&scope=rich-doc&revision=${encodeURIComponent(target)}`, { signal, credentials: 'same-origin' })
+        if (response.status === 401) invalidateAuth()
+        if (!response.ok) {
+          const data = await response.json().catch(() => null)
+          throw new Error(typeof data?.error === 'string' ? data.error : `导出失败 (${response.status})`)
+        }
+        const blob = await response.blob()
+        if (signal.aborted) return
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = `prd-doc-${projectId}-${target}.${format}`
+        anchor.click()
+        URL.revokeObjectURL(url)
+        setExportStatus({ revisionId: target, error: false, text: format === 'docx' ? '在线文档 Word 已开始下载。' : '在线文档 Markdown 已开始下载。' })
+      } catch (caught) {
+        if (!signal.aborted) setExportStatus({ revisionId: target, error: true, text: caught instanceof Error ? caught.message : '在线文档导出失败' })
+        throw caught
+      } finally {
+        if (!signal.aborted) setExporting(false)
+      }
+    })
   }
   async function handleResolveRefinement(
     candidateId: string,
@@ -1086,13 +1198,19 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                 pendingRefinements={pendingRefinements}
                 uiPreviews={uiPreviews}
                 sourceIds={project.sources.map(item => item.id)}
-                onOpenComments={reqId => { setCommentsFocusReqId(reqId); setCommentsOpen(true) }}
+                onOpenComments={reqId => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(undefined); setCommentsOpen(true) }}
+                onOpenCommentThread={(commentId, reqId) => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(commentId); setCommentsOpen(true) }}
+                onAddInlineComment={handleAddInlineComment}
                 onOpenRefine={(req, baseCandidate) => setRefineModalState({ requirement: req, baseCandidate })}
                 onResolveRefinement={handleResolveRefinement}
                 onOpenBindUi={handleOpenBindUi}
                 onSyncUiSnapshot={handleSyncUiSnapshot}
                 onRemoveUiLink={handleRemoveUiLink}
                 onOpenUiStudio={href => navigate(href)}
+                onSaveRichDoc={handleSaveRichDoc}
+                onInlineAiRewrite={handleInlineAiRewrite}
+                onAlignPrd={handleAlignPrd}
+                onExportRichDoc={handleExportRichDoc}
                 onSave={async (prd: StructuredPrd, saveMode: 'in-place' | 'new-revision' = 'new-revision') => {
                   await action(signal => mutate('/prd', saveMode === 'in-place' ? { prd, editMode: 'in-place' } : { prd }, signal, 'PATCH'), 'save-prd')
                   setEditing(false)
@@ -1162,7 +1280,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
               comments={revisionComments}
               requirements={revision.prd.requirements}
               focusRequirementId={commentsFocusReqId}
-              onClose={() => setCommentsOpen(false)}
+              focusCommentId={commentsFocusCommentId}
+              onClose={() => { setCommentsOpen(false); setCommentsFocusCommentId(undefined) }}
+              onLocateInlineComment={handleLocateInlineComment}
               onAddComment={async (anchor: RequirementDocCommentAnchor, body: string) => {
                 await action(signal => mutate('/comments', { revisionId: revision.id, anchor, body }, signal), 'comment')
               }}
