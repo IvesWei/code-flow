@@ -12,6 +12,7 @@ import { createExecutionPlan } from '../../shared/test-policy.js'
 import { validateRepository } from '../git/git.js'
 import { parseExecutionBindingApproval } from '../http/execution-binding.js'
 import { loadRemoteCode, RemoteCodeError, validateRemoteCodeInput } from '../requirements/remote-code.js'
+import { CodebaseService } from '../codebase/service.js'
 import { applyExecutionReview, assessExecutionReadiness } from '../verification/acceptance.js'
 import { buildCaseExecutionFingerprint, runPlaywrightTest, type PlaywrightTestOptions } from '../verification/playwright-test.js'
 import { workspaceFingerprint } from '../verification/self-test-artifacts.js'
@@ -220,6 +221,7 @@ export class TestExecutionService {
   private readonly browserTargets: () => BrowserEnvironment[]
   private readonly browserStore: BrowserEnvironmentStore
   private readonly browserSessions: TestBrowserSessions
+  private readonly codebase: CodebaseService
   private readonly readBrowserSource: typeof loadRemoteCode
 
   constructor(private readonly repo: TestingRepository, private readonly root: string, dependencies: TestExecutionDependencies = {}) {
@@ -235,7 +237,8 @@ export class TestExecutionService {
     this.browserTargets = dependencies.browserEnvironments ?? (() => process.env.CODEFLOW_BROWSER_LOCAL_RUNNER === '0' ? [] : browserEnvironments())
     this.browserStore = new BrowserEnvironmentStore(root)
     this.browserSessions = new TestBrowserSessions(dependencies.openBrowser)
-    this.readBrowserSource = dependencies.readBrowserSource ?? loadRemoteCode
+    this.codebase = new CodebaseService(root)
+    this.readBrowserSource = dependencies.readBrowserSource ?? ((input, signal) => this.codebase.readScopedFiles(input, signal))
     this.checkBrowser = dependencies.checkBrowser ?? (async () => {
       const { chromium } = await import('playwright-core')
       const browser = await chromium.launch({ timeout: 8000, chromiumSandbox: true })

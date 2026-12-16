@@ -1,6 +1,7 @@
 import { RequirementDiagnosticError } from './diagnostics.js'
 import type { WorkspaceSnapshot } from './workspace.js'
 import { normalizeCodeSnapshotText } from './code-snapshot.js'
+import { snapshotFileContent } from '../codebase/verifier.js'
 
 export const preChangeDesignPolicy = 'SOURCE RECONSTRUCTION ONLY: draw the existing system BEFORE any requirement changes. Inspect the supplied source files for its host, child components, theme and styles. No live reference image exists. Preserve the observed shell, labels, layout and original states. Never introduce new behavior or design improvements. Render all listed original fields/content inside the capture, with one state per supplied inventory. If a view cannot be established from source, do not invent it.'
 export const preChangePrototypeContract = 'Return ONLY {"prototypes":[{"id":"PAGE-1","title":"original page","mode":"incremental","sourceAnchor":{"route":"/source-route","layout":"original layout path","pageFile":"original component path"},"html":"<!doctype html>...","states":[{"id":"STATE-1","name":"original view","requirementIds":["SOURCE-1"],"acceptanceIds":["OBS-1"],"changes":[]}]}]}. Use the exact mapping IDs provided for the existing inventories in both state arrays and visible HTML data-requirement-id/data-acceptance-id. Use standalone static HTML/CSS for a 1600x1000 desktop canvas; no scripts, handlers, navigation, external resources or business execution. Use state.capture with mode fullPage, or viewport with scrollTo, when needed to include the original content. Shared pages may have multiple states; do not combine mutually exclusive states into a single invented view.'
@@ -35,11 +36,8 @@ export function parseDesignBaseline(content: string, snapshots: WorkspaceSnapsho
     if (!['color', 'typography', 'spacing', 'component', 'navigation'].includes(token.category as string)) throw fail('STYLE_TOKEN_SCHEMA：样式类别无效')
     const source = snapshots.find(source => source.sourceId === token.sourceId)
     if (!source) throw fail('STYLE_SOURCE_UNKNOWN：样式引用未关联已提供的源码资料')
-    const marker = `Path: ${JSON.stringify(token.path)}`
-    const start = source.text.indexOf(marker)
-    const next = source.text.indexOf('\nPath: ', start + marker.length)
-    const section = start < 0 ? '' : source.text.slice(start, next < 0 ? undefined : next)
-    if (start < 0) throw fail('STYLE_PATH_NOT_FOUND：样式引用的原始文件路径不在对应快照中')
+    const section = snapshotFileContent(source, token.path as string)
+    if (section === undefined) throw fail('STYLE_PATH_NOT_FOUND：样式引用的原始文件路径不在对应快照中')
     if (!section.includes(token.quote as string) && !normalizeCodeSnapshotText(section).includes(normalizeCodeSnapshotText(token.quote as string))) throw fail('STYLE_QUOTE_MISMATCH：样式引用与对应文件的实际代码不一致')
     if (!(token.quote as string).includes(token.value as string)) throw fail('STYLE_VALUE_MISMATCH：样式值未出现在引用的代码中')
     categories.add(token.category as string)

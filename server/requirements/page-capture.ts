@@ -5,7 +5,7 @@ import type { WorkspaceSnapshot } from './workspace.js'
 import { RequirementDiagnosticError } from './diagnostics.js'
 import { testLoginConfig } from './test-login-config.js'
 import { allowedTmpRequest, loginTmp } from './tmp-test-login.js'
-import { normalizeCodeSnapshotText } from './code-snapshot.js'
+import { snapshotContainsText } from '../codebase/verifier.js'
 import { captureDiscoveryPathMatches, openDiscoveredRecord, parseCaptureDiscoveries, verifyCaptureDiscoveries } from './capture-discovery.js'
 
 export interface CaptureActivation { kind: 'tab' | 'dialog'; name: string }
@@ -38,19 +38,19 @@ export function parseCaptureTargets(content: string, prd: StructuredPrd, snapsho
       try { path = requirementPreviewPath(page.path) } catch { throw fail('入口路径或查询参数不合法，动态参数、凭据和哈希路由不受支持') }
       const source = snapshots.find(source => source.sourceId === page.sourceId)
       if (!source) throw fail('路由引用的来源不存在')
-      if (!normalizeCodeSnapshotText(source.text).includes(normalizeCodeSnapshotText(page.quote))) throw fail('路由引用与源码不匹配，请重新读取相关代码')
+      if (!snapshotContainsText(source, page.quote)) throw fail('路由引用与源码不匹配，请重新读取相关代码')
       const [pathname, query] = path.split('?')
       if (!page.quote.includes(pathname)) throw fail('完整宿主路径未出现在引用中，嵌套路由或常量组合需要进一步确认')
       if (query === undefined && !approvedEntries.includes(path) && approvedEntries.some(entry => entry.startsWith(`${pathname}?`))) throw fail('入口遗漏了用户提供的查询上下文，请使用完整业务入口')
       if (query !== undefined) {
         if (!approvedEntries.includes(path)) throw fail('查询入口缺少用户提供的具体业务上下文；请补充完整业务入口，不猜测项目或计划编号')
         for (const key of new URLSearchParams(query).keys()) {
-          if (!snapshots.some(snapshot => [`"${key}"`, `'${key}'`, `?${key}=`, `&${key}=`].some(literal => snapshot.text.includes(literal)))) throw fail(`查询参数 ${key} 缺少源码证据`)
+          if (!snapshots.some(snapshot => [`"${key}"`, `'${key}'`, `?${key}=`, `&${key}=`].some(literal => snapshotContainsText(snapshot, literal)))) throw fail(`查询参数 ${key} 缺少源码证据`)
         }
       }
       const state = page as typeof page & { openDialog?: string; activate?: unknown; expectedFields?: string[]; expectedContent?: string[]; discover?: unknown }
       const discoveries = state.discover === undefined ? undefined : verifyCaptureDiscoveries(state.discover, snapshots, approvedEntries, path)
-      const evidenced = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= 120 && snapshots.some(snapshot => snapshot.text.includes(text))
+      const evidenced = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= 120 && snapshots.some(snapshot => snapshotContainsText(snapshot, text))
       if (state.openDialog !== undefined && !evidenced(state.openDialog)) throw fail('弹窗入口文字缺少源码证据')
       if (state.expectedFields !== undefined && (!Array.isArray(state.expectedFields) || !state.expectedFields.length || state.expectedFields.length > 80 || state.expectedFields.some(field => !evidenced(field)))) throw fail('字段清单缺少源码证据或格式无效')
       if (state.expectedContent !== undefined && (!Array.isArray(state.expectedContent) || !state.expectedContent.length || state.expectedContent.length > 80 || new Set(state.expectedContent).size !== state.expectedContent.length || state.expectedContent.some(text => !evidenced(text)))) throw fail('目标业务内容缺少源码证据或格式无效')

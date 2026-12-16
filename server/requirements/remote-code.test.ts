@@ -365,3 +365,47 @@ test('real local Git objects prove scoped root-relative paths, modes, branch and
     } finally { await rm(temporary, { recursive: true, force: true, maxRetries: 3 }) }
   }
 })
+
+test('batch cat-file reads real Git objects in one call and deadline timeout reports timeout rather than cancelled', async () => {
+  const temporary = await mkdtemp(join(tmpdir(), 'remote-code-batch-'))
+  try {
+    const fixture = join(temporary, 'fixture')
+    await mkdir(fixture)
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, HOME: temporary, USERPROFILE: temporary, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(temporary, 'no-config'), GIT_TERMINAL_PROMPT: '0' }
+    const git = async (args: string[]) => (await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', ...args], { cwd: fixture, env, encoding: 'utf8' })).stdout.trim()
+    await git(['init', '--initial-branch=main'])
+    await mkdir(join(fixture, 'src'))
+    await writeFile(join(fixture, 'src', 'a.ts'), 'export const a = 1\n')
+    await writeFile(join(fixture, 'src', 'b.ts'), 'export const b = "中文"\n')
+    await git(['add', '.'])
+    await git(['commit', '-m', 'two files'])
+    const calls: Call[] = []
+    const runner: RemoteGitRunner = async (args, options) => {
+      const command = args.find(arg => commands.includes(arg))!
+      calls.push({ command, args, options })
+      if (command === 'clone') {
+        const target = args.at(-1)!
+        await mkdir(target)
+        await cp(join(fixture, '.git'), join(target, '.git'), { recursive: true })
+        return Buffer.alloc(0)
+      }
+      return await runRemoteGit(args, options)
+    }
+    const result = await loadRemoteCode({ repository, branch: 'main', directory: 'src' }, undefined, { runner, batchBlobs: true })
+    assert.equal(result.files.length, 2)
+    assert.equal(calls.filter(call => call.command === 'cat-file').length, 1, 'Multiple files should be read in a single cat-file --batch call')
+
+    // Overall deadline timeout must report timeout, never "已取消"
+    const slowRunner: RemoteGitRunner = (_args, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+    await assert.rejects(
+      loadRemoteCode({ repository }, undefined, { runner: slowRunner, deadlineMs: 50 }),
+      error => {
+        assert.match((error as Error).message, /超时/)
+        assert.doesNotMatch((error as Error).message, /已取消/)
+        return true
+      },
+    )
+  } finally { await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) }
+})

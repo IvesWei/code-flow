@@ -1,7 +1,7 @@
 import type { Page } from 'playwright-core'
 import type { RequirementCaptureDiscovery } from '../../shared/requirements.js'
 import { requirementPreviewEntry, requirementPreviewPath } from '../../shared/requirement-preview.js'
-import { normalizeCodeSnapshotText } from './code-snapshot.js'
+import { snapshotContainsText } from '../codebase/verifier.js'
 import { RequirementDiagnosticError } from './diagnostics.js'
 import type { WorkspaceSnapshot } from './workspace.js'
 
@@ -53,8 +53,8 @@ export function verifyCaptureDiscoveries(value: unknown, snapshots: WorkspaceSna
     if (!entries.includes(item.fromPath)) return fail('列表入口必须由用户明确提供')
     const source = snapshots.find(source => source.sourceId === item.sourceId)
     if (!source) return fail('源码来源不存在')
-    const contains = (quote: string) => normalizeCodeSnapshotText(source.text).includes(normalizeCodeSnapshotText(quote))
-    if (!contains(item.quote) || !contains(item.columnQuote) || !item.quote.includes(item.path) || !source.text.includes(item.fromPath.split('?')[0])) return fail('列表、详情路径或引用缺少源码依据')
+    const contains = (quote: string) => snapshotContainsText(source, quote)
+    if (!contains(item.quote) || !contains(item.columnQuote) || !item.quote.includes(item.path) || !snapshotContainsText(source, item.fromPath.split('?')[0])) return fail('列表、详情路径或引用缺少源码依据')
     if (!item.columnQuote.includes(item.column) || !/<(?:a|Link|Typography\.Link)\b/.test(item.columnQuote)) return fail('记录列及链接渲染缺少源码依据')
     if (item.handler) {
       const name = item.handler.replace(/[$]/g, '\\$&')
@@ -64,7 +64,7 @@ export function verifyCaptureDiscoveries(value: unknown, snapshots: WorkspaceSna
       if (![ `"${key}"`, `'${key}'`, `?${key}=`, `&${key}=` ].some(literal => item.quote.includes(literal))) return fail('详情参数必须在导航引用中出现')
     }
     for (const name of [...(item.tabs ?? []), ...(item.expectedFields ?? []), ...(item.expectedContent ?? [])]) {
-      if (!snapshots.some(source => source.text.includes(name))) return fail('目标内容或列表页签缺少源码依据')
+      if (!snapshots.some(source => snapshotContainsText(source, name))) return fail('目标内容或列表页签缺少源码依据')
     }
   }
   return discoveries

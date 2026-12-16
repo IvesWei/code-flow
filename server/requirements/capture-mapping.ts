@@ -1,6 +1,6 @@
 import type { RequirementCaptureMappingPage, RequirementScopeBlock, StructuredPrd } from '../../shared/requirements.js'
 import { requirementPreviewPath } from '../../shared/requirement-preview.js'
-import { normalizeCodeSnapshotText } from './code-snapshot.js'
+import { snapshotContainsText } from '../codebase/verifier.js'
 import { RequirementDiagnosticError } from './diagnostics.js'
 import { parseCaptureTargets, type CaptureTarget } from './page-capture.js'
 import { validateCaptureMappingPages } from './validation.js'
@@ -36,11 +36,11 @@ function parseGap(value: Record<string, unknown>, snapshots: WorkspaceSnapshot[]
     const path = requirementPreviewPath(proof.path)
     if (path.includes('?')) return fail('缺失入口只能声明已核实的 pathname，不得猜测参数值')
     const quote = proof.quote
-    if (!snapshots.some(source => source.sourceId === proof.sourceId && normalizeCodeSnapshotText(source.text).includes(normalizeCodeSnapshotText(quote))) || !quote.includes(path)) return fail('缺失入口的宿主路径没有源码依据')
+    if (!snapshots.some(source => source.sourceId === proof.sourceId && snapshotContainsText(source, quote)) || !quote.includes(path)) return fail('缺失入口的宿主路径没有源码依据')
     const queryKeys = proof.queryKeys.map(key => {
       if (typeof key !== 'string') return fail('缺失参数名无效')
       requirementPreviewPath(`/?${new URLSearchParams({ [key]: 'sample' })}`)
-      if (!snapshots.some(source => [`"${key}"`, `'${key}'`, `?${key}=`, `&${key}=`].some(literal => source.text.includes(literal)))) return fail('缺失参数名没有源码依据')
+      if (!snapshots.some(source => [`"${key}"`, `'${key}'`, `?${key}=`, `&${key}=`].some(literal => snapshotContainsText(source, literal)))) return fail('缺失参数名没有源码依据')
       return key
     })
     if (new Set(queryKeys).size !== queryKeys.length) return fail('缺失参数名重复')

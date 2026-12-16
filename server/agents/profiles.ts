@@ -9,7 +9,7 @@ interface AgentProfile {
   maxTools: number
 }
 
-const workspaceTools = ['workspace_list', 'workspace_search', 'workspace_read', 'workspace_write_notes']
+const workspaceTools = ['workspace_list', 'workspace_outline', 'workspace_search', 'workspace_read', 'workspace_write_notes']
 const readTools = ['view', 'glob', 'grep', 'ask_user']
 export const agentProfiles: Readonly<Record<AgentRole, AgentProfile>> = {
   requirements: {

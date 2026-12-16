@@ -41,6 +41,7 @@ export interface RemoteGitRunOptions {
   readonly signal: AbortSignal
   readonly timeoutMs: number
   readonly maxBuffer: number
+  readonly input?: Buffer | string
 }
 
 export type RemoteGitRunner = (args: readonly string[], options: RemoteGitRunOptions) => Promise<Buffer>
@@ -61,16 +62,29 @@ const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
 export class RemoteCodeError extends Error {}
 function unsafe(): never { throw new RemoteCodeError('\u8fdc\u7a0b\u4ee3\u7801\u4e0d\u5b89\u5168\u3001\u683c\u5f0f\u65e0\u6548\u6216\u8d85\u51fa\u9650\u5236') }
 
+function abortError(signal: AbortSignal): RemoteCodeError {
+  const reason = signal.reason
+  if (reason instanceof RemoteCodeError) return reason
+  if (reason && typeof reason === 'object' && 'name' in reason && (reason as { name?: unknown }).name === 'TimeoutError') {
+    return new RemoteCodeError('远程 Git 操作超时，请检查网络或缩小仓库范围')
+  }
+  return new RemoteCodeError('远程代码获取已取消')
+}
+
 export const runRemoteGit: RemoteGitRunner = (args, options) => new Promise((resolve, reject) => {
-  if (options.signal.aborted) { reject(new RemoteCodeError('远程代码获取已取消')); return }
+  if (options.signal.aborted) { reject(abortError(options.signal)); return }
   const child = spawn('git', [...args], {
     cwd: options.cwd,
     env: options.env,
     windowsHide: true,
     shell: false,
     detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'] as ['pipe' | 'ignore', 'pipe', 'pipe'],
   })
+  if (options.input !== undefined && child.stdin) {
+    child.stdin.on('error', () => {})
+    child.stdin.end(options.input)
+  }
   const stdout: Buffer[] = [], stderr: Buffer[] = []
   let stdoutBytes = 0, stderrBytes = 0
   let failure: RemoteCodeError | undefined
@@ -87,16 +101,16 @@ export const runRemoteGit: RemoteGitRunner = (args, options) => new Promise((res
       try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
     }
   }
-  const abort = () => stop(new RemoteCodeError('远程代码获取已取消'))
+  const abort = () => stop(abortError(options.signal))
   const timer = setTimeout(() => stop(new RemoteCodeError('远程 Git 操作超时，请检查网络或缩小仓库范围')), options.timeoutMs)
   options.signal.addEventListener('abort', abort, { once: true })
   if (options.signal.aborted) abort()
-  child.stdout.on('data', (bytes: Buffer) => {
+  child.stdout!.on('data', (bytes: Buffer) => {
     stdoutBytes += bytes.length
     if (stdoutBytes > options.maxBuffer) stop(new RemoteCodeError('远程 Git 输出超出限制，请缩小仓库范围'))
     else stdout.push(bytes)
   })
-  child.stderr.on('data', (bytes: Buffer) => {
+  child.stderr!.on('data', (bytes: Buffer) => {
     stderrBytes += bytes.length
     if (stderrBytes > options.maxBuffer) stop(new RemoteCodeError('远程 Git 输出超出限制，请缩小仓库范围'))
     else stderr.push(bytes)
@@ -124,7 +138,7 @@ export const runRemoteGit: RemoteGitRunner = (args, options) => new Promise((res
   })
 })
 
-function isolatedEnvironment(home: string): NodeJS.ProcessEnv {
+export function isolatedEnvironment(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432']) {
     const actualKey = Object.keys(process.env).find(candidate => candidate.toLowerCase() === key.toLowerCase())
@@ -151,7 +165,7 @@ export async function resolveCodingHead(input: RemoteCodeInput): Promise<string>
   } finally { await rm(home, { recursive: true, force: true }) }
 }
 
-function gitConfiguration(empty: string): string[] {
+export function gitConfiguration(empty: string): string[] {
   return ['--no-pager', '--literal-pathspecs', ...[
     'protocol.allow=never', 'protocol.http.allow=always', 'protocol.https.allow=always', 'protocol.file.allow=never', 'protocol.ext.allow=never',
     'http.followRedirects=false', 'http.proxy=', 'http.sslVerify=true', 'credential.interactive=false',
@@ -198,6 +212,34 @@ async function cleanupTemporary(path: string): Promise<void> {
   catch { throw new Error('\u8fdc\u7a0b\u4ee3\u7801\u4e34\u65f6\u6570\u636e\u6e05\u7406\u5931\u8d25') }
 }
 
+export function parseBatchBlobs(output: Buffer, expected: readonly { oid: string; size?: number }[], maxFileBytes = remoteCodeSnapshotLimits.fileBytes): Buffer[] {
+  const results: Buffer[] = []
+  let offset = 0
+  for (const item of expected) {
+    const newline = output.indexOf(0x0a, offset)
+    if (newline < 0) unsafe()
+    const header = output.subarray(offset, newline).toString('ascii')
+    const match = /^([a-f0-9]{40}|[a-f0-9]{64}) blob (\d+)$/.exec(header)
+    if (!match || match[1] !== item.oid) unsafe()
+    const size = Number(match[2])
+    if (!Number.isSafeInteger(size) || size < 0 || size > maxFileBytes) unsafe()
+    if (item.size !== undefined && size !== item.size) unsafe()
+    const bodyStart = newline + 1
+    const bodyEnd = bodyStart + size
+    if (bodyEnd >= output.length || output[bodyEnd] !== 0x0a) unsafe()
+    results.push(output.subarray(bodyStart, bodyEnd))
+    offset = bodyEnd + 1
+  }
+  if (offset !== output.length) unsafe()
+  return results
+}
+
+function limitReason(size: number, total: number, count: number): string {
+  if (size > remoteCodeSnapshotLimits.fileBytes) return `单文件 ${(size / 1024).toFixed(0)} KiB 超过 512 KiB`
+  if (total > remoteCodeSnapshotLimits.totalBytes) return `累计 ${(total / (1024 * 1024)).toFixed(2)} MiB 超过 8 MiB`
+  return `文件数超过 ${remoteCodeSnapshotLimits.files} 个（当前已达 ${count + 1} 个）`
+}
+
 function parseTree(bytes: Buffer, directory?: string): { eligible: { path: string; oid: string; size: number }[]; excluded: number } {
   if (bytes.length > treeBytes) unsafe()
   const text = decode(bytes)
@@ -216,16 +258,18 @@ function parseTree(bytes: Buffer, directory?: string): { eligible: { path: strin
     const size = Number(sizeText)
     total += size
     if (sizeText === '-' || !Number.isSafeInteger(size)) unsafe()
-    if (size > remoteCodeSnapshotLimits.fileBytes || total > remoteCodeSnapshotLimits.totalBytes || eligible.length >= remoteCodeSnapshotLimits.files) throw new RemoteCodeError(`远程代码快照超出限制（${remoteCodeSnapshotLimits.files} 个文件、单文件 512 KiB、累计 8 MiB），请填写更小的模块目录`)
+    if (size > remoteCodeSnapshotLimits.fileBytes || total > remoteCodeSnapshotLimits.totalBytes || eligible.length >= remoteCodeSnapshotLimits.files) {
+      throw new RemoteCodeError(`远程代码快照超出限制（${limitReason(size, total, eligible.length)}；上限 ${remoteCodeSnapshotLimits.files} 个文件、单文件 512 KiB、累计 8 MiB），请填写更小的模块目录`)
+    }
     eligible.push({ path, oid, size })
   }
   return { eligible, excluded }
 }
 
-export async function loadRemoteCode(input: RemoteCodeInput, signal?: AbortSignal, options: { runner?: RemoteGitRunner } = {}): Promise<RemoteCodeResult> {
+export async function loadRemoteCode(input: RemoteCodeInput, signal?: AbortSignal, options: { runner?: RemoteGitRunner; batchBlobs?: boolean; deadlineMs?: number } = {}): Promise<RemoteCodeResult> {
   const normalized = validateRemoteCodeInput(input)
   const controller = new AbortController()
-  const deadline = AbortSignal.timeout(90000)
+  const deadline = AbortSignal.timeout(options.deadlineMs ?? 90000)
   const operationSignal = AbortSignal.any([controller.signal, deadline, ...(signal ? [signal] : [])])
   let temporary: string | undefined
   let failed = false
@@ -237,9 +281,9 @@ export async function loadRemoteCode(input: RemoteCodeInput, signal?: AbortSigna
     await mkdir(empty)
     const env = Object.freeze(isolatedEnvironment(temporary))
     const configuration = gitConfiguration(empty)
-    const execute = async (args: string[], cwd: string, maxBuffer: number, timeoutMs = 10000): Promise<Buffer> => {
+    const execute = async (args: string[], cwd: string, maxBuffer: number, timeoutMs = 10000, stdin?: Buffer | string): Promise<Buffer> => {
       operationSignal.throwIfAborted()
-      const bytes = await (options.runner ?? runRemoteGit)([...configuration, ...args], { cwd, env, signal: operationSignal, maxBuffer, timeoutMs })
+      const bytes = await (options.runner ?? runRemoteGit)([...configuration, ...args], { cwd, env, signal: operationSignal, maxBuffer, timeoutMs, ...(stdin !== undefined ? { input: stdin } : {}) })
       operationSignal.throwIfAborted()
       if (!Buffer.isBuffer(bytes) || bytes.length > maxBuffer) unsafe()
       return bytes
@@ -271,20 +315,50 @@ export async function loadRemoteCode(input: RemoteCodeInput, signal?: AbortSigna
     }
     const files: RemoteCodeResult['files'] = []
     const excludedFiles: string[] = []
-    for (const blob of eligible) {
-      const bytes = await execute(['cat-file', 'blob', blob.oid], repositoryDirectory, remoteCodeSnapshotLimits.fileBytes)
-      if (bytes.length !== blob.size) unsafe()
-      const file = { path: blob.path, content: decode(bytes) }
-      try { createCodeSnapshot([file], remoteCodeSnapshotLimits) }
-      catch { excludedFiles.push(blob.path); continue }
-      files.push(file)
+    const useBatch = options.batchBlobs ?? !options.runner
+    if (useBatch) {
+      const chunkMaxBytes = 4 * 1024 * 1024
+      const chunkMaxFiles = 500
+      let index = 0
+      while (index < eligible.length) {
+        const chunk: typeof eligible = []
+        let chunkBytes = 0
+        while (index < eligible.length && chunk.length < chunkMaxFiles) {
+          const next = eligible[index]
+          if (chunk.length > 0 && chunkBytes + next.size > chunkMaxBytes) break
+          chunk.push(next)
+          chunkBytes += next.size
+          index++
+        }
+        const stdin = Buffer.from(chunk.map(item => `${item.oid}\n`).join(''), 'ascii')
+        const maxBuffer = chunkBytes + chunk.length * 128 + 1024
+        const raw = await execute(['cat-file', '--batch'], repositoryDirectory, maxBuffer, 30000, stdin)
+        const contents = parseBatchBlobs(raw, chunk, remoteCodeSnapshotLimits.fileBytes)
+        for (let i = 0; i < chunk.length; i++) {
+          const blob = chunk[i]
+          const file = { path: blob.path, content: decode(contents[i]) }
+          try { createCodeSnapshot([file], remoteCodeSnapshotLimits) }
+          catch { excludedFiles.push(blob.path); continue }
+          files.push(file)
+        }
+      }
+    } else {
+      for (const blob of eligible) {
+        const bytes = await execute(['cat-file', 'blob', blob.oid], repositoryDirectory, remoteCodeSnapshotLimits.fileBytes)
+        if (bytes.length !== blob.size) unsafe()
+        const file = { path: blob.path, content: decode(bytes) }
+        try { createCodeSnapshot([file], remoteCodeSnapshotLimits) }
+        catch { excludedFiles.push(blob.path); continue }
+        files.push(file)
+      }
     }
     if (!files.length) throw new RemoteCodeError('指定范围内没有通过内容安全校验的代码文件，请选择其他模块目录')
     createCodeSnapshot(files, remoteCodeSnapshotLimits)
     return { ...normalized, files, commit, excluded: excluded + excludedFiles.length, ...(excludedFiles.length ? { excludedFiles } : {}) }
   } catch (error) {
     failed = true
-    if (signal?.aborted) throw new Error('\u8fdc\u7a0b\u4ee3\u7801\u83b7\u53d6\u5df2\u53d6\u6d88')
+    if (signal?.aborted) throw new RemoteCodeError('\u8fdc\u7a0b\u4ee3\u7801\u83b7\u53d6\u5df2\u53d6\u6d88')
+    if (deadline.aborted) throw new RemoteCodeError('远程 Git 操作超时，请检查网络或缩小仓库范围')
     if (error instanceof RemoteCodeError) throw error
     throw new Error('\u8fdc\u7a0b\u4ee3\u7801\u83b7\u53d6\u5931\u8d25\u6216\u8d85\u65f6\uff0c\u8bf7\u68c0\u67e5\u4ed3\u5e93\u3001\u5206\u652f\u548c\u6587\u4ef6\u5b89\u5168\u6027')
   } finally {

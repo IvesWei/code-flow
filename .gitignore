@@ -16,7 +16,7 @@ dist-ssr
 .env
 .env.*
 !.env.example
-.package-lock.json
+package-lock.json
 
 # Editor directories and files
 .vscode/*

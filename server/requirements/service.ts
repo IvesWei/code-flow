@@ -38,6 +38,7 @@ import { analysisLimits, RequirementOutputError, validateEvidence, validatePrd, 
 import { RequirementDiagnosticError, requirementDiagnostic, type RequirementFailurePhase } from './diagnostics.js'
 import { createCodeSnapshot } from './code-snapshot.js'
 import { loadRemoteCode, RemoteCodeError, remoteCodeSnapshotLimits, validateRemoteCodeInput } from './remote-code.js'
+import { CodebaseService } from '../codebase/service.js'
 import { requirementPreviewEntry, requirementPreviewOrigin } from '../../shared/requirement-preview.js'
 import { captureFingerprint, captureFingerprintMatches, scopeFingerprint, validateScopeCheckpoint } from './capture-plan.js'
 import { renderSourceReconstruction, sourceReconstructionInput } from './source-reconstruction.js'
@@ -81,6 +82,7 @@ type Upload = { name: string; buffer: Buffer }
 type PendingLogin = { jobId: string; controls: RequirementLoginControls; busy: boolean; resolve(): void; reject(error: Error): void }
 export interface RequirementServiceOptions {
   loadRemoteCode?: typeof loadRemoteCode
+  codebase?: CodebaseService
   model?: RequirementModel
   availableModels?: typeof availableModels
   validatePrototype?: typeof validatePrototypeRevision
@@ -90,11 +92,13 @@ export interface RequirementServiceOptions {
 }
 
 export class RequirementService {
+  private readonly codebase: CodebaseService
   private readonly model: RequirementModel
   private readonly active = new Map<string, { controller: AbortController; work: Promise<void>; login?: PendingLogin }>()
   private closing = false
   constructor(private readonly repository: RequirementRepository, private readonly root: string, private readonly options: RequirementServiceOptions = {}) {
-    this.model = options.model ?? new CopilotRequirementModel()
+    this.codebase = options.codebase ?? new CodebaseService(root)
+    this.model = options.model ?? new CopilotRequirementModel({ codebase: this.codebase })
   }
   async list(ownerId: number) { return this.repository.list(ownerId) }
   async detail(ownerId: number, id: string): Promise<RequirementProject> {
@@ -414,14 +418,26 @@ export class RequirementService {
     const { expectedVersion: _expectedVersion, role, ...reference } = body
     const target = roleFor(role)
     const input = remoteCodeConfig(reference)
-    const remote = await (this.options.loadRemoteCode ?? loadRemoteCode)(input, signal)
-      .catch(error => { throw new RequirementServiceError(400, error instanceof RemoteCodeError ? error.message : '仓库读取失败，请检查地址、分支、访问权限及代码范围；不会执行仓库代码') })
-    signal?.throwIfAborted()
-    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(remote.commit)) throw new RequirementServiceError(400, 'Invalid repository commit')
-    const buffer = createCodeSnapshot(remote.files, remoteCodeSnapshotLimits)
-    const metadata = Buffer.from(`Repository: ${JSON.stringify(input.repository)}\nCommit: ${remote.commit}\nBranch: ${JSON.stringify(input.branch || 'default')}\nDirectory: ${JSON.stringify(input.directory || '')}\nExcluded entries: ${remote.excluded}\n${remote.excludedFiles?.length ? `Content safety exclusions (contents not retained): ${JSON.stringify(remote.excludedFiles)}\nThis snapshot is incomplete for these files; do not infer their implementation or behavior.\n` : ''}\n`)
-    const snapshot = Buffer.concat([metadata, buffer])
-    if (snapshot.length > SOURCE_MAX_BYTES) throw new RequirementServiceError(400, '格式化代码快照超过 10 MiB，请填写更小的模块目录')
+    let commit: string
+    let snapshot: Buffer
+    if (this.options.loadRemoteCode) {
+      const remote = await this.options.loadRemoteCode(input, signal)
+        .catch(error => { throw new RequirementServiceError(400, error instanceof RemoteCodeError ? error.message : '仓库读取失败，请检查地址、分支、访问权限及代码范围；不会执行仓库代码') })
+      signal?.throwIfAborted()
+      if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(remote.commit)) throw new RequirementServiceError(400, 'Invalid repository commit')
+      const buffer = createCodeSnapshot(remote.files, remoteCodeSnapshotLimits)
+      const metadata = Buffer.from(`Repository: ${JSON.stringify(input.repository)}\nCommit: ${remote.commit}\nBranch: ${JSON.stringify(input.branch || 'default')}\nDirectory: ${JSON.stringify(input.directory || '')}\nExcluded entries: ${remote.excluded}\n${remote.excludedFiles?.length ? `Content safety exclusions (contents not retained): ${JSON.stringify(remote.excludedFiles)}\nThis snapshot is incomplete for these files; do not infer their implementation or behavior.\n` : ''}\n`)
+      snapshot = Buffer.concat([metadata, buffer])
+      if (snapshot.length > SOURCE_MAX_BYTES) throw new RequirementServiceError(400, '格式化代码快照超过 10 MiB，请填写更小的模块目录')
+      commit = remote.commit
+    } else {
+      const indexed = await this.codebase.snapshotRemoteRepository(input, signal)
+        .catch(error => { throw new RequirementServiceError(400, error instanceof RemoteCodeError ? error.message : '仓库读取失败，请检查地址、分支、访问权限及代码范围；不会执行仓库代码') })
+      signal?.throwIfAborted()
+      if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(indexed.ref.commit)) throw new RequirementServiceError(400, 'Invalid repository commit')
+      snapshot = indexed.document
+      commit = indexed.ref.commit
+    }
     const current = await this.editable(ownerId, id, body.expectedVersion)
     if (current.sources.reduce((total, source) => total + source.sizeBytes, snapshot.length) > 30 * 1024 * 1024) throw new RequirementServiceError(400, 'Source byte limit exceeded')
     const source = await storeSourceFile(this.root, ownerId, id, 'existing-project-code.md', snapshot)
@@ -431,7 +447,7 @@ export class RequirementService {
       else delete repos.fullstack
       repos[target] = input
     } else current.remoteCodeConfig = input
-    current.sources.push({ ...source, ...(target ? { repositoryRole: target } : {}), remoteCode: { ...input, commit: remote.commit } })
+    current.sources.push({ ...source, ...(target ? { repositoryRole: target } : {}), remoteCode: { ...input, commit } })
     this.invalidate(current)
     return this.save(current)
   }

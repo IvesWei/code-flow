@@ -1,7 +1,8 @@
 import type { RequirementCaptureMappingPage, RequirementProject, RequirementPrototypeCapture, RequirementQuestion, RequirementScopeBlock, RequirementScreen, RequirementSource, RequirementSourceAnchor, StructuredPrd } from '../../shared/requirements.js'
 import { requirementPreviewPath } from '../../shared/requirement-preview.js'
 import { parseCaptureDiscoveries } from './capture-discovery.js'
-import { codeSnapshotContainsExcerpt, codeSnapshotContainsPath, normalizeEvidenceReferencePath } from './code-snapshot.js'
+import { normalizeEvidenceReferencePath } from './code-snapshot.js'
+import { snapshotContainsExcerpt, snapshotHasPath, type VerifiableSnapshot } from '../codebase/verifier.js'
 import { inspectRequirementHtml, type HtmlViolation } from './html-policy.js'
 import { PrdTemplateError, readPrdSpecification, validatePrdTemplate } from '../../shared/prd-template.js'
 import { prdIssueSummary, prdRepairIssues, type PrdRepairIssue } from './prd-repair.js'
@@ -105,7 +106,7 @@ export function validateCaptureMappingPages(value: unknown, blocks: RequirementS
   })
 }
 
-export function validateSourceAnchors(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementSourceAnchor[] {
+export function validateSourceAnchors(value: unknown, sources: RequirementSource[], snapshots?: VerifiableSnapshot[]): RequirementSourceAnchor[] {
   const allowed = new Set(sources.filter(source => source.repositoryRole !== 'backend').map(source => source.id))
   return array(value, analysisLimits.sourceAnchors, 0, 'sourceAnchors 页面锚点').map(item => {
     const record = object(item, ['domain', 'sourceId', 'route', 'layout', 'menu', 'pageFile', 'position', 'summary'])
@@ -116,9 +117,9 @@ export function validateSourceAnchors(value: unknown, sources: RequirementSource
     if (snapshots) {
       const snapshot = snapshots.find(entry => entry.sourceId === sourceId)
       if (!snapshot) fail('sourceAnchor pageFile missing from code snapshot', rawPageFile)
-      if (!codeSnapshotContainsPath(snapshot.text, pageFile)) {
+      if (!snapshotHasPath(snapshot, pageFile)) {
         const normalized = normalizeEvidenceReferencePath(rawPageFile)
-        if (normalized !== rawPageFile && codeSnapshotContainsPath(snapshot.text, normalized)) pageFile = normalized
+        if (normalized !== rawPageFile && snapshotHasPath(snapshot, normalized)) pageFile = normalized
         else fail('sourceAnchor pageFile missing from code snapshot', rawPageFile)
       }
     }
@@ -161,7 +162,7 @@ export function validatePrototypeCapture(value: unknown): RequirementPrototypeCa
     ...(padding === undefined ? {} : { padding }),
   }
 }
-export function validateEvidence(value: unknown, sources: RequirementSource[], snapshots?: { sourceId: string; text: string }[]): RequirementProject['evidence'] {
+export function validateEvidence(value: unknown, sources: RequirementSource[], snapshots?: VerifiableSnapshot[]): RequirementProject['evidence'] {
   const allowed = new Map(sources.map(source => [source.id, source]))
   const result = array(value, analysisLimits.sources, 0, 'evidence 来源证据').map((item, index) => {
     const record = object(item, ['sourceId', 'summary', 'limitations', 'references'])
@@ -175,9 +176,9 @@ export function validateEvidence(value: unknown, sources: RequirementSource[], s
       if (snapshots) {
         const snapshot = snapshots.find(item => item.sourceId === sourceId)
         if (!snapshot) fail('unverified repository evidence', rawPath)
-        if (!codeSnapshotContainsExcerpt(snapshot.text, resolvedPath, quote)) {
+        if (!snapshotContainsExcerpt(snapshot, resolvedPath, quote)) {
           const normalized = normalizeEvidenceReferencePath(rawPath)
-          if (normalized !== rawPath && codeSnapshotContainsExcerpt(snapshot.text, normalized, quote)) resolvedPath = normalized
+          if (normalized !== rawPath && snapshotContainsExcerpt(snapshot, normalized, quote)) resolvedPath = normalized
           else fail('unverified repository evidence', rawPath)
         }
       }

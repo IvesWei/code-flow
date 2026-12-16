@@ -10,7 +10,7 @@ test('workspace tool schemas advertise only the arguments accepted by each handl
   try {
     const workspace = await createRequirementWorkspace(root, [], new AbortController().signal, async () => {})
     const expected: Record<string, string[]> = {
-      workspace_list: ['offset'], workspace_search: ['path', 'query', 'offset'],
+      workspace_list: ['offset'], workspace_outline: ['path', 'limit'], workspace_search: ['path', 'query', 'offset'],
       workspace_read: ['path', 'startLine', 'count', 'characterOffset'], workspace_write_notes: ['path', 'text'],
     }
     for (const tool of workspace.tools) {

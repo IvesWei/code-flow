@@ -973,7 +973,7 @@ test('analysis, PRD and design retrieve code through scoped workspace tools inst
         assert.match(options.prompt, /preserve evidenced terminology, navigation, component patterns and visual conventions/)
       })
       await new CopilotRequirementModel({ clientFactory: fake.factory, designSearch: async () => '' }).generate(stage, data, { root, recordConversation: async () => {}, token: 'fake', signal: new AbortController().signal, async onProgress() {} })
-      assert.deepEqual(fake.configs[0].availableTools, ['workspace_list', 'workspace_search', 'workspace_read', 'workspace_write_notes'])
+      assert.deepEqual(fake.configs[0].availableTools, ['workspace_list', 'workspace_outline', 'workspace_search', 'workspace_read', 'workspace_write_notes'])
       assert.match(fake.configs[0].systemMessage!.content!, /including platform-filtered existing-project code snapshots/)
       assert.equal((await fake.configs[0].onPermissionRequest!({ kind: 'shell' } as never, {} as never)).kind, 'reject')
       assert.equal((await fake.configs[0].hooks!.onPreToolUse!({ toolName: 'bash', toolArgs: {} } as never, {} as never))?.permissionDecision, 'deny')
@@ -1352,7 +1352,7 @@ test('large code stays in the workspace, while small prompts preserve provenance
       assert.deepEqual(options.attachments, [])
     })
     await new CopilotRequirementModel({ clientFactory: fake.factory }).generate('analyze', data, { root, recordConversation: async () => {}, token: 'fake', signal: new AbortController().signal, async onProgress() {} })
-    assert.deepEqual(fake.configs[0].availableTools, ['workspace_list', 'workspace_search', 'workspace_read', 'workspace_write_notes'])
+    assert.deepEqual(fake.configs[0].availableTools, ['workspace_list', 'workspace_outline', 'workspace_search', 'workspace_read', 'workspace_write_notes'])
     await assert.rejects(stat(fake.configs[0].workingDirectory!), { code: 'ENOENT' })
   } finally { await rm(root, { recursive: true, force: true }) }
 })

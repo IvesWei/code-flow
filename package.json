@@ -45,7 +45,9 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-router-dom": "^7.18.5",
-    "typescript": "~6.0.2"
+    "tree-sitter-wasms": "^0.1.13",
+    "typescript": "~6.0.2",
+    "web-tree-sitter": "^0.22.6"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",
