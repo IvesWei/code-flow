@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { RequirementRepository } from '../../shared/requirements.js'
 import type {
   UiArtboard,
@@ -20,8 +23,12 @@ import type {
   UiRefineConflictStrategy,
   UiRefinementTurn,
   UiStyle,
+  UiStyleDetectionResult,
+  UiStylePaletteHint,
   UiStyleRef,
 } from '../../shared/ui-design.js'
+import { normalizeHexColor } from '../../shared/ui-style-contrast.js'
+import { getDefaultAiGateway } from '../ai/gateway.js'
 import { defaultModel } from '../execution/models.js'
 import { jsonDigest } from '../storage/json-digest.js'
 import { CopilotUiDesignModel, type UiDesignModel } from './model.js'
@@ -40,7 +47,7 @@ import {
   type LocatedTargetRegion,
   UiDesignRegionConflictError,
 } from './region.js'
-import { readUiDesignImageFile, saveUiDesignImageFile, UiDesignConflictError } from './repository.js'
+import { detectRasterScreenshotFormat, readUiDesignImageFile, saveUiDesignImageFile, UiDesignConflictError } from './repository.js'
 import {
   assetKinds,
   collectReferencedAssets,
@@ -74,6 +81,7 @@ export interface UiDesignServiceOptions {
   model?: UiDesignModel
   requirements?: RequirementRepository
   batchConcurrency?: number
+  validateVisionModel?: (modelId: string, token: string) => Promise<string>
 }
 
 function nowIso(): string {
@@ -85,6 +93,51 @@ function requireExpectedVersion(value: unknown): number {
     throw new UiDesignServiceError(400, '缺少有效的版本号 (version)')
   }
   return value
+}
+
+const VALID_PALETTE_ROLES = new Set(['background', 'surface', 'text', 'accent', 'border'])
+
+function parsePaletteHints(raw: unknown): UiStylePaletteHint[] | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    if (raw.length > 24_000) throw new UiDesignValidationError('色板采样提示过长')
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new UiDesignValidationError('paletteHints 必须是合法 JSON 数组')
+    }
+  }
+  if (!Array.isArray(parsed)) throw new UiDesignValidationError('paletteHints 必须是数组')
+  const out: UiStylePaletteHint[] = []
+  const seen = new Set<string>()
+  for (const item of parsed.slice(0, 24)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as Record<string, unknown>
+    const hex = typeof entry.hex === 'string' ? normalizeHexColor(entry.hex) : undefined
+    if (!hex || seen.has(hex)) continue
+    seen.add(hex)
+    const ratio = typeof entry.ratio === 'number' && Number.isFinite(entry.ratio)
+      ? Math.round(Math.max(0, Math.min(1, entry.ratio)) * 1000) / 1000
+      : 0
+    const roleHint = typeof entry.roleHint === 'string' && VALID_PALETTE_ROLES.has(entry.roleHint)
+      ? entry.roleHint as UiStylePaletteHint['roleHint']
+      : undefined
+    const saturation = typeof entry.saturation === 'number' && Number.isFinite(entry.saturation)
+      ? Math.round(Math.max(0, Math.min(1, entry.saturation)) * 100) / 100
+      : undefined
+    const lightness = typeof entry.lightness === 'number' && Number.isFinite(entry.lightness)
+      ? Math.round(Math.max(0, Math.min(1, entry.lightness)) * 100) / 100
+      : undefined
+    out.push({
+      hex,
+      ratio,
+      ...(roleHint ? { roleHint } : {}),
+      ...(saturation !== undefined ? { saturation } : {}),
+      ...(lightness !== undefined ? { lightness } : {}),
+    })
+  }
+  return out.length ? out : undefined
 }
 
 function normalizeAssetRefs(raw: unknown, label: string): UiAssetRef[] {
@@ -137,6 +190,8 @@ function summarizeNodeMarkdown(node: UiDesignNode, depth: number, assetsById: Ma
 
 export class UiDesignService {
   private readonly model: UiDesignModel
+  private readonly hasCustomModel: boolean
+  private readonly validateVisionModel?: (modelId: string, token: string) => Promise<string>
   private readonly requirements?: RequirementRepository
   private readonly batchConcurrency: number
   private readonly seedLocks = new Map<number, Promise<void>>()
@@ -149,7 +204,9 @@ export class UiDesignService {
     private readonly root: string,
     options: UiDesignServiceOptions = {},
   ) {
+    this.hasCustomModel = Boolean(options.model)
     this.model = options.model ?? new CopilotUiDesignModel()
+    this.validateVisionModel = options.validateVisionModel
     this.requirements = options.requirements
     this.batchConcurrency = Math.max(1, Math.min(3, options.batchConcurrency ?? UI_DEFAULT_BATCH_CONCURRENCY))
   }
@@ -262,6 +319,109 @@ export class UiDesignService {
     }
     await this.repository.replaceStyle(updated, expectedVersion)
     return updated
+  }
+
+  async detectStyleFromImage(
+    ownerId: number,
+    fileName: string,
+    buffer: Buffer,
+    meta: {
+      modelId?: string
+      hint?: string
+      paletteHints?: unknown
+      targetStyleId?: string
+    },
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<UiStyleDetectionResult> {
+    if (!this.model.detectStyleFromImage) {
+      throw new UiDesignServiceError(503, '当前模型适配器暂不支持截图风格检测')
+    }
+
+    const format = detectRasterScreenshotFormat(buffer)
+    const hint = optionalString(meta.hint, '检测偏好说明', 400)
+    const requestedModel = optionalString(meta.modelId, '视觉模型', 120) ?? defaultModel()
+
+    let resolvedModelId = requestedModel
+    if (this.validateVisionModel) {
+      try {
+        resolvedModelId = await this.validateVisionModel(requestedModel, token)
+      } catch (error) {
+        throw new UiDesignServiceError(400, error instanceof Error ? error.message : '所选模型不支持图片检测')
+      }
+    } else if (!this.hasCustomModel && requestedModel !== 'auto') {
+      try {
+        resolvedModelId = await getDefaultAiGateway().validateModelSelection(
+          requestedModel,
+          { copilotToken: token },
+          { hasImages: true },
+        )
+      } catch (error) {
+        throw new UiDesignServiceError(400, error instanceof Error ? error.message : '所选模型不支持图片检测')
+      }
+    }
+
+    const paletteHints = parsePaletteHints(meta.paletteHints)
+    let targetStyle: {
+      id: string
+      name: string
+      description: string
+      latestVersionNumber: number
+      tokens: UiStyle['versions'][number]['tokens']
+      rules: string[]
+      forbiddenRules: string[]
+    } | undefined
+    if (meta.targetStyleId !== undefined && meta.targetStyleId.trim()) {
+      const styleId = requireId(meta.targetStyleId, 'targetStyleId')
+      const existing = await this.getStyle(ownerId, styleId)
+      const latest = existing.versions.at(-1)!
+      targetStyle = {
+        id: existing.id,
+        name: existing.name,
+        description: existing.description,
+        latestVersionNumber: existing.latestVersionNumber,
+        tokens: latest.tokens,
+        rules: latest.rules,
+        forbiddenRules: latest.forbiddenRules,
+      }
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'codeflow-ui-style-detect-'))
+    const imagePath = join(tempDir, `screenshot${format.ext}`)
+    const safeDisplayName = fileName.trim().slice(0, 120) || `screenshot${format.ext}`
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    if (signal?.aborted) controller.abort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      await writeFile(imagePath, buffer)
+      return await this.model.detectStyleFromImage(
+        {
+          resourceId: targetStyle ? `${ownerId}:${targetStyle.id}` : `${ownerId}:${randomUUID()}`,
+          revision: targetStyle ? targetStyle.latestVersionNumber + 1 : 1,
+          modelId: resolvedModelId,
+          imagePath,
+          fileName: safeDisplayName,
+          hint,
+          paletteHints,
+          targetStyle,
+        },
+        {
+          token,
+          root: this.root,
+          signal: controller.signal,
+        },
+      )
+    } catch (error) {
+      if (error instanceof UiDesignServiceError || error instanceof UiDesignValidationError) throw error
+      if (controller.signal.aborted) throw new UiDesignServiceError(499, '截图风格检测已取消')
+      const message = error instanceof Error && error.message.trim() ? error.message.trim() : '截图风格检测失败，请重试或更换支持视觉的模型'
+      throw new UiDesignServiceError(502, message)
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    }
   }
 
   async listAssets(ownerId: number): Promise<UiAsset[]> {

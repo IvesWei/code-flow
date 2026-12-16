@@ -3,13 +3,53 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { deflateSync } from 'node:zlib'
 import react from '@vitejs/plugin-react'
 import { chromium } from 'playwright-core'
 import { createServer } from 'vite'
 import type { UiAsset, UiAssetCandidate, UiDesignDocument, UiStyle } from '../../../shared/ui-design.js'
+import { evaluateStyleContrast } from '../../../shared/ui-style-contrast.js'
 import { executionEnvironment } from '../../execution/execution-environment.js'
 import { createBlankArtboard, createStarterLibrary } from '../../ui-design/presets.js'
 import { applyRefinedRegionToArtboard, locateTargetRegion } from '../../ui-design/region.js'
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]
+    for (let j = 0; j < 8; j += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const head = Buffer.alloc(8)
+  head.writeUInt32BE(data.length, 0)
+  head.write(type, 4, 4, 'ascii')
+  const crcBuf = Buffer.alloc(4)
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0)
+  return Buffer.concat([head, data, crcBuf])
+}
+
+function makeSolidPng(width: number, height: number, r: number, g: number, b: number): Buffer {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (width * 3 + 1)
+    raw[rowStart] = 0
+    for (let x = 0; x < width; x += 1) {
+      raw[rowStart + 1 + x * 3] = r
+      raw[rowStart + 1 + x * 3 + 1] = g
+      raw[rowStart + 1 + x * 3 + 2] = b
+    }
+  }
+  return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))])
+}
 
 test('UI Design Studio supports documents, expanded filters, style/asset libraries, canvas editing, AI candidate adoption and responsive widths', { timeout: 120_000 }, async () => {
   const screenshots = mkdtempSync(join(tmpdir(), 'codeflow-ui-design-browser-'))
@@ -117,8 +157,119 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
       const method = route.request().method()
       const path = url.pathname
       if (path === '/api/auth/status') return route.fulfill({ json: { configured: true, authenticated: true, login: 'designer' } })
-      if (path === '/api/copilot/models') return route.fulfill({ json: { defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] } })
+      if (path === '/api/copilot/models') {
+        return route.fulfill({
+          json: {
+            defaultModelId: 'auto',
+            models: [
+              { id: 'auto', name: 'Auto', vision: true },
+              { id: 'gpt-4.1', name: 'GPT-4.1', vision: true },
+              { id: 'deepseek-chat', name: 'DeepSeek Chat', vision: false },
+            ],
+          },
+        })
+      }
       if (path === '/api/ui-design/styles' && method === 'GET') return route.fulfill({ json: styles })
+      if (path === '/api/ui-design/styles' && method === 'POST') {
+        const body = route.request().postDataJSON() as { name: string; description: string; summary: string; rules: string[]; forbiddenRules: string[]; tokens: UiStyle['versions'][0]['tokens'] }
+        const createdStyle: UiStyle = {
+          id: `style-created-${styles.length + 1}`,
+          ownerId: 77,
+          name: body.name,
+          description: body.description,
+          status: 'active',
+          version: 1,
+          latestVersionNumber: 1,
+          versions: [{
+            versionId: `style-created-ver-${styles.length + 1}`,
+            versionNumber: 1,
+            summary: body.summary,
+            rules: body.rules,
+            forbiddenRules: body.forbiddenRules,
+            tokens: body.tokens,
+            createdAt: now,
+            fingerprint: 'b'.repeat(64),
+          }],
+          createdAt: now,
+          updatedAt: now,
+        }
+        styles = [createdStyle, ...styles]
+        return route.fulfill({ status: 201, json: createdStyle })
+      }
+      if (path === '/api/ui-design/styles/detect-from-image' && method === 'POST') {
+        const postBody = route.request().postData() ?? ''
+        const isUpdate = postBody.includes('name="targetStyleId"')
+        const detectedTokens: UiStyle['versions'][0]['tokens'] = isUpdate
+          ? {
+            ...styleA.versions[0].tokens,
+            colors: {
+              ...styleA.versions[0].tokens.colors,
+              primary: '#1d4ed8',
+              accent: '#0891b2',
+              background: '#f8fafc',
+            },
+            radius: { sm: 6, md: 10, lg: 14, pill: 999 },
+          }
+          : {
+            colors: {
+              primary: '#38bdf8',
+              secondary: '#94a3b8',
+              accent: '#a78bfa',
+              background: '#0b1220',
+              surface: '#111827',
+              surfaceSubtle: '#1e293b',
+              ink: '#475569',
+              muted: '#64748b',
+              border: '#1f2937',
+              success: '#22c55e',
+              warning: '#f59e0b',
+              danger: '#ef4444',
+            },
+            typography: {
+              fontFamily: '"Inter", "Noto Sans SC", system-ui, sans-serif',
+              headingFont: '"Inter", "Noto Sans SC", system-ui, sans-serif',
+              baseSize: 14,
+              scale: { xs: 11, sm: 12, md: 14, lg: 16, xl: 20, xxl: 26 },
+              lineHeight: 1.5,
+              headingWeight: 700,
+            },
+            spacing: { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 },
+            radius: { sm: 4, md: 8, lg: 12, pill: 999 },
+            shadow: {
+              sm: '0px 1px 3px rgba(0, 0, 0, 0.35)',
+              md: '0px 10px 24px rgba(0, 0, 0, 0.45)',
+            },
+          }
+        return route.fulfill({
+          json: {
+            draft: {
+              name: isUpdate ? styleA.name : '暗夜指挥台风格',
+              description: isUpdate ? '基于新参考图升级的企业蓝灰主题' : '从参考截图检测生成的深色高对比监控风格',
+              summary: isUpdate ? 'v2 基于参考截图更新主色与圆角' : '初始版本 v1：从参考截图自动检测',
+              rules: ['使用 1px 细腻边框区分卡片层级', '正文保持 >= 4.5:1 对比度'],
+              forbiddenRules: ['禁止低对比度暗灰文字叠在深蓝画布上'],
+              tokens: detectedTokens,
+            },
+            analysis: {
+              themeMode: isUpdate ? 'light' : 'dark',
+              density: 'compact',
+              visualTags: isUpdate ? ['浅色升级', '清晰圆角'] : ['深色工作台', '极简描边'],
+              styleNotes: isUpdate ? '整体从森林绿切换为理性企业蓝，圆角略更柔和。' : '深蓝灰基底搭配高亮度主色。',
+              tokenSources: {
+                primary: 'observed', secondary: 'observed', accent: 'observed',
+                background: 'observed', surface: 'observed', surfaceSubtle: 'observed',
+                ink: 'observed', muted: 'observed', border: 'observed',
+                success: 'inferred', warning: 'inferred', danger: 'inferred',
+              },
+              warnings: isUpdate ? [] : ['状态色未直接出现在截图中，已按暗黑体系协调推导'],
+            },
+            contrastChecks: evaluateStyleContrast(detectedTokens),
+            agentRunId: 'run-ui-detect-1',
+            model: 'gpt-4.1',
+            providerId: 'copilot',
+          },
+        })
+      }
       if (path === '/api/ui-design/assets' && method === 'GET') return route.fulfill({ json: assets })
       if (path === '/api/ui-design/asset-candidates' && method === 'GET') return route.fulfill({ json: { candidates: assetCandidates, jobs: [] } })
       if (path === '/api/ui-design/requirement-sources' && method === 'GET') return route.fulfill({ json: [] })
@@ -432,9 +583,70 @@ test('UI Design Studio supports documents, expanded filters, style/asset librari
     await docStatusTrigger.click()
     await menu.getByRole('option', { name: '进行中' }).click()
 
-    // 2. Test Style Library publishing immutable v2 & consistent select sizing
+    // 2. Test Style Library: screenshot auto-detection (create v1) + WCAG auto-fix + eyedropper + update existing style v2 with diff
     await page.getByRole('button', { name: /风格库/ }).click()
     assert.ok(await page.evaluate(() => Math.max(0, ...Array.from(document.querySelectorAll<HTMLElement>('.filter-select-trigger')).map(el => parseFloat(getComputedStyle(el).fontSize)))) <= 13, 'Style library FilterSelects must be <=13px')
+
+    // 2a. Create new style from screenshot -> local Canvas palette sampling -> AI detection -> WCAG auto-fix -> eyedropper pixel pick -> create v1
+    const rosePng = makeSolidPng(24, 24, 0xe1, 0x1d, 0x48) // #e11d48
+    await page.getByRole('button', { name: '截图提风格' }).click()
+    await page.getByRole('region', { name: '从截图自动检测风格' }).waitFor()
+    await page.locator('input[type="file"][aria-label="选择参考截图文件"]').setInputFiles({
+      name: 'rose-ref.png',
+      mimeType: 'image/png',
+      buffer: rosePng,
+    })
+    await page.getByText(/本地像素采样主色/).waitFor()
+    await page.getByRole('button', { name: '开始检测风格' }).click()
+    await page.getByText('视觉识别报告').waitFor()
+    assert.equal(await page.locator('#style-name').inputValue(), '暗夜指挥台风格')
+    await page.getByText('实测').first().waitFor()
+    await page.getByText('推导').first().waitFor()
+
+    // Verify WCAG warning renders and one-click auto-fix resolves all failures
+    const fixContrastBtn = page.getByRole('button', { name: '一键优化对比度' })
+    await fixContrastBtn.waitFor()
+    await fixContrastBtn.click()
+    await assert.doesNotReject(() => fixContrastBtn.waitFor({ state: 'detached' }))
+
+    // Verify eyedropper picks exact #e11d48 pixel from the uploaded PNG canvas
+    await page.getByRole('button', { name: '从截图吸取 主色 primary' }).click()
+    const detectorCanvas = page.locator('.ui-detector-canvas')
+    assert.equal(await detectorCanvas.getAttribute('data-eyedropper-active'), 'true')
+    await detectorCanvas.click({ position: { x: 10, y: 10 } })
+    assert.equal((await page.locator('#color-primary').inputValue()).toLowerCase(), '#e11d48')
+    await page.keyboard.press('Escape')
+    assert.equal(await detectorCanvas.getAttribute('data-eyedropper-active'), 'false')
+
+    // Verify collapsible advanced tokens expose headingFont & shadow.sm
+    await page.locator('.ui-advanced-tokens summary').click()
+    assert.equal(await page.locator('#style-shadow-sm').inputValue(), '0px 1px 3px rgba(0, 0, 0, 0.35)')
+
+    // Save newly detected style v1 into library
+    await page.getByRole('button', { name: '创建风格 v1' }).click()
+    await page.getByText('已创建风格「暗夜指挥台风格」v1').waitFor()
+
+    // 2b. Select existing style -> iterate via screenshot -> verify version Diff -> publish immutable v2
+    await page.locator('.ui-style-card').filter({ hasText: styleA.name }).click()
+    await page.getByRole('button', { name: '截图迭代' }).click()
+    await page.locator('input[type="file"][aria-label="选择参考截图文件"]').setInputFiles({
+      name: 'enterprise-v2.png',
+      mimeType: 'image/png',
+      buffer: rosePng,
+    })
+    await page.getByRole('button', { name: '开始检测风格' }).click()
+    await page.getByText(/待发布 v2 相对 v1 有 \d+ 项变更/).waitFor()
+    await page.screenshot({ path: join(screenshots, 'ui-design-style-detect-diff-1440.png') })
+
+    // Verify style library + open screenshot detector stays within bounds across 1440, 1367, 390 and 320px
+    for (const [width, height] of [[1440, 960], [1367, 768], [390, 844], [320, 760]] as const) {
+      await page.setViewportSize({ width, height })
+      const styleOverflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)
+      assert.equal(styleOverflow, false, `Style library + screenshot detector must not horizontally overflow at ${width}px`)
+      await page.screenshot({ path: join(screenshots, `ui-design-styles-detector-${width}.png`) })
+    }
+    await page.setViewportSize({ width: 1440, height: 960 })
+
     await page.getByRole('button', { name: /发布新版本 v2/ }).click()
     await page.getByText(/已发布风格.*v2/).waitFor()
 

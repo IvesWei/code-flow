@@ -389,6 +389,8 @@ export default function UiDesignWorkspace() {
         ) : view === 'styles' ? (
           <StyleLibraryPanel
             styles={styles}
+            models={models}
+            defaultModelId={defaultModelId}
             onRefresh={() => refreshAll()}
             onError={setError}
             onNotice={setNotice}

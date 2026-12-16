@@ -5,6 +5,7 @@ import type {
   UiDesignDocument,
   UiDesignJob,
   UiStyle,
+  UiStyleDetectionResult,
 } from '../../../shared/ui-design'
 import type { ModelOption } from '../../components/ModelPicker'
 import { invalidateAuth } from '../auth/auth-session'
@@ -56,6 +57,9 @@ export const uiDesignApi = {
   },
   createStyle(body: Record<string, unknown>) {
     return request<UiStyle>(`${root}/styles`, { method: 'POST', body })
+  },
+  detectStyleFromImage(form: FormData, signal?: AbortSignal) {
+    return request<UiStyleDetectionResult>(`${root}/styles/detect-from-image`, { method: 'POST', body: form, signal })
   },
   publishStyleVersion(id: string, body: Record<string, unknown>) {
     return request<UiStyle>(`${root}/styles/${id}/versions`, { method: 'POST', body })

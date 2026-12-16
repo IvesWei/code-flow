@@ -12,6 +12,7 @@ import { OpenAiCompatibleProvider, type FetchLike } from './providers/openai-com
 import { ModelRouter } from './router.js'
 import { AiStreamWaiter } from './stream-guard.js'
 import type {
+  AiAttachment,
   AiAuthContext,
   AiEvent,
   AiObservationEvent,
@@ -40,6 +41,8 @@ export interface RunStructuredSessionOptions<T> {
   modelId: string
   systemMessage: string
   initialPrompt: string
+  /** Optional file/image attachments sent on the initial structured prompt turn. */
+  attachments?: readonly AiAttachment[]
   validate: (raw: string) => T
   /** Optional format-repair prompt generator when `validate` throws a repairable error. */
   buildRepairPrompt?: (error: unknown, previousRaw: string) => string | undefined
@@ -309,16 +312,19 @@ export class AiGateway {
               signal: options.signal,
             }
 
-            const sendOne = async (prompt: string): Promise<AiTurnResult & { hadOutput: boolean }> => {
+            const sendOne = async (
+              prompt: string,
+              attachments: readonly AiAttachment[] = [],
+            ): Promise<AiTurnResult & { hadOutput: boolean }> => {
               try {
-                return await waiter.send({ prompt, attachments: [] }, options.timeout, options.onProgress, guard)
+                return await waiter.send({ prompt, attachments }, options.timeout, options.onProgress, guard)
               } catch (error) {
                 await session?.abort().catch(() => {})
                 throw error
               }
             }
 
-            const first = await sendOne(options.initialPrompt)
+            const first = await sendOne(options.initialPrompt, options.attachments ?? [])
             hadOutput = first.hadOutput
             let validated: T
             let finalUsage = first.usage

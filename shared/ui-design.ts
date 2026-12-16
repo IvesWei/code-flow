@@ -65,6 +65,57 @@ export interface UiStyleVersion {
   fingerprint: string
 }
 
+export type UiStyleThemeMode = 'light' | 'dark'
+export type UiStyleDensity = 'compact' | 'comfortable' | 'spacious'
+export type UiStyleTokenSource = 'observed' | 'inferred'
+
+export interface UiStylePaletteHint {
+  hex: string
+  ratio: number
+  roleHint?: 'background' | 'surface' | 'text' | 'accent' | 'border'
+  saturation?: number
+  lightness?: number
+}
+
+export interface UiStyleContrastCheck {
+  id: 'ink-on-background' | 'ink-on-surface' | 'muted-on-surface' | 'primary-button'
+  label: string
+  foreground: string
+  background: string
+  ratio: number
+  minimum: number
+  passed: boolean
+  suggestedColor?: string
+  targetToken?: UiColorTokenName
+}
+
+export interface UiStyleDetectionDraft {
+  name: string
+  description: string
+  summary: string
+  rules: string[]
+  forbiddenRules: string[]
+  tokens: UiStyleTokens
+}
+
+export interface UiStyleDetectionAnalysis {
+  themeMode: UiStyleThemeMode
+  density: UiStyleDensity
+  visualTags: string[]
+  styleNotes: string
+  tokenSources: Record<UiColorTokenName, UiStyleTokenSource>
+  warnings: string[]
+}
+
+export interface UiStyleDetectionResult {
+  draft: UiStyleDetectionDraft
+  analysis: UiStyleDetectionAnalysis
+  contrastChecks: UiStyleContrastCheck[]
+  agentRunId: string
+  model: string
+  providerId: string
+}
+
 export interface UiStyle {
   id: string
   ownerId: number

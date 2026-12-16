@@ -49,6 +49,10 @@ export function registerUiDesignRoutes(
     storage: multer.memoryStorage(),
     limits: { fileSize: UI_IMAGE_MAX_BYTES, files: 1, fields: 8, parts: 9, fieldSize: 4096 },
   }).single('file')
+  const screenshotUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: UI_IMAGE_MAX_BYTES, files: 1, fields: 6, parts: 7, fieldSize: 32 * 1024 },
+  }).single('file')
 
   type User = { ownerId: number; token: string }
   const route = (
@@ -80,6 +84,32 @@ export function registerUiDesignRoutes(
   // Styles
   route('get', '/styles', async (_request, response, user) => response.json(await service!.listStyles(user.ownerId)))
   route('post', '/styles', async (request, response, user) => response.status(201).json(await service!.createStyle(user.ownerId, request.body)))
+  route('post', '/styles/detect-from-image', async (request, response, user) => {
+    await new Promise<void>((resolve, reject) => screenshotUpload(request, response, error => error ? reject(error) : resolve()))
+    const file = request.file
+    if (!file) throw new UiDesignValidationError('请上传或粘贴一张参考截图（PNG/JPG/WebP）')
+    const controller = new AbortController()
+    const onClose = () => { if (!response.writableEnded) controller.abort() }
+    response.on('close', onClose)
+    try {
+      const detected = await service!.detectStyleFromImage(
+        user.ownerId,
+        uploadName(file.originalname),
+        file.buffer,
+        {
+          modelId: typeof request.body?.modelId === 'string' ? request.body.modelId : undefined,
+          hint: typeof request.body?.hint === 'string' ? request.body.hint : undefined,
+          paletteHints: typeof request.body?.paletteHints === 'string' ? request.body.paletteHints : undefined,
+          targetStyleId: typeof request.body?.targetStyleId === 'string' ? request.body.targetStyleId : undefined,
+        },
+        user.token,
+        controller.signal,
+      )
+      return response.json(detected)
+    } finally {
+      response.off('close', onClose)
+    }
+  })
   route('get', '/styles/:id', async (request, response, user) => response.json(await service!.getStyle(user.ownerId, request.params.id)))
   route('post', '/styles/:id/versions', async (request, response, user) => response.json(await service!.publishStyleVersion(user.ownerId, request.params.id, request.body)))
   route('patch', '/styles/:id/status', async (request, response, user) => response.json(await service!.setStyleStatus(user.ownerId, request.params.id, request.body)))

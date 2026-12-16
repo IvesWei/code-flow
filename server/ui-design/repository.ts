@@ -393,6 +393,21 @@ export async function createUiDesignRepository(
   return repository
 }
 
+export function detectRasterScreenshotFormat(buffer: Buffer): { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; ext: '.png' | '.jpg' | '.webp' } {
+  if (!buffer.length) throw new UiDesignValidationError('请上传非空的截图文件')
+  if (buffer.length > UI_IMAGE_MAX_BYTES) throw new UiDesignValidationError('截图文件不能超过 4 MB')
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return { mimeType: 'image/png', ext: '.png' }
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: '.jpg' }
+  }
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { mimeType: 'image/webp', ext: '.webp' }
+  }
+  throw new UiDesignValidationError('风格检测仅支持 PNG、JPG 或 WebP 格式的截图')
+}
+
 function detectImageMime(buffer: Buffer): { mimeType: UiAssetImageFile['mimeType']; sanitized?: Buffer } {
   if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
     return { mimeType: 'image/png' }

@@ -393,3 +393,78 @@ test('AiGateway.createBridgeClient adapts OpenAiCompatibleProvider to Copilot-sh
     await client.stop()
   }
 })
+
+test('AiGateway.runStructuredSession forwards vision attachments on initial turn and routes with requiresVision', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codeflow-ai-structured-vision-'))
+  try {
+    const imgPath = join(root, 'ref.png')
+    await writeFile(imgPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
+
+    const receivedBodies: Array<Record<string, unknown>> = []
+    let callIdx = 0
+    const mockFetch: FetchLike = async (_url, init) => {
+      receivedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      callIdx += 1
+      const content = callIdx === 1 ? 'not json yet' : JSON.stringify({ theme: 'dark', primary: '#38bdf8' })
+      return sseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ])
+    }
+
+    const provider = new OpenAiCompatibleProvider(
+      {
+        id: 'openai',
+        label: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-vision-test',
+        models: [
+          { id: 'text-only', name: 'Text Only', vision: false, tools: true },
+          { id: 'gpt-4.1', name: 'GPT-4.1', vision: true, tools: true },
+        ],
+      },
+      { fetchImpl: mockFetch },
+    )
+
+    const gateway = new AiGateway({
+      config: { defaultModel: 'auto', copilotEnabled: false, providers: [], routeRules: [] },
+      providers: [provider],
+    })
+
+    const result = await gateway.runStructuredSession({
+      role: 'ui-design',
+      resource: 'ui-design:detect-style:test',
+      revision: 1,
+      capability: 'ui-design.detect-style',
+      modelId: 'auto',
+      systemMessage: 'Return JSON only.',
+      initialPrompt: 'Extract style from screenshot.',
+      requiresVision: true,
+      attachments: [{ type: 'file', path: imgPath, displayName: 'ref.png' }],
+      validate: raw => JSON.parse(raw) as { theme: string; primary: string },
+      buildRepairPrompt: () => 'Return valid JSON now.',
+      auth: {},
+      signal: new AbortController().signal,
+      root,
+      sessionsSubdir: 'ui-design',
+      timeout: modelTimeouts(15_000),
+    })
+
+    assert.equal(result.model, 'gpt-4.1')
+    assert.deepEqual(result.value, { theme: 'dark', primary: '#38bdf8' })
+    assert.equal(receivedBodies.length, 2)
+    const firstMessages = receivedBodies[0].messages as Array<{ role: string; content: unknown }>
+    const firstUser = firstMessages.find(m => m.role === 'user')!
+    assert.ok(Array.isArray(firstUser.content))
+    assert.ok((firstUser.content as Array<{ type: string; image_url?: { url: string } }>).some(
+      part => part.type === 'image_url' && part.image_url?.url.startsWith('data:image/png;base64,'),
+    ))
+    // Repair turn does not resend the attachment a second time
+    const secondMessages = receivedBodies[1].messages as Array<{ role: string; content: unknown }>
+    const lastUser = secondMessages[secondMessages.length - 1]
+    assert.equal(typeof lastUser.content, 'string')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

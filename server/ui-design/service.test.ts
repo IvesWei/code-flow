@@ -1,11 +1,25 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { CopilotSession, SessionConfig, SessionEvent } from '@github/copilot-sdk'
-import type { UiArtboard } from '../../shared/ui-design.js'
-import { CopilotUiDesignModel, type UiAssetGenerationInput, type UiDesignGenerationInput, type UiDesignModel } from './model.js'
+import type { UiArtboard, UiStyleDetectionResult } from '../../shared/ui-design.js'
+import {
+  autoFixStyleContrast,
+  diffStyleVersionDraft,
+  evaluateStyleContrast,
+  pickReadableForeground,
+} from '../../shared/ui-style-contrast.js'
+import {
+  CopilotUiDesignModel,
+  normalizeShadowCss,
+  parseStyleDetectionResponse,
+  type UiAssetGenerationInput,
+  type UiDesignGenerationInput,
+  type UiDesignModel,
+  type UiStyleDetectionInput,
+} from './model.js'
 import { createStarterLibrary } from './presets.js'
 import { createUiDesignRepository, JsonUiDesignRepository, UiDesignConflictError } from './repository.js'
 import { UiDesignService, UiDesignServiceError } from './service.js'
@@ -352,6 +366,205 @@ test('CopilotUiDesignModel enforces zero-tool ui-design role, repairs invalid fi
       }, { token: 'tok', root, signal: new AbortController().signal }),
       /未完整使用必用资产/,
     )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('screenshot style detection normalizes shadows/fonts, evaluates & fixes WCAG contrast, computes diffs, and cleans up temp images', async () => {
+  const samplePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64',
+  )
+
+  // 1. Shadow normalizer converts CSS4 rgb slash notation & unitless zeros into strict validation format
+  assert.equal(normalizeShadowCss('0 2px 8px rgb(15 23 42 / 0.12)', 'none'), '0px 2px 8px rgba(15, 23, 42, 0.12)')
+  assert.equal(normalizeShadowCss('0 1px 2px rgb(0 0 0 / 8%)', 'none'), '0px 1px 2px rgba(0, 0, 0, 0.08)')
+  assert.equal(normalizeShadowCss('none', '0px 1px 2px rgba(0, 0, 0, 0.08)'), 'none')
+
+  // 2. Response parser normalizes short hex, font stack, headingWeight, and evaluates contrast
+  const rawDetectionJson = JSON.stringify({
+    draft: {
+      name: '暗夜霓虹工作台',
+      description: '适用于高信息密度监控与分析后台',
+      summary: '初始版本 v1：从暗黑工作台截图检测',
+      rules: ['使用 1px 低对比度边框替代厚重投影', '深色画布上主按钮使用高亮度青色'],
+      forbiddenRules: ['禁止纯黑底配低对比度深灰正文'],
+      tokens: {
+        colors: {
+          primary: '#38bdf8',
+          secondary: '#94a3b8',
+          accent: '#a78bfa',
+          background: '#0b1220',
+          surface: '#111827',
+          surfaceSubtle: '#1e293b',
+          ink: '#475569', // intentionally low contrast against #111827 to verify WCAG check + auto-fix
+          muted: '#334155',
+          border: '#1f2937',
+          success: '#22c55e',
+          warning: '#f59e0b',
+          danger: '#ef4444',
+        },
+        typography: {
+          fontFamily: '"Inter", "Noto Sans SC", sans-serif;',
+          headingFont: '"Inter", sans-serif',
+          baseSize: 14,
+          scale: { xs: 11, sm: 12, md: 14, lg: 16, xl: 20, xxl: 26 },
+          lineHeight: 1.5,
+          headingWeight: 800,
+        },
+        spacing: { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 },
+        radius: { sm: 4, md: 8, lg: 12, pill: 999 },
+        shadow: {
+          sm: '0 1px 3px rgb(0 0 0 / 0.35)',
+          md: '0 10px 24px rgb(0 0 0 / 0.45)',
+        },
+      },
+    },
+    analysis: {
+      themeMode: 'dark',
+      density: 'compact',
+      visualTags: ['深色工作台', '极简描边'],
+      styleNotes: '低亮度冷蓝灰画布配青色主操作。',
+      tokenSources: {
+        primary: 'observed', secondary: 'observed', accent: 'inferred',
+        background: 'observed', surface: 'observed', surfaceSubtle: 'observed',
+        ink: 'observed', muted: 'observed', border: 'observed',
+        success: 'inferred', warning: 'inferred', danger: 'inferred',
+      },
+      warnings: ['状态色未出现在截图中，已按暗色体系推导补全'],
+    },
+  })
+
+  const parsed = parseStyleDetectionResponse(rawDetectionJson)
+  assert.equal(parsed.draft.tokens.typography.headingWeight, 700)
+  assert.equal(parsed.draft.tokens.shadow.sm, '0px 1px 3px rgba(0, 0, 0, 0.35)')
+  assert.equal(parsed.analysis.themeMode, 'dark')
+  assert.equal(parsed.analysis.tokenSources.warning, 'inferred')
+  assert.equal(pickReadableForeground('#38bdf8'), '#0f172a')
+  assert.equal(parsed.contrastChecks.some(c => !c.passed), true)
+
+  const fixedTokens = autoFixStyleContrast(parsed.draft.tokens)
+  const afterFix = evaluateStyleContrast(fixedTokens)
+  assert.equal(afterFix.every(c => c.passed), true)
+
+  // 3. Version diff detects color, scalar and rule changes
+  const starter = createStarterLibrary(404)
+  const baseVersion = starter.styles[0].versions[0]
+  const diff = diffStyleVersionDraft(
+    { tokens: baseVersion.tokens, rules: baseVersion.rules, forbiddenRules: baseVersion.forbiddenRules },
+    { tokens: fixedTokens, rules: parsed.draft.rules, forbiddenRules: parsed.draft.forbiddenRules },
+  )
+  assert.ok(diff.colors.length >= 6)
+  assert.ok(diff.rules.added.length >= 2)
+  assert.ok(diff.totalChanges > diff.colors.length)
+
+  // 4. UiDesignService.detectStyleFromImage validates format, rejects non-vision model, passes targetStyle, cleans up temp file, and does NOT mutate styles
+  const root = await mkdtemp(join(tmpdir(), 'codeflow-ui-design-detect-'))
+  try {
+    const repo = await createUiDesignRepository('json', root)
+    let seenInput: UiStyleDetectionInput | undefined
+    const mockModel: UiDesignModel = {
+      async generateDesign() { throw new Error('unused') },
+      async generateAssets() { throw new Error('unused') },
+      async detectStyleFromImage(input): Promise<UiStyleDetectionResult> {
+        seenInput = input
+        // Verify temp file exists while model runs
+        await access(input.imagePath)
+        return {
+          ...parsed,
+          agentRunId: 'run-detect-1',
+          model: input.modelId,
+          providerId: 'copilot',
+        }
+      },
+    }
+    const service = new UiDesignService(repo, root, {
+      model: mockModel,
+      validateVisionModel: async modelId => {
+        if (modelId === 'deepseek-chat') throw new Error('所选模型不支持设计截图，请选择支持图片的模型')
+        return modelId
+      },
+    })
+
+    const initialStyles = await service.listStyles(404)
+    const target = initialStyles[0]
+
+    // Reject SVG / non-raster upload
+    await assert.rejects(
+      service.detectStyleFromImage(404, 'bad.svg', Buffer.from('<svg></svg>'), {}, 'tok'),
+      /PNG、JPG 或 WebP/,
+    )
+
+    // Reject non-vision model
+    await assert.rejects(
+      service.detectStyleFromImage(404, 'ref.png', samplePng, { modelId: 'deepseek-chat' }, 'tok'),
+      /不支持设计截图/,
+    )
+
+    // Successful detection targeting an existing style
+    const detected = await service.detectStyleFromImage(
+      404,
+      'dark-ui.png',
+      samplePng,
+      {
+        modelId: 'gpt-4.1',
+        hint: '保留紧凑后台风',
+        paletteHints: JSON.stringify([{ hex: '#0b1220', ratio: 0.6, roleHint: 'background' }]),
+        targetStyleId: target.id,
+      },
+      'tok',
+    )
+    assert.equal(detected.draft.name, '暗夜霓虹工作台')
+    assert.equal(seenInput?.targetStyle?.id, target.id)
+    assert.equal(seenInput?.paletteHints?.[0]?.hex, '#0b1220')
+
+    // Temp screenshot must be cleaned up immediately after detection
+    await assert.rejects(access(seenInput!.imagePath))
+
+    // Stored styles must remain completely untouched until human saves/publishes
+    const afterStyles = await service.listStyles(404)
+    assert.equal(afterStyles.length, initialStyles.length)
+    assert.equal(afterStyles[0].latestVersionNumber, 1)
+
+    // 5. CopilotUiDesignModel.detectStyleFromImage attaches screenshot file on turn 1 and repairs invalid JSON on turn 2
+    const seenAttachments: Array<unknown> = []
+    const model = new CopilotUiDesignModel({
+      clientFactory: () => ({
+        async createSession() {
+          let handler: ((event: SessionEvent) => void) | undefined
+          let turn = 0
+          return {
+            on(cb: (event: SessionEvent) => void) { handler = cb; return () => { handler = undefined } },
+            async send(opts: { prompt: string; attachments?: unknown[] }) {
+              seenAttachments.push(opts.attachments ?? [])
+              const content = turn++ === 0 ? 'broken json' : rawDetectionJson
+              queueMicrotask(() => {
+                handler?.({ type: 'assistant.message', data: { content } } as SessionEvent)
+                handler?.({ type: 'session.idle', data: {} } as SessionEvent)
+              })
+              return 'receipt'
+            },
+            async abort() {},
+            async disconnect() {},
+          } as unknown as CopilotSession
+        },
+        async stop() {},
+      }),
+    })
+    const localShot = join(root, 'shot.png')
+    await writeFile(localShot, samplePng)
+    const modelOut = await model.detectStyleFromImage({
+      resourceId: '404:new',
+      revision: 1,
+      modelId: 'auto',
+      imagePath: localShot,
+      fileName: 'shot.png',
+    }, { token: 'tok', root, signal: new AbortController().signal })
+    assert.equal(modelOut.draft.name, '暗夜霓虹工作台')
+    assert.equal((seenAttachments[0] as Array<{ path: string }>).length, 1)
+    assert.equal((seenAttachments[0] as Array<{ path: string }>)[0].path, localShot)
+    assert.equal((seenAttachments[1] as Array<unknown>).length, 0)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
