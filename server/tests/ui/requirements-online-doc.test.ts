@@ -318,7 +318,8 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await layoutSwitch.getByRole('button', { name: '文档+设计对照', exact: true }).click()
     await expect(page.getByRole('region', { name: '设计评审' })).toBeVisible()
 
-    // Step 1 check: Business Review renders deterministic readable view even when businessReview checklist is absent
+    // Step 1 check: Business Review renders deterministic readable view even when businessReview checklist is absent,
+    // and clicking「在线编辑」keeps Business edition active (never forces switching to 开发规格版)
     await page.getByRole('radio', { name: '业务评审版', exact: true }).click()
     const businessDoc = page.getByRole('article', { name: '业务评审版正文' })
     await expect(businessDoc).toBeVisible()
@@ -330,8 +331,20 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await expect(businessDoc).toContainText('新建订单')
     await expect(businessDoc).not.toContainText('FR-01')
     await expect(businessDoc).not.toContainText('验收标准：')
+    await page.getByRole('button', { name: '在线编辑', exact: true }).click()
+    await expect(page.getByRole('radio', { name: '业务评审版', exact: true })).toBeChecked()
+    await expect(page.locator('.prd-rt-density-host')).toHaveAttribute('data-prd-edition', 'business')
+    await expect(richCanvas).toBeVisible()
+    await expect(richCanvas.locator('table[data-spec-kind="criteria"]').first()).toBeHidden()
+    await page.getByRole('button', { name: '完成编辑', exact: true }).click()
+    await expect(businessDoc).toBeVisible()
+
+    // Switch to Development edition: live editable immediately with NO redundant「在线编辑」or permanent save button
     await page.getByRole('radio', { name: '开发规格版', exact: true }).click()
     await expect(richCanvas).toBeVisible()
+    await expect(page.getByRole('button', { name: '在线编辑', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '保存在线文档' })).toHaveCount(0)
+    await expect(page.getByText(/自动保存已开启|已自动保存/)).toBeVisible()
 
     // Phase B: In-place information density switch (简洁视图 <-> 完整规格) preserves same editor without remounting
     const densitySwitch = page.getByRole('group', { name: '信息密度切换' })
@@ -367,8 +380,8 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await page.getByRole('button', { name: '同步至 v2' }).first().click()
     await expect(page.getByText('快照 v2').first()).toBeVisible()
 
-    // Enter full-width DingTalk online document mode, use formatting toolbar + slash command + direct typing + save
-    await page.getByRole('button', { name: '在线编辑', exact: true }).click()
+    // Enter full-width focused document mode via toolbar maximize button, use slash command + direct typing + immediate save
+    await page.getByRole('button', { name: '全宽专注文档', exact: true }).click()
     await expect(page.getByRole('toolbar', { name: '在线文档格式工具栏' })).toBeVisible()
     await page.getByRole('button', { name: '插入', exact: true }).click()
     const slashMenu = page.getByRole('listbox', { name: '插入文档块命令菜单' })
@@ -380,7 +393,7 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     await expect(tableToolbar).toBeVisible()
     assert.equal(await tableToolbar.evaluate(el => window.getComputedStyle(el).position), 'absolute', 'Table toolbar must float without shifting page flow')
 
-    // Type directly into rich text canvas & save via PATCH /rich-doc
+    // Type directly into rich text canvas -> immediate save button appears while dirty -> saves via PATCH /rich-doc
     await richCanvas.locator('h1').click()
     await page.keyboard.type('（已校对）')
     await page.getByRole('button', { name: '保存在线文档' }).click()

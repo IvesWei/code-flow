@@ -1870,7 +1870,6 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                           canOrganize: !historical && Boolean(currentPrd) && unresolved.length === 0,
                           busy: disabled || !currentPrd || !!unresolved.length,
                           onOrganizeBusinessReview: () => job('business-review'),
-                          onSwitchToDevelopment: () => setEdition('development'),
                         } : undefined}
                         onSave={async (prd: StructuredPrd, saveMode: 'in-place' | 'new-revision' = 'new-revision') => {
                           await action(signal => mutate('/prd', saveMode === 'in-place' ? { prd, editMode: 'in-place' } : { prd }, signal, 'PATCH'), 'save-prd')

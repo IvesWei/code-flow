@@ -129,7 +129,6 @@ export function PrdReview({
     canOrganize?: boolean
     busy?: boolean
     onOrganizeBusinessReview?: () => void
-    onSwitchToDevelopment?: () => void
   }
 }) {
   const [editMode, setEditMode] = React.useState<'none' | 'online' | 'json'>('none')
@@ -498,7 +497,6 @@ export function PrdReview({
   function finish() { setEditMode('none'); onEditing(false); setError('') }
   function toggleWideOnlineDoc(nextWide: boolean) {
     if (nextWide) {
-      if (prd.templateVersion === 2 && edition === 'business') onEditionChange?.('development')
       setEditMode('online')
       onEditing(true)
     } else {
@@ -531,7 +529,6 @@ export function PrdReview({
                   name={editionId}
                   checked={edition === value}
                   onChange={() => {
-                    if (value === 'business' && editMode === 'online') finish()
                     changeEdition(value)
                   }}
                 />
@@ -540,7 +537,7 @@ export function PrdReview({
             ))}
           </fieldset>
         )}
-        {!business && prd.templateVersion === 2 && editMode !== 'json' && (
+        {edition !== 'business' && prd.templateVersion === 2 && editMode !== 'json' && (
           <div className="prd-density-switch" role="group" aria-label="信息密度切换">
             <button
               type="button"
@@ -560,15 +557,26 @@ export function PrdReview({
         )}
         {!readOnly && editMode !== 'json' && (
           <div className="prd-edit-triggers">
-            <button
-              type="button"
-              className="requirements-primary-action"
-              disabled={busy}
-              onClick={() => toggleWideOnlineDoc(editMode !== 'online')}
-            >
-              <FileEdit size={15} />
-              {editMode === 'online' ? '退出全宽编辑' : '在线编辑'}
-            </button>
+            {business && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => toggleWideOnlineDoc(true)}
+              >
+                <FileEdit size={15} />
+                在线编辑
+              </button>
+            )}
+            {!business && editMode === 'online' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => toggleWideOnlineDoc(false)}
+              >
+                <Check size={15} />
+                {edition === 'business' ? '完成编辑' : '退出全宽编辑'}
+              </button>
+            )}
             <div className="prd-doc-more-wrap" ref={docMoreRef}>
               <button
                 type="button"
@@ -647,7 +655,11 @@ export function PrdReview({
         activeNote={activeNote}
         onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }}
         renderRequirementExtras={renderRequirementExtras}
-        businessActions={businessActions}
+        businessActions={businessActions ? {
+          ...businessActions,
+          canEdit: !readOnly,
+          onEnterOnlineEdit: () => toggleWideOnlineDoc(true),
+        } : undefined}
       />
     ) : isSsr ? (
       prd.templateVersion === 2 ? (
@@ -689,6 +701,7 @@ export function PrdReview({
           readOnly={readOnly}
           busy={busy}
           focusedWide={editMode === 'online'}
+          edition={edition}
           density={density}
           reviewMode={reviewMode}
           selectedId={selectedId}

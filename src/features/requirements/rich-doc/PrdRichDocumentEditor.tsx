@@ -22,6 +22,7 @@ import type {
   RequirementUiDesignPreviewItem,
   StructuredPrd,
 } from '../../../../shared/requirements'
+import type { PrdEdition } from '../../../../shared/prd-template'
 import { buildRequirementSectionNodes, prdToRichDoc } from '../../../../shared/prd-rich-doc'
 import type { BaseRichDocExtensionOptions } from '../../../components/rich-doc/base-extensions'
 import { RichDocumentEditor } from '../../../components/rich-doc/RichDocumentEditor'
@@ -44,6 +45,7 @@ interface PrdRichDocumentEditorProps {
   readOnly: boolean
   busy: boolean
   focusedWide: boolean
+  edition?: PrdEdition
   density?: 'full' | 'compact'
   reviewMode?: boolean
   selectedId: string
@@ -136,6 +138,64 @@ function makeSpecTableJson(kind: 'fields' | 'transitions' | 'rules' | 'exception
   ]
 }
 
+function isEmptyFieldsTable(node: PrdRichDocument['content'][number] | undefined): boolean {
+  if (!node || node.type !== 'table' || node.attrs?.specKind !== 'fields') return false
+  return (node.content?.length ?? 0) <= 1
+}
+
+function normalizeLegacyRichDoc(doc: PrdRichDocument): PrdRichDocument {
+  const cleanChildren = (nodes: PrdRichDocument['content']): PrdRichDocument['content'] => {
+    const out: PrdRichDocument['content'] = []
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]
+      if (node.type === 'paragraph' && node.attrs?.specKind === 'fields' && isEmptyFieldsTable(nodes[i + 1])) {
+        i += 1
+        continue
+      }
+      if (isEmptyFieldsTable(node)) continue
+      out.push(cleanNode(node))
+    }
+    return out
+  }
+  const cleanNode = (node: PrdRichDocument['content'][number]): PrdRichDocument['content'][number] => {
+    if (node.type === 'heading' && node.content?.length) {
+      const level = Number(node.attrs?.level)
+      const fullText = node.content.map(c => (c.type === 'text' && c.text ? c.text : '')).join('')
+      if (level === 2) {
+        const match = /^\s*(?:(MOD-\d+)\s+)?模块[：:]\s*(.+)$/u.exec(fullText)
+        if (match) {
+          return {
+            ...node,
+            attrs: {
+              ...(node.attrs ?? {}),
+              ...(match[1] && !node.attrs?.moduleCode ? { moduleCode: match[1] } : {}),
+            },
+            content: [{ type: 'text', text: match[2].trim() }],
+          }
+        }
+      }
+      if (level === 3) {
+        const match = /^\s*(?:(FR-\d+)\s+)?功能名称[：:]\s*(.+)$/u.exec(fullText)
+        if (match) {
+          return {
+            ...node,
+            attrs: {
+              ...(node.attrs ?? {}),
+              ...(match[1] && !node.attrs?.featureCode ? { featureCode: match[1] } : {}),
+            },
+            content: [{ type: 'text', text: match[2].trim() }],
+          }
+        }
+      }
+    }
+    if (node.content?.length) {
+      return { ...node, content: cleanChildren(node.content) }
+    }
+    return node
+  }
+  return { ...doc, content: cleanChildren(doc.content) }
+}
+
 export function PrdRichDocumentEditor({
   prd,
   revision,
@@ -143,6 +203,7 @@ export function PrdRichDocumentEditor({
   readOnly,
   busy,
   focusedWide,
+  edition = 'development',
   density = 'full',
   reviewMode = false,
   selectedId,
@@ -170,7 +231,7 @@ export function PrdRichDocumentEditor({
   const [aligning, setAligning] = React.useState(false)
 
   const initialDoc = React.useMemo<PrdRichDocument>(
-    () => revision?.richDoc ?? prdToRichDoc(prd, { revision, projectId }),
+    () => (revision?.richDoc ? normalizeLegacyRichDoc(revision.richDoc) : prdToRichDoc(prd, { revision, projectId })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [revision?.id, revision?.richDoc, prd],
   )
@@ -321,7 +382,7 @@ export function PrdRichDocumentEditor({
   return (
     <UiEmbedContext.Provider value={uiEmbedCtx}>
       <PrdSectionContext.Provider value={sectionCtx}>
-        <div className="prd-rt-density-host" data-prd-density={density}>
+        <div className="prd-rt-density-host" data-prd-density={density} data-prd-edition={edition}>
           <RichDocumentEditor
         initialDoc={initialDoc}
         syncKey={syncKey}

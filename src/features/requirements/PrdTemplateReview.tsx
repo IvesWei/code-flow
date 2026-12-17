@@ -39,9 +39,10 @@ export function PrdTemplateReview({
   renderRequirementExtras?(requirement: PrdRequirement): React.ReactNode
   businessActions?: {
     canOrganize?: boolean
+    canEdit?: boolean
     busy?: boolean
     onOrganizeBusinessReview?: () => void
-    onSwitchToDevelopment?: () => void
+    onEnterOnlineEdit?: () => void
   }
 }) {
   if (edition === 'business' && revision && revision.businessReview?.revisionId === revision.id) {
@@ -85,10 +86,10 @@ export function PrdTemplateReview({
                     <span>整理业务变更</span>
                   </button>
                 )}
-                {businessActions.onSwitchToDevelopment && (
-                  <button type="button" className="requirements-primary-action" onClick={businessActions.onSwitchToDevelopment}>
+                {businessActions.canEdit && businessActions.onEnterOnlineEdit && (
+                  <button type="button" disabled={businessActions.busy} onClick={businessActions.onEnterOnlineEdit}>
                     <FileText size={13} aria-hidden="true" />
-                    <span>进入在线编辑</span>
+                    <span>在线编辑业务版</span>
                   </button>
                 )}
               </div>

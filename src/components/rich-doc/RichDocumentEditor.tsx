@@ -223,6 +223,12 @@ export function RichDocumentEditor({
   const paperRef = React.useRef<HTMLDivElement>(null)
   const toolbarRef = React.useRef<HTMLElement>(null)
   const autosaveTimerRef = React.useRef<number | null>(null)
+  const dirtyRef = React.useRef(false)
+  dirtyRef.current = dirty
+  const onSaveRef = React.useRef(onSave)
+  onSaveRef.current = onSave
+  const readOnlyRef = React.useRef(readOnly)
+  readOnlyRef.current = readOnly
   const lastExternalSigRef = React.useRef('')
   const slashStateRef = React.useRef(slashState)
   slashStateRef.current = slashState
@@ -475,7 +481,7 @@ export function RichDocumentEditor({
     if (!dirty || readOnly || busy || !onSave) return
     autosaveTimerRef.current = window.setTimeout(() => {
       void triggerSave('in-place', true)
-    }, 2800)
+    }, 1500)
     return () => {
       if (autosaveTimerRef.current) {
         window.clearTimeout(autosaveTimerRef.current)
@@ -483,6 +489,13 @@ export function RichDocumentEditor({
       }
     }
   }, [dirty, readOnly, busy, onSave, triggerSave])
+
+  React.useEffect(() => () => {
+    if (dirtyRef.current && !readOnlyRef.current && editor && onSaveRef.current) {
+      dirtyRef.current = false
+      void onSaveRef.current(editor.getJSON() as RichDocument, 'in-place', { silent: true }).catch(() => {})
+    }
+  }, [editor])
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -873,28 +886,30 @@ export function RichDocumentEditor({
             {!readOnly && (
               <span className={`prd-rt-save-pill is-${saveState}`} role="status">
                 {saveState === 'saving' ? (
-                  <><Loader2 size={12} className="requirements-spinner" aria-hidden="true" /> 保存中…</>
+                  <><Loader2 size={12} className="requirements-spinner" aria-hidden="true" /> 正在自动保存…</>
                 ) : saveState === 'error' ? (
-                  <><AlertTriangle size={12} aria-hidden="true" /> 保存失败</>
+                  <><AlertTriangle size={12} aria-hidden="true" /> 自动保存失败</>
                 ) : dirty ? (
-                  '未保存'
+                  '待自动保存…'
                 ) : lastSavedAt ? (
-                  <><CheckCircle2 size={12} aria-hidden="true" /> 已保存 {lastSavedAt}</>
+                  <><CheckCircle2 size={12} aria-hidden="true" /> 已自动保存 {lastSavedAt}</>
                 ) : (
-                  <><CheckCircle2 size={12} aria-hidden="true" /> 点击即写</>
+                  <><CheckCircle2 size={12} aria-hidden="true" /> 自动保存已开启</>
                 )}
               </span>
             )}
 
-            {!readOnly && onSave && (
+            {!readOnly && onSave && (dirty || saveState === 'error') && (
               <button
                 type="button"
-                className="requirements-primary-action prd-rt-primary-btn"
+                className="prd-rt-action-btn"
+                aria-label={saveLabel}
+                title="已开启实时自动保存，可点击或按 Ctrl+S 立即保存"
                 disabled={busy || saveState === 'saving'}
                 onClick={() => void triggerSave('in-place', false)}
               >
                 <Save size={13} aria-hidden="true" />
-                <span>{saveLabel}</span>
+                <span>{saveState === 'error' ? '重试保存' : '立即保存'}</span>
               </button>
             )}
 
@@ -905,7 +920,7 @@ export function RichDocumentEditor({
                   className="prd-rt-tool-btn"
                   aria-label="更多文档操作"
                   aria-expanded={colorMenu === 'doc-more'}
-                  title="另存新修订与导出文档"
+                  title="手动保存、另存新修订与导出文档"
                   onClick={() => setColorMenu(prev => prev === 'doc-more' ? null : 'doc-more')}
                 >
                   <MoreHorizontal size={15} aria-hidden="true" />
@@ -913,16 +928,28 @@ export function RichDocumentEditor({
                 {colorMenu === 'doc-more' && (
                   <div className="prd-rt-color-popover prd-rt-export-menu" role="menu" aria-label="文档版本与导出操作">
                     {!readOnly && onSave && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="prd-rt-swatch-btn"
-                        disabled={busy || saveState === 'saving'}
-                        onClick={() => { setColorMenu(null); void triggerSave('new-revision', false) }}
-                      >
-                        <FilePlus2 size={13} aria-hidden="true" />
-                        <span>{saveAsNewLabel}</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="prd-rt-swatch-btn"
+                          disabled={busy || saveState === 'saving'}
+                          onClick={() => { setColorMenu(null); void triggerSave('in-place', false) }}
+                        >
+                          <Save size={13} aria-hidden="true" />
+                          <span>立即保存 (Ctrl+S)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="prd-rt-swatch-btn"
+                          disabled={busy || saveState === 'saving'}
+                          onClick={() => { setColorMenu(null); void triggerSave('new-revision', false) }}
+                        >
+                          <FilePlus2 size={13} aria-hidden="true" />
+                          <span>{saveAsNewLabel}</span>
+                        </button>
+                      </>
                     )}
                     {onExport && (
                       <>

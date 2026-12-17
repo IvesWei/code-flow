@@ -1648,6 +1648,20 @@
   background: #edf6f0; border-color: #c8dfd1; color: #195439;
 }
 
+/* Business Edition In-Place Editing: Keep developer-only spec tables intact in state while hiding them visually */
+.prd-rt-density-host[data-prd-edition="business"] h2[data-module-code]::after,
+.prd-rt-density-host[data-prd-edition="business"] h3[data-feature-code]::after,
+.prd-rt-density-host[data-prd-edition="business"] [data-spec-kind="transitions"],
+.prd-rt-density-host[data-prd-edition="business"] [data-spec-kind="exceptions"],
+.prd-rt-density-host[data-prd-edition="business"] [data-spec-kind="permissions"],
+.prd-rt-density-host[data-prd-edition="business"] [data-spec-kind="criteria"],
+.prd-rt-density-host[data-prd-edition="business"] .tableWrapper:has(table[data-spec-kind="transitions"]),
+.prd-rt-density-host[data-prd-edition="business"] .tableWrapper:has(table[data-spec-kind="exceptions"]),
+.prd-rt-density-host[data-prd-edition="business"] .tableWrapper:has(table[data-spec-kind="permissions"]),
+.prd-rt-density-host[data-prd-edition="business"] .tableWrapper:has(table[data-spec-kind="criteria"]) {
+  display: none;
+}
+
 /* Compact Density Mode: Hide low-level developer tables & code chips in-place without unmounting Tiptap */
 .prd-rt-density-host[data-prd-density="compact"] h2[data-module-code]::after,
 .prd-rt-density-host[data-prd-density="compact"] h3[data-feature-code]::after,
