@@ -13,6 +13,7 @@ interface PrdRefineModalProps {
   openComments: RequirementDocComment[]
   baseCandidate?: RequirementPrdRefinementCandidate
   initialSelectedCommentIds?: string[]
+  initialInstruction?: string
   onClose: () => void
   onSubmit: (payload: {
     requirementId: string
@@ -36,6 +37,7 @@ export function PrdRefineModal({
   openComments,
   baseCandidate,
   initialSelectedCommentIds,
+  initialInstruction,
   onClose,
   onSubmit,
 }: PrdRefineModalProps) {
@@ -46,14 +48,14 @@ export function PrdRefineModal({
 
   React.useEffect(() => {
     if (!open) return
-    setInstruction('')
+    setInstruction(initialInstruction ?? '')
     setError('')
     const presetIds = initialSelectedCommentIds?.length
       ? initialSelectedCommentIds
       : (baseCandidate?.commentIds ?? openComments.map(c => c.id))
     setSelectedCommentIds(new Set(presetIds))
     window.requestAnimationFrame(() => inputRef.current?.focus())
-  }, [open, baseCandidate, initialSelectedCommentIds, openComments])
+  }, [open, baseCandidate, initialSelectedCommentIds, initialInstruction, openComments])
 
   React.useEffect(() => {
     if (!open) return

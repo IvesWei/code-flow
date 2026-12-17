@@ -1634,7 +1634,7 @@ test('analysis bounds correction and never repairs unsafe keys or invalid eviden
       { answer: '', code: 'PARSE_EMPTY', sends: 2 },
       { answer: '{}', code: 'PARSE_ENVELOPE', sends: 2 },
       { answer: '{"evidence":[],"questions":[],"__proto__":{}}', code: 'PARSE_UNSAFE_KEY', sends: 1 },
-      { answer: '{"evidence":[{"sourceId":"unknown","summary":"fact","limitations":""}],"questions":[]}', code: 'OUTPUT_VALIDATION', sends: 1 },
+      { answer: '{"evidence":[{"sourceId":"unknown","summary":"fact","limitations":""}],"questions":[]}', code: 'OUTPUT_VALIDATION', sends: 2 },
       { answer: '{"evidence":[],"questions":{}}', code: 'OUTPUT_VALIDATION', sends: 1 },
       { answer: JSON.stringify({ evidence: [], questions: [], sourceAnchors: Array(41).fill({}) }), code: 'OUTPUT_VALIDATION', sends: 2 },
     ]) {

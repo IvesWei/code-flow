@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type {
   PrdRichDocument,
+  RequirementClarificationMode,
   RequirementContextCatalog,
   RequirementContextCatalogItem,
   RequirementContextSourceKind,
@@ -17,6 +18,7 @@ import type {
   RequirementProject,
   RequirementRepository,
   RequirementRevision,
+  RequirementStreamEvent,
   RequirementUiDesignLink,
   RequirementUiDesignPreviewItem,
   StructuredPrd,
@@ -47,6 +49,8 @@ import { requirementAnalysisCurrent, requirementAnalysisSignature, requirementPr
 import { prototypeConversationKey } from './prototype-adjustment.js'
 import { backendOnlyInputs, currentRepositorySources, isRepositoryRole } from '../../shared/code-repositories.js'
 import { collectOtherPrdCodes } from './prd-local-refine.js'
+import { RequirementJobStreamHub } from './job-stream.js'
+import { extractPartialAnalysis, extractPartialPrd } from './partial-prd-parser.js'
 
 export class RequirementServiceError extends Error {
   constructor(readonly statusCode: number, message: string, readonly code?: string) { super(message) }
@@ -95,6 +99,7 @@ export class RequirementService {
   private readonly codebase: CodebaseService
   private readonly model: RequirementModel
   private readonly active = new Map<string, { controller: AbortController; work: Promise<void>; login?: PendingLogin }>()
+  private readonly streams = new RequirementJobStreamHub()
   private closing = false
   constructor(private readonly repository: RequirementRepository, private readonly root: string, private readonly options: RequirementServiceOptions = {}) {
     this.codebase = options.codebase ?? new CodebaseService(root)
@@ -122,6 +127,31 @@ export class RequirementService {
     const page = await this.repository.readJobReply(ownerId, id, jobId, entryId, offset)
     if (!page) throw new RequirementServiceError(404, '本次任务没有该回复')
     return page
+  }
+  async subscribeJobStream(
+    ownerId: number,
+    id: string,
+    jobId: string,
+    lastSeq: number,
+    listener: (event: RequirementStreamEvent) => void,
+  ): Promise<() => void> {
+    const project = await this.detail(ownerId, id)
+    const job = project.jobs.find(item => item.id === jobId)
+    if (!job) throw new RequirementServiceError(404, '阶段任务不存在')
+    const unsubscribe = this.streams.subscribe(ownerId, id, jobId, lastSeq, listener)
+    if (unsubscribe) return unsubscribe
+    // Job already settled and evicted from in-memory ring buffer -> replay recent job events and close with done
+    const recent = project.events.filter(ev => ev.jobId === jobId || ev.at >= job.startedAt).slice(-20)
+    let seq = Math.max(0, lastSeq)
+    for (const ev of recent) {
+      listener({ seq: ++seq, at: ev.at, kind: 'progress', text: ev.text })
+    }
+    if (job.status !== 'running') {
+      listener({ seq: ++seq, at: job.endedAt ?? now(), kind: 'done', status: job.status, ...(job.error ? { error: job.error } : {}) })
+      return () => {}
+    }
+    this.streams.open(ownerId, id, jobId, job.stage)
+    return this.streams.subscribe(ownerId, id, jobId, 0, listener) ?? (() => {})
   }
   async detailWithSourceProvenance(ownerId: number, id: string): Promise<RequirementProject> {
     const project = await this.detail(ownerId, id)
@@ -192,13 +222,30 @@ export class RequirementService {
     }
   }
   async create(ownerId: number, value: unknown, token: string): Promise<RequirementProject> {
-    const body = requirementObject(value, ['title', 'description', 'modelId', 'remoteCodeConfig', 'repositories'])
+    const body = requirementObject(value, ['title', 'description', 'modelId', 'remoteCodeConfig', 'repositories', 'clarificationMode', 'webResearchEnabled'])
     if (this.closing) throw new RequirementServiceError(503, 'Requirements service is closing')
     if (!Number.isSafeInteger(ownerId) || ownerId < 1) throw new RequirementServiceError(401, 'Authentication required')
     const title = requirementText(body.title, 200), description = requirementText(body.description, 100000)
     const modelId = await this.selectedModel(body.modelId, token, false)
+    let clarificationMode: RequirementClarificationMode | undefined
+    if (body.clarificationMode !== undefined) {
+      if (body.clarificationMode !== 'interactive' && body.clarificationMode !== 'auto-recommended') {
+        throw new RequirementServiceError(400, 'clarificationMode 必须为 interactive 或 auto-recommended')
+      }
+      clarificationMode = body.clarificationMode
+    }
+    let webResearchEnabled: boolean | undefined
+    if (body.webResearchEnabled !== undefined) {
+      if (typeof body.webResearchEnabled !== 'boolean') throw new RequirementServiceError(400, 'webResearchEnabled 必须是布尔值')
+      webResearchEnabled = body.webResearchEnabled
+    }
     const at = now()
-    const project: RequirementProject = { schemaVersion: 1, id: randomUUID(), ownerId, version: 1, title, description, modelId, createdAt: at, updatedAt: at, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], revisions: [], jobs: [], events: [] }
+    const project: RequirementProject = {
+      schemaVersion: 1, id: randomUUID(), ownerId, version: 1, title, description, modelId,
+      ...(clarificationMode ? { clarificationMode } : {}),
+      ...(webResearchEnabled !== undefined ? { webResearchEnabled } : {}),
+      createdAt: at, updatedAt: at, status: 'draft', sources: [], evidence: [], questions: [], decisions: [], revisions: [], jobs: [], events: [],
+    }
     if (body.remoteCodeConfig !== undefined) project.remoteCodeConfig = remoteCodeConfig(body.remoteCodeConfig)
     if (body.repositories !== undefined) {
       const configs = requirementObject(body.repositories, ['frontend', 'backend', 'fullstack'])
@@ -451,8 +498,29 @@ export class RequirementService {
     this.invalidate(current)
     return this.save(current)
   }
-  async answers(ownerId: number, id: string, value: unknown) {
-    const body = requirementObject(value, ['expectedVersion', 'answers'])
+  async updateSettings(ownerId: number, id: string, value: unknown) {
+    const body = requirementObject(value, ['expectedVersion', 'clarificationMode', 'webResearchEnabled'])
+    if (body.clarificationMode === undefined && body.webResearchEnabled === undefined) {
+      throw new RequirementServiceError(400, '请指定要更新的澄清模式或联网检索开关')
+    }
+    const project = await this.editable(ownerId, id, body.expectedVersion)
+    if (body.clarificationMode !== undefined) {
+      if (body.clarificationMode !== 'interactive' && body.clarificationMode !== 'auto-recommended') {
+        throw new RequirementServiceError(400, 'clarificationMode 必须为 interactive 或 auto-recommended')
+      }
+      project.clarificationMode = body.clarificationMode
+    }
+    if (body.webResearchEnabled !== undefined) {
+      if (typeof body.webResearchEnabled !== 'boolean') throw new RequirementServiceError(400, 'webResearchEnabled 必须是布尔值')
+      project.webResearchEnabled = body.webResearchEnabled
+    }
+    return this.save(project)
+  }
+  async answers(ownerId: number, id: string, value: unknown, token = '') {
+    const body = requirementObject(value, ['expectedVersion', 'answers', 'autoContinue'])
+    if (body.autoContinue !== undefined && typeof body.autoContinue !== 'boolean') {
+      throw new RequirementServiceError(400, 'autoContinue 必须是布尔值')
+    }
     const project = await this.editable(ownerId, id, body.expectedVersion)
     if (!Array.isArray(body.answers) || !body.answers.length || body.answers.length > analysisLimits.questions) throw new RequirementServiceError(400, `Supply 1 to ${analysisLimits.questions} answers`)
     const pending = this.unresolved(project), seen = new Set<string>()
@@ -466,18 +534,29 @@ export class RequirementService {
     })
     if (project.decisions.length + decisions.length > 1000) conflict('Decision limit reached')
     const prdClarification = requirementPrdClarification(project)
+    const wasAnalyzed = this.analyzed(project)
+    const autoContinue = body.autoContinue === true
     project.decisions.push(...decisions)
     if (decisions.some(decision => !decision.question.capture)) delete project.scopeCheckpoint
+    const allResolved = this.unresolved(project).length === 0
+    const keepAnalysisCurrent = prdClarification || (autoContinue && allResolved && wasAnalyzed)
     if (project.stageState) {
-      if (prdClarification) {
+      if (keepAnalysisCurrent) {
         project.stageState.analysisFingerprint = requirementAnalysisSignature(project)
         delete project.stageState.prdInputFingerprint
         delete project.stageState.prdRevisionId
       } else delete project.stageState
+    } else if (keepAnalysisCurrent) {
+      project.stageState = { analysisFingerprint: requirementAnalysisSignature(project) }
     }
-    this.event(project, prdClarification ? 'prd:inputs_changed' : inputChanged)
-    project.status = this.unresolved(project).length ? 'needs_input' : 'draft'
-    return this.save(project)
+    this.event(project, keepAnalysisCurrent ? 'prd:inputs_changed' : inputChanged)
+    project.status = allResolved ? 'draft' : 'needs_input'
+    const saved = await this.save(project)
+    if (autoContinue && allResolved && !this.closing) {
+      const nextStage: RequirementJobStage = keepAnalysisCurrent ? 'prd' : 'analyze'
+      return this.launch(ownerId, id, { expectedVersion: saved.version, stage: nextStage }, token)
+    }
+    return saved
   }
   private preserveCaptureBaseline(project: RequirementProject, revision: RequirementRevision, nextPrd: StructuredPrd): Pick<RequirementRevision, 'capturePlan' | 'existingPages'> {
     if (!revision.capturePlan) return {}
@@ -1204,7 +1283,7 @@ export class RequirementService {
     }
     return this.save(project)
   }
-  async launch(ownerId: number, id: string, value: unknown, token: string) {
+  async launch(ownerId: number, id: string, value: unknown, token: string, autoPrdDepth = 0) {
     const body = requirementObject(value, ['expectedVersion', 'stage', 'instruction', 'screenId', 'revisionId', 'restartPrd'])
     const supplementary = body.stage === 'reconstruct' || body.stage === 'business-review'
     if (!['analyze', 'prd', 'design', 'validate', 'reconstruct', 'business-review'].includes(String(body.stage)) || (body.revisionId !== undefined && !supplementary)) throw new RequirementServiceError(400, 'Invalid job stage or revision')
@@ -1237,8 +1316,24 @@ export class RequirementService {
     project.jobs.push(job)
     if (!supplementary) project.status = 'running'
     const saved = await this.save(project)
+    this.streams.open(ownerId, id, job.id, stage)
     const controller = new AbortController()
-    const work = Promise.resolve().then(() => this.execute(saved, job.id, stage, token, controller.signal, adjustment, body.restartPrd === true))
+    const work = Promise.resolve()
+      .then(() => this.execute(saved, job.id, stage, token, controller.signal, adjustment, body.restartPrd === true, autoPrdDepth))
+      .then(async followUp => {
+        if (this.active.get(id)?.work === work) this.active.delete(id)
+        if (followUp && !controller.signal.aborted && !this.closing) {
+          try {
+            const fresh = await this.detail(ownerId, id)
+            if (fresh.status !== 'running' && !this.active.has(id)) {
+              await this.launch(ownerId, id, { expectedVersion: fresh.version, stage: followUp }, token, autoPrdDepth + (stage === 'prd' ? 1 : 0))
+            }
+          } catch (err) {
+            console.error('[requirements:auto_followup_failed]', JSON.stringify({ projectId: id, followUp, message: err instanceof Error ? err.message : 'unknown' }))
+          }
+        }
+        this.streams.finish(job.id, 'succeeded')
+      })
     this.active.set(id, { controller, work })
     void work.finally(() => { if (this.active.get(id)?.work === work) this.active.delete(id) }).catch(() => {})
     return saved
@@ -1255,7 +1350,7 @@ export class RequirementService {
     }
     throw new RequirementConflictError()
   }
-  private async execute(project: RequirementProject, jobId: string, stage: RequirementJobStage, token: string, signal: AbortSignal, designAdjustment?: RequirementDesignAdjustment, restartPrd = false) {
+  private async execute(project: RequirementProject, jobId: string, stage: RequirementJobStage, token: string, signal: AbortSignal, designAdjustment?: RequirementDesignAdjustment, restartPrd = false, autoPrdDepth = 0): Promise<'prd' | undefined> {
     const inputFingerprint = requirementAgentFingerprint(project)
     project = { ...project, sources: currentRepositorySources(project.sources, project.repositories) }
     const assertCurrent = async () => {
@@ -1272,9 +1367,35 @@ export class RequirementService {
       await assertCurrent()
       return this.repository.readPrdAudit!(project.ownerId, project.id, priorPrd.id)
     } : undefined
+    let streamBuffer = ''
+    let lastDeltaPublishAt = 0
+    let lastDeltaPublishLen = 0
+    const publishStreamSnapshot = () => {
+      if (stage === 'prd') {
+        const partial = extractPartialPrd(streamBuffer)
+        if (partial) this.streams.publishPrdPartial(jobId, partial)
+      } else if (stage === 'analyze') {
+        const partial = extractPartialAnalysis(streamBuffer)
+        if (partial) this.streams.publishAnalysisPartial(jobId, partial)
+      }
+    }
     const modelContext: Parameters<RequirementModel['generate']>[2] = { root: this.root, token, signal, assertCurrent, loadPrdAudit, restartPrd, onProgress: async text => {
       signal.throwIfAborted()
+      this.streams.publishProgress(jobId, text)
       await this.updateJob(project.ownerId, project.id, jobId, current => this.event(current, requirementText(text, 1000)))
+    }, onTurnReset: () => {
+      streamBuffer = ''
+      lastDeltaPublishLen = 0
+    }, onDelta: delta => {
+      if (signal.aborted || (stage !== 'prd' && stage !== 'analyze')) return
+      if (streamBuffer.length >= 600_000) return
+      streamBuffer += delta
+      const nowMs = Date.now()
+      if (nowMs - lastDeltaPublishAt >= 180 || streamBuffer.length - lastDeltaPublishLen >= 160) {
+        lastDeltaPublishAt = nowMs
+        lastDeltaPublishLen = streamBuffer.length
+        publishStreamSnapshot()
+      }
     }, recordConversation: async entry => {
       if (!this.repository.appendConversation) throw new RequirementDiagnosticError('storage', 'CONVERSATION_STORAGE', 'Requirement repository does not support Copilot conversation records')
       const cursor = conversationCursors.get(entry.conversationId) ?? { sequence: 0, requestIndex: 0 }
@@ -1473,7 +1594,9 @@ export class RequirementService {
       const output = await Promise.race([innerWork, abort])
       signal.throwIfAborted()
       phase = 'storage'
+      let autoFollowUpStage: 'prd' | undefined
       await this.updateJob(project.ownerId, project.id, jobId, current => {
+        autoFollowUpStage = undefined
         if (requirementAgentFingerprint(current) !== inputFingerprint) throw new AgentBoundaryError('AGENT_STALE')
         if ('prepared' in output && output.prepared) {
           current.revisions.at(-1)!.businessReview = output.prepared
@@ -1508,8 +1631,26 @@ export class RequirementService {
               return current.decisions.some(decision => decision.question.id === question.id) ? { ...question, id: randomUUID() } : question
             })
             current.stageState = { analysisFingerprint: requirementAnalysisSignature(current) }
-            current.status = current.questions.length ? 'needs_input' : 'draft'
             this.event(current, `analysis:${jobId}`)
+            if (current.clarificationMode === 'auto-recommended') {
+              const pending = current.questions.filter(q => !current.decisions.some(d => d.question.id === q.id))
+              if (pending.length > 0 && pending.every(q => q.recommendation?.trim()) && current.decisions.length + pending.length <= 1000) {
+                const autoAt = now()
+                current.decisions.push(...pending.map(question => ({ question, answer: question.recommendation.trim(), at: autoAt, autoAccepted: true })))
+                current.stageState = { analysisFingerprint: requirementAnalysisSignature(current) }
+                current.status = 'draft'
+                this.event(current, `已按「推荐默认模式」自动采纳 ${pending.length} 条模型推荐决策，即将自动启动 PRD 生成`)
+                autoFollowUpStage = 'prd'
+              } else if (pending.length === 0) {
+                current.status = 'draft'
+                this.event(current, '已按「推荐默认模式」完成需求分析，即将自动启动 PRD 生成')
+                autoFollowUpStage = 'prd'
+              } else {
+                current.status = 'needs_input'
+              }
+            } else {
+              current.status = current.questions.length ? 'needs_input' : 'draft'
+            }
           } else if (stage === 'prd') {
             if (result.questions?.length) {
               if (result.prd || result.capturePlan || result.existingPages) throw new Error('Clarification must not include a PRD or capture baseline')
@@ -1519,9 +1660,25 @@ export class RequirementService {
                 return question
               })
               current.stageState = { ...(current.stageState ?? { analysisFingerprint: requirementAnalysisSignature(current) }), prdClarificationJobId: jobId }
-              current.status = 'needs_input'
               this.event(current, `clarification:prd:${jobId}`)
-              this.event(current, current.questions.every(question => question.capture) ? 'PRD 分类已确认，页面取证信息待补充：回答后只重试取证；未生成或覆盖 PRD' : 'PRD 范围待确认：回答后可继续生成 PRD；若修改代码或资料仍需重新分析；未生成或覆盖 PRD')
+              const canAutoAcceptPrd = current.clarificationMode === 'auto-recommended'
+                && autoPrdDepth < 1
+                && current.questions.every(q => !q.capture && q.recommendation?.trim())
+                && current.decisions.length + current.questions.length <= 1000
+              if (canAutoAcceptPrd) {
+                const autoAt = now()
+                current.decisions.push(...current.questions.map(question => ({ question, answer: question.recommendation.trim(), at: autoAt, autoAccepted: true })))
+                current.stageState.analysisFingerprint = requirementAnalysisSignature(current)
+                delete current.stageState.prdInputFingerprint
+                delete current.stageState.prdRevisionId
+                this.event(current, 'prd:inputs_changed')
+                this.event(current, `已按「推荐默认模式」自动采纳 ${current.questions.length} 条 PRD 范围推荐，即将继续生成 PRD`)
+                current.status = 'draft'
+                autoFollowUpStage = 'prd'
+              } else {
+                current.status = 'needs_input'
+                this.event(current, current.questions.every(question => question.capture) ? 'PRD 分类已确认，页面取证信息待补充：回答后只重试取证；未生成或覆盖 PRD' : 'PRD 范围待确认：回答后可继续生成 PRD；若修改代码或资料仍需重新分析；未生成或覆盖 PRD')
+              }
             } else {
               current.prototypeConversations = []
               this.appendRevision(current, { id: randomUUID(), createdAt: now(), prd: validatePrd(result.prd, current.sources.map(source => source.id)), screens: [], ...(result.existingPages ? { existingPages: result.existingPages } : {}), ...(result.capturePlan ? { capturePlan: result.capturePlan } : {}) })
@@ -1541,19 +1698,25 @@ export class RequirementService {
         delete job.interaction
         job.status = 'succeeded'; job.endedAt = now()
       })
+      publishStreamSnapshot()
+      return autoFollowUpStage
     } catch (error) {
       const diagnostic = requirementDiagnostic(error, phase)
+      const finalStatus = signal.aborted ? 'cancelled' : 'failed'
+      const finalError = signal.aborted ? 'Job cancelled; late results discarded' : diagnostic.message
       if (!signal.aborted) console.error('[requirements:job_failed]', JSON.stringify({ projectId: project.id, jobId, stage, phase: diagnostic.phase, code: diagnostic.code, message: diagnostic.message }))
       await this.updateJob(project.ownerId, project.id, jobId, current => {
         const job = current.jobs.find(item => item.id === jobId)!
         delete job.interaction
-        job.status = signal.aborted ? 'cancelled' : 'failed'; job.endedAt = now()
-        job.error = signal.aborted ? 'Job cancelled; late results discarded' : diagnostic.message
+        job.status = finalStatus; job.endedAt = now()
+        job.error = finalError
         if (!signal.aborted) this.event(current, `failure:${jobId} ${diagnostic.phase} ${diagnostic.message}`)
-        if (stage !== 'reconstruct' && stage !== 'business-review') current.status = signal.aborted ? 'cancelled' : 'failed'
+        if (stage !== 'reconstruct' && stage !== 'business-review') current.status = finalStatus
       }).catch(() => {
         console.error('[requirements:failure_save_failed]', JSON.stringify({ projectId: project.id, jobId, stage, code: 'STORAGE' }))
       })
+      this.streams.finish(jobId, finalStatus, finalError)
+      return undefined
     } finally {
       if (taskWork) {
         let timer: ReturnType<typeof setTimeout> | undefined

@@ -118,7 +118,8 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
     try { return response.json(await service!.addRemoteCodeSnapshot(user.ownerId, request.params.id, mutation(request.body, ['repository', 'branch', 'directory', 'role']), controller.signal)) }
     finally { response.removeListener('close', disconnect) }
   })
-  route('post', '/:id/answers', async (request, response, user) => response.json(await service!.answers(user.ownerId, request.params.id, mutation(request.body, ['answers']))))
+  route('patch', '/:id/settings', async (request, response, user) => response.json(await service!.updateSettings(user.ownerId, request.params.id, mutation(request.body, ['clarificationMode', 'webResearchEnabled']))))
+  route('post', '/:id/answers', async (request, response, user) => response.json(await service!.answers(user.ownerId, request.params.id, mutation(request.body, ['answers', 'autoContinue']), user.token)))
   route('patch', '/:id/prd', async (request, response, user) => response.json(await service!.editPrd(user.ownerId, request.params.id, mutation(request.body, ['prd', 'editMode']))))
   route('patch', '/:id/rich-doc', async (request, response, user) => response.json(await service!.saveRichDoc(user.ownerId, request.params.id, mutation(request.body, ['richDoc', 'editMode']))))
   route('post', '/:id/rich-doc/ai', async (request, response, user) => {
@@ -157,6 +158,69 @@ export function registerRequirementsRoutes(app: Express, repository: Requirement
   route('post', '/:id/revisions', async (request, response, user) => response.json(await service!.revise(user.ownerId, request.params.id, mutation(request.body, ['instruction']))))
   route('post', '/:id/confirm', async (request, response, user) => response.json(await service!.confirm(user.ownerId, request.params.id, mutation(request.body, ['target']))))
   route('post', '/:id/jobs', async (request, response, user) => response.status(202).json(await service!.launch(user.ownerId, request.params.id, mutation(request.body, ['stage', 'instruction', 'screenId', 'revisionId', 'restartPrd']), user.token)))
+  route('get', '/:id/jobs/:jobId/stream', async (request, response, user) => {
+    const rawHeader = request.get('last-event-id')
+    const rawQuery = typeof request.query.after === 'string' ? request.query.after : undefined
+    const rawSeq = rawHeader ?? rawQuery
+    let lastSeq = 0
+    if (rawSeq !== undefined) {
+      if (!/^\d{1,9}$/.test(rawSeq)) throw new RequirementServiceError(400, '流式游标无效')
+      lastSeq = Number(rawSeq)
+    }
+
+    // Pre-check ownership & job existence before switching to SSE headers so 404 returns JSON cleanly
+    let closed = false
+    let cleanup: (() => void) | undefined
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    const pendingBeforeHeaders: string[] = []
+    let headersSent = false
+    let doneSeen = false
+
+    const closeStream = () => {
+      if (closed) return
+      closed = true
+      if (heartbeat) clearInterval(heartbeat)
+      cleanup?.()
+      if (!response.writableEnded) response.end()
+    }
+
+    const writeEvent = (event: import('../../shared/requirements.js').RequirementStreamEvent) => {
+      if (closed) return
+      const frame = `id: ${event.seq}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`
+      if (!headersSent) {
+        pendingBeforeHeaders.push(frame)
+        if (event.kind === 'done') doneSeen = true
+        return
+      }
+      response.write(frame)
+      if (event.kind === 'done') closeStream()
+    }
+
+    cleanup = await service!.subscribeJobStream(user.ownerId, request.params.id, request.params.jobId, lastSeq, writeEvent)
+
+    response.status(200)
+    response.set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    response.flushHeaders()
+    headersSent = true
+    for (const frame of pendingBeforeHeaders) response.write(frame)
+    pendingBeforeHeaders.length = 0
+    if (doneSeen) {
+      closeStream()
+      return response
+    }
+
+    heartbeat = setInterval(() => {
+      if (!closed && !response.writableEnded) response.write(': heartbeat\n\n')
+    }, 15_000)
+    heartbeat.unref()
+    request.once('close', closeStream)
+    return response
+  })
   route('get', '/:id/jobs/:jobId/trace', async (request, response, user) => {
     const { after } = requirementObject(request.query, ['after'])
     if (after !== undefined && (typeof after !== 'string' || after.length > 96)) throw new RequirementServiceError(400, '执行记录游标无效')

@@ -1,9 +1,10 @@
 import * as React from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Code2, Copy, Download, ExternalLink, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Info, Layers, Maximize2, MessageSquare, Play, Plus, RefreshCw, Save, Square, Upload, X } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, ClipboardList, Code2, Columns2, Copy, Download, ExternalLink, FileSearch, FileText, FolderOpen, GitBranch, GitCompareArrows, Globe, Layers, Maximize2, MessageSquare, MoreHorizontal, Play, Plus, RefreshCw, Save, Sparkles, Square, Terminal, Upload, X } from 'lucide-react'
 import type {
   PrdRequirement,
   PrdRichDocument,
+  RequirementClarificationMode,
   RequirementCodingResult,
   RequirementContextCatalog,
   RequirementDocCommentAnchor,
@@ -20,6 +21,7 @@ import type { UiDesignDocument } from '../../../shared/ui-design'
 import { businessReviewSections, type BusinessNote } from '../../../shared/business-review'
 import type { PrdEdition } from '../../../shared/prd-template'
 import { requirementAnalysisCurrent, requirementPrdClarification, requirementPrdCurrent, requirementPrdResumeReady } from '../../../shared/requirement-progress'
+import { summarizeRequirementProgress } from '../../../shared/requirement-semantic-progress'
 import { ModelPicker } from '../../components/ModelPicker'
 import type { ModelOption } from '../../components/ModelPicker'
 import { FilterSelect } from '../../components/FilterSelect'
@@ -33,6 +35,8 @@ import { PrdGeneratingDoc } from './PrdGeneratingDoc'
 import { PrdDiffView } from './PrdDiffView'
 import { PrdRefineModal } from './PrdRefineModal'
 import { PrdCommentsDrawer } from './PrdCommentsDrawer'
+import { RequirementClarificationStage } from './RequirementClarificationStage'
+import { RequirementContextDrawer } from './RequirementContextDrawer'
 import { BindUiDesignModal, EmbeddedUiDesignCard } from './EmbeddedUiDesignCard'
 import { DesignReview } from './DesignReview'
 import { BusinessPreview } from './BusinessReview'
@@ -50,13 +54,8 @@ import { SystemPageEvidence } from './SystemPageEvidence'
 const root = '/api/requirements/projects'
 const statuses: Record<RequirementProject['status'], string> = { draft: '草稿', running: '运行中', needs_input: '待补充', prd_review: 'PRD 待审核', design_review: '设计待审核', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 const statusTone = (status: RequirementProject['status']) => status === 'completed' ? 'success' : status === 'running' ? 'running' : ['needs_input', 'prd_review', 'design_review'].includes(status) ? 'warning' : ['failed', 'interrupted'].includes(status) ? 'danger' : 'neutral'
-const detailSections = [
-  { id: 'sources', title: '用户输入与证据', icon: FolderOpen },
-  { id: 'artifacts', title: '系统产物', icon: Layers },
-  { id: 'decisions', title: '澄清与决策', icon: MessageSquare },
-  { id: 'activity', title: '任务记录', icon: Clock3 },
-] as const
-type DetailSection = typeof detailSections[number]['id']
+type PrimaryStageView = 'setup' | 'generating' | 'clarify' | 'artifacts'
+type RightDrawerKind = null | 'sources' | 'evidence' | 'comments' | 'diagnostics'
 type StageActionId = RequirementJobStage | 'confirm-prd' | 'confirm-design' | 'confirm-no-design' | 'restart-prd'
 const feedbackActions = {
   history: { area: 'history', pending: '正在刷新项目列表…', success: '项目列表已更新' },
@@ -80,6 +79,7 @@ const feedbackActions = {
   'context-import': { area: 'sources', pending: '正在导入站内上下文资料…', success: '站内上下文已导入，原始资料列表已更新' },
   link: { area: 'sources', pending: '正在读取并保存链接资料…', success: '链接资料已添加' },
   preview: { area: 'preview', pending: '正在保存取证配置…', success: '取证配置已保存；页面取证将在后续生成任务中执行' },
+  settings: { area: 'overview', pending: '正在更新项目执行偏好…', success: '项目执行偏好已更新' },
   answers: { area: 'answers', pending: '正在提交澄清答案…', success: '已填写的澄清答案已保存' },
   'save-prd': { area: 'prd', pending: '正在保存 PRD…', success: 'PRD 已保存' },
   'fork-draft': { area: 'prd', pending: '正在基于当前修订派生新草稿…', success: '已创建可编辑草稿修订' },
@@ -132,6 +132,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [modelId, setModelId] = React.useState('')
   const [title, setTitle] = React.useState('')
   const [description, setDescription] = React.useState('')
+  const [initialClarificationMode, setInitialClarificationMode] = React.useState<RequirementClarificationMode>('interactive')
+  const [initialWebResearch, setInitialWebResearch] = React.useState(false)
+  const [autoAnalyzeOnContext, setAutoAnalyzeOnContext] = React.useState(false)
   const [initialFiles, setInitialFiles] = React.useState<File[]>([])
   const [initialUrl, setInitialUrl] = React.useState('')
   const [initialRepositories, setInitialRepositories] = React.useState<RepositoryConfigs>({})
@@ -160,24 +163,31 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const [reading, setReading] = React.useState({ revisionId: '', requirementId: '' })
   const [editing, setEditing] = React.useState(false)
   const [docView, setDocView] = React.useState<'doc' | 'diff'>('doc')
-  const [commentsOpen, setCommentsOpen] = React.useState(false)
+  const [rightDrawer, setRightDrawer] = React.useState<RightDrawerKind>(null)
+  const commentsOpen = rightDrawer === 'comments'
   const [commentsFocusReqId, setCommentsFocusReqId] = React.useState<string | undefined>(undefined)
   const [commentsFocusCommentId, setCommentsFocusCommentId] = React.useState<string | undefined>(undefined)
+  const [moreMenuOpen, setMoreMenuOpen] = React.useState(false)
+  const [moreMenuStyle, setMoreMenuStyle] = React.useState<React.CSSProperties>({})
+  const moreMenuRef = React.useRef<HTMLDivElement>(null)
+  const [stageOverride, setStageOverride] = React.useState<Exclude<PrimaryStageView, 'generating'> | undefined>(undefined)
   const [refineModalState, setRefineModalState] = React.useState<{
     requirement: PrdRequirement
     baseCandidate?: RequirementPrdRefinementCandidate
     initialCommentIds?: string[]
+    initialInstruction?: string
   } | null>(null)
   const [bindUiReq, setBindUiReq] = React.useState<PrdRequirement | null>(null)
   const [uiDocuments, setUiDocuments] = React.useState<UiDesignDocument[]>([])
   const [uiPreviews, setUiPreviews] = React.useState<RequirementUiDesignPreviewItem[]>([])
   const [designPaneMode, setDesignPaneMode] = React.useState<'prototype' | 'ui-studio'>('prototype')
   const [syncedUiDoc, setSyncedUiDoc] = React.useState<{ id: string; title: string; artboardCount: number } | null>(null)
-  const [section, setSection] = React.useState<DetailSection>()
-  const sectionTabs = React.useRef<HTMLDivElement>(null)
   const [split, setSplit] = React.useState(56)
+  const [designPaneOpen, setDesignPaneOpen] = React.useState(true)
+  const [draggingSplit, setDraggingSplit] = React.useState(false)
+  const reviewGridRef = React.useRef<HTMLDivElement>(null)
   const [wideReview, setWideReview] = React.useState(false)
-  const [edition, setEdition] = React.useState<PrdEdition>('business')
+  const [editionOverride, setEditionOverride] = React.useState<PrdEdition | undefined>(undefined)
   const [noteSelection, setNoteSelection] = React.useState({ revisionId: '', key: '' })
   const reviewDialog = React.useRef<HTMLDialogElement>(null)
   const reviewTrigger = React.useRef<HTMLButtonElement>(null)
@@ -203,6 +213,11 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   }) | undefined
   const staticValidated = !!revision?.screens.length && !!validation && !validation.errors.length && validation.artifactVersion === 1 && validation.allScreensValidated === true && validation.interactionVerified === false && validation.mode === 'static-script-disabled' && validation.screens?.length === revision.screens.length && revision.screens.every(screen => validation.screens?.some(check => check.screenId === screen.id && check.visual === 'passed' && check.interaction === 'not_verified'))
   const historical = !!revisionId && revisionId !== latest?.id
+  const defaultEdition: PrdEdition = revision && !revision.confirmedAt && !revision.businessReview && !revision.screens.length
+    ? 'development'
+    : 'business'
+  const edition: PrdEdition = editionOverride ?? defaultEdition
+  const setEdition = setEditionOverride
   const business = revision?.prd.templateVersion === 2 && edition === 'business'
   const focusedBusiness = business && wideReview
   const businessNotes: BusinessNote[] = business && revision ? businessReviewSections(revision).flatMap(module => module.functions.flatMap(item => [...item.changes, ...item.pending])) : []
@@ -227,7 +242,127 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const prdClarification = !!project && requirementPrdClarification(project)
   const prdResumeReady = !!project && requirementPrdResumeReady(project)
   const retryPrd = project?.jobs.at(-1)?.stage === 'prd' && ['failed', 'interrupted'].includes(project.jobs.at(-1)!.status)
-  const activeSection = section || (revision ? 'artifacts' : 'sources')
+  const primaryRunningGenerating = !!runningJob && (runningJob.stage === 'analyze' || runningJob.stage === 'prd')
+  const autoStageView: PrimaryStageView = primaryRunningGenerating
+    ? 'generating'
+    : unresolved.length > 0
+      ? 'clarify'
+      : revision
+        ? 'artifacts'
+        : 'setup'
+  const activeStage: PrimaryStageView = primaryRunningGenerating
+    ? 'generating'
+    : stageOverride === 'artifacts' && revision
+      ? 'artifacts'
+      : stageOverride === 'clarify' && (unresolved.length > 0 || (project?.decisions.length ?? 0) > 0)
+        ? 'clarify'
+        : stageOverride === 'setup'
+          ? 'setup'
+          : autoStageView
+
+  const prevAutoAnchorRef = React.useRef<string>('')
+  const autoAnchorKey = `${runningJob?.id ?? ''}:${runningJob?.stage ?? ''}:${unresolved.length > 0 ? 'q' : 'n'}:${latest?.id ?? ''}`
+  React.useEffect(() => {
+    if (prevAutoAnchorRef.current && prevAutoAnchorRef.current !== autoAnchorKey) {
+      setStageOverride(undefined)
+      setOperation(prev => prev?.state === 'success' ? undefined : prev)
+    }
+    prevAutoAnchorRef.current = autoAnchorKey
+  }, [autoAnchorKey])
+
+  React.useEffect(() => {
+    if (operation?.state !== 'success') return
+    const timer = window.setTimeout(() => {
+      setOperation(prev => prev === operation ? undefined : prev)
+    }, 4500)
+    return () => window.clearTimeout(timer)
+  }, [operation])
+
+  const hasDesignContent = Boolean(
+    revision && (
+      revision.screens.length > 0
+      || uiPreviews.length > 0
+      || runningJob?.stage === 'design'
+      || runningJob?.stage === 'validate'
+    ),
+  )
+  const showDesignSplit = !editing && (wideReview || (hasDesignContent && designPaneOpen))
+
+  const handleSplitPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    const grid = reviewGridRef.current
+    if (!grid) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setDraggingSplit(true)
+    const updateFromClientX = (clientX: number) => {
+      const rect = grid.getBoundingClientRect()
+      if (rect.width <= 0) return
+      const rightPct = ((rect.right - clientX) / rect.width) * 100
+      setSplit(Math.round(Math.max(30, Math.min(70, rightPct))))
+    }
+    const onMove = (moveEvent: PointerEvent) => updateFromClientX(moveEvent.clientX)
+    const onUp = () => {
+      setDraggingSplit(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
+  React.useLayoutEffect(() => {
+    if (!moreMenuOpen) return
+    const updatePosition = () => {
+      const trigger = moreMenuRef.current?.querySelector('button')
+      if (!trigger) return
+      const rect = trigger.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const margin = 12
+      const menuWidth = Math.min(340, vw - margin * 2)
+      const left = Math.max(margin, Math.min(rect.right - menuWidth, vw - menuWidth - margin))
+      const spaceBelow = vh - rect.bottom - margin
+      const spaceAbove = rect.top - margin
+      const openUp = spaceBelow < 220 && spaceAbove > spaceBelow
+      setMoreMenuStyle(openUp
+        ? { left: `${left}px`, bottom: `${vh - rect.top + 6}px`, width: `${menuWidth}px`, maxHeight: `${Math.max(140, spaceAbove - 6)}px` }
+        : { left: `${left}px`, top: `${rect.bottom + 6}px`, width: `${menuWidth}px`, maxHeight: `${Math.max(140, spaceBelow - 6)}px` })
+    }
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
+  }, [moreMenuOpen])
+
+  React.useEffect(() => {
+    if (!moreMenuOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) setMoreMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setMoreMenuOpen(false)
+        moreMenuRef.current?.querySelector('button')?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [moreMenuOpen])
+
+  const openDrawer = React.useCallback((kind: RightDrawerKind) => {
+    setMoreMenuOpen(false)
+    setRightDrawer(prev => prev === kind ? null : kind)
+  }, [])
   React.useLayoutEffect(() => {
     if (focusQuestion.current) {
       const heading = questionHeading.current
@@ -274,7 +409,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   React.useEffect(() => {
     if (!selectedId) return
     const clearSelection = (event: MouseEvent) => {
-      if (!(event.target instanceof Element) || event.target.closest('.requirements-preview, .requirements-prd-pane, .requirements-mobile-switch, .requirements-detail-tabs, .requirements-attention, .prd-modal-backdrop, .prd-comments-drawer, .prd-ui-embed-card, [data-review-toggle]')) return
+      if (!(event.target instanceof Element) || event.target.closest('.requirements-preview, .requirements-prd-pane, .requirements-mobile-switch, .req-stage-nav, .req-context-drawer, .prd-modal-backdrop, .prd-comments-drawer, .prd-ui-embed-card, [data-review-toggle]')) return
       setSelectedId('')
     }
     document.addEventListener('click', clearSelection)
@@ -286,7 +421,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
     const hashId = decodeURIComponent(routeHash.replace(/^#/, '')).trim()
     if (!hashId || !revision) return
     if (revision.prd.requirements.some(item => item.id === hashId)) {
-      setSection('artifacts')
+      setStageOverride('artifacts')
       if (revision.prd.templateVersion === 2 && edition === 'business') setEdition('development')
       setSelectedId(hashId)
     }
@@ -420,10 +555,9 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   }
   const selectedModel = modelId || catalog?.defaultModelId || 'auto'
   const modelAvailable = !!catalog && (selectedModel === 'auto' || catalog.models.some(item => item.id === selectedModel && !['disabled', 'unconfigured'].includes(item.policy || '')))
-  function changeSection(value: DetailSection, focus = false) {
-    if (activeSection === 'artifacts' && value !== activeSection && editing && !window.confirm('尚有未保存的 PRD 编辑，确认切换功能分区？草稿会保留。')) return
-    setSection(value)
-    if (focus) sectionTabs.current?.querySelector<HTMLButtonElement>(`[data-section="${value}"]`)?.focus()
+  function switchStage(target: Exclude<PrimaryStageView, 'generating'>) {
+    if (activeStage === 'artifacts' && target !== 'artifacts' && editing && !window.confirm('尚有未保存的 PRD 编辑，确认切换阶段视图？草稿会保留。')) return
+    setStageOverride(target)
   }
   function showQuestion(index: number, input: 'pointer' | 'keyboard') {
     if (index < 0 || index >= unresolved.length || index === questionIndex) return
@@ -434,6 +568,50 @@ function RequirementsPage({ projectId }: { projectId: string }) {
     if (!currentQuestion) return
     setAnswers(previous => ({ ...previous, [currentQuestion.id]: choice }))
     showQuestion(questionIndex + 1, input)
+  }
+  function handleSubmitAnswers(submitted: { questionId: string; answer: string }[], autoContinue: boolean) {
+    run(autoContinue ? (analyzed ? 'prd' : 'analyze') : 'answers', async signal => {
+      if (!project) return
+      const payload: Record<string, unknown> = { version: project.version, answers: submitted, ...(autoContinue ? { autoContinue: true } : {}) }
+      const updated = await request<RequirementProject>(`${endpoint}/answers`, signal, payload, 'POST')
+      acceptProject(updated)
+      setAnswers(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !submitted.some(item => item.questionId === id))))
+      if (autoContinue && updated.status === 'running') {
+        setStageOverride(undefined)
+      }
+    })
+  }
+  function handleAcceptRecommendedAndGenerate(submitted: { questionId: string; answer: string }[], allResolved: boolean) {
+    if (!project || !submitted.length) return
+    run(allResolved && analyzed ? 'prd' : 'answers', async signal => {
+      const updated = await request<RequirementProject>(
+        `${endpoint}/answers`,
+        signal,
+        { version: project.version, answers: submitted, ...(allResolved ? { autoContinue: true } : {}) },
+        'POST',
+      )
+      acceptProject(updated)
+      setAnswers(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !submitted.some(item => item.questionId === id))))
+      if (updated.status === 'running') {
+        setStageOverride(undefined)
+        return
+      }
+      if (allResolved && requirementAnalysisCurrent(updated)) {
+        const launched = await request<RequirementProject>(`${endpoint}/jobs`, signal, { version: updated.version, stage: 'prd' }, 'POST')
+        acceptProject(launched)
+        setStageOverride(undefined)
+      }
+    })
+  }
+  function handleUpdateProjectSettings(patch: { clarificationMode?: RequirementClarificationMode; webResearchEnabled?: boolean }) {
+    run('settings', signal => mutate('/settings', patch, signal, 'PATCH'))
+  }
+  async function maybeAutoAnalyzeAfterContext(updated: RequirementProject | undefined, signal: AbortSignal) {
+    if (!autoAnalyzeOnContext || !updated || updated.status === 'running') return
+    if (updated.questions.some(q => !updated.decisions.some(d => d.question.id === q.id))) return
+    const launched = await request<RequirementProject>(`${endpoint}/jobs`, signal, { version: updated.version, stage: 'analyze' }, 'POST')
+    acceptProject(launched)
+    setStageOverride(undefined)
   }
   const stageActions: { id: StageActionId; label: string; icon: typeof Check; disabled: boolean }[] = project ? [
     { id: 'analyze', label: '分析需求', icon: Play, disabled: disabled || !['draft', 'needs_input', 'failed', 'cancelled', 'interrupted'].includes(project.status) || unresolved.length > 0 },
@@ -460,8 +638,21 @@ function RequirementsPage({ projectId }: { projectId: string }) {
     { title: '确认设计', done: !!(latest?.designConfirmedAt || latest?.noDesignConfirmedAt), note: latest?.noDesignConfirmedAt ? '已确认无需界面' : latest?.designConfirmedAt ? '已确认 · 交互未验证' : '待确认' },
   ]
   const currentStep = progressSteps.findIndex(item => !item.done)
-  const currentProgress = project?.events.filter(event => !runningJob || event.at >= runningJob.startedAt).at(-1)
-  const taskFeedback = running && <ExecutionFeedback state={loginInteraction ? 'waiting' : 'pending'} title={loginInteraction ? '页面取证等待人工登录' : runningJob ? `${stages[runningJob.stage]}进行中…` : '任务正在执行…'} detail={loginInteraction ? '请处理登录请求，后台任务尚未完成。' : `${currentProgress?.text || '任务已接收，等待后台进度更新。'}${runningJob ? `\n开始于 ${new Date(runningJob.startedAt).toLocaleString()}` : ''}\n耗时操作仍在后台执行，可切换分区查看，请勿重复提交。`} />
+  const runningSemantic = React.useMemo(
+    () => (project && runningJob ? summarizeRequirementProgress(project.events, runningJob) : undefined),
+    [project, runningJob],
+  )
+  const taskFeedback = running && (
+    <ExecutionFeedback
+      state={loginInteraction ? 'waiting' : 'pending'}
+      title={loginInteraction ? '页面取证等待人工登录' : runningSemantic ? runningSemantic.headline : runningJob ? `${stages[runningJob.stage]}进行中…` : '任务正在执行…'}
+      detail={loginInteraction
+        ? '请处理登录请求，后台任务尚未完成。'
+        : `${runningSemantic?.subline || '任务已接收，等待后台进度更新。'}${runningJob ? `\n开始于 ${new Date(runningJob.startedAt).toLocaleString()}` : ''}`}
+    />
+  )
+  const secondaryStageActions = stageActions.filter(item => item.id !== primaryAction?.id)
+  const evidenceBadgeCount = project ? project.evidence.length + (project.sourceAnchors?.length ?? 0) : 0
   const createRepoInvalid = !repositoryFieldsValid(initialRepositories)
   const visualPreview = !!initialPreviewOrigin.trim() && (!initialRepositories.backend?.repository.trim() || !!initialRepositories.frontend?.repository.trim() || !!initialRepositories.fullstack?.repository.trim())
   const currentSources = project ? currentRepositorySources(project.sources, project.repositories) : []
@@ -472,7 +663,14 @@ function RequirementsPage({ projectId }: { projectId: string }) {
   const formatTime = (value: string) => new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
   async function createProjectWithContext(signal: AbortSignal) {
     const repositories = configuredRepositories(initialRepositories)
-    let current = await request<RequirementProject>(root, signal, { title: title.trim(), description: description.trim(), modelId: selectedModel, ...(Object.keys(repositories).length ? { repositories } : {}) })
+    let current = await request<RequirementProject>(root, signal, {
+      title: title.trim(),
+      description: description.trim(),
+      modelId: selectedModel,
+      ...(Object.keys(repositories).length ? { repositories } : {}),
+      ...(initialClarificationMode !== 'interactive' ? { clarificationMode: initialClarificationMode } : {}),
+      ...(initialWebResearch ? { webResearchEnabled: true } : {}),
+    })
     const targetEndpoint = `${root}/${encodeURIComponent(current.id)}`
     const failures: string[] = []
     async function saveContext(label: string, save: () => Promise<RequirementProject>) {
@@ -495,7 +693,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
       if (readOnCreate) for (const role of repositoryRoles) if (repositories[role]) await saveContext(`${repositoryLabels[role]}代码快照`, () => request(`${targetEndpoint}/remote-code-snapshot`, signal, { version: current.version, role, ...repositories[role] }))
     } finally {
       if (!signal.aborted) navigateWithState(`/requirements/${encodeURIComponent(current.id)}`, {
-        state: failures.length ? { creationWarning: `项目已创建，以下资料未完成。请在「用户输入与证据」中重试：${failures.join('；')}` } : undefined,
+        state: failures.length ? { creationWarning: `项目已创建，以下资料未完成。请在「资料与代码」中重试：${failures.join('；')}` } : undefined,
       })
     }
   }
@@ -767,6 +965,179 @@ function RequirementsPage({ projectId }: { projectId: string }) {
       if (!signal.aborted) setBusy(false)
     }
   }
+  const renderSourcesAndPreview = (compact = false) => project && (
+    <div className={compact ? 'req-drawer-stack' : 'req-setup-sources-grid'}>
+      <section className="requirements-card" aria-label="需求资料">
+        <div className="requirements-card-heading">
+          <h3><FolderOpen size={16} aria-hidden="true" />原始资料与代码</h3>
+          <span className="requirements-badge">用户输入 · {project.sources.length}</span>
+        </div>
+        {!project.sources.length && <p className="requirements-empty">暂无补充资料，可添加文件、链接或已有项目代码。</p>}
+        {project.sources.length > 0 && (
+          <ul className="requirements-source-list" aria-label="原始资料列表" tabIndex={0}>
+            {project.sources.map(source => (
+              <li key={source.id}>
+                {source.kind === 'url' ? <Globe size={17} aria-hidden="true" /> : <FileText size={17} aria-hidden="true" />}
+                <div>
+                  <strong>{source.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码快照 · ${currentSources.includes(source) ? '当前' : '历史'}` : source.name}</strong>
+                  <p>{source.kind === 'file' && source.name === 'existing-project-code.md' ? '代码快照（只读） · ' : ''}{source.kind === 'file' ? `${source.sizeBytes} B` : source.url}</p>
+                  {source.remoteCode && (
+                    <>
+                      <p>仓库地址：{source.remoteCode.repository}</p>
+                      <p>分支：{source.remoteCode.branch || '默认分支'} · 模块目录：{source.remoteCode.directory || '仓库根目录'}</p>
+                    </>
+                  )}
+                  <details><summary>来源标识</summary><small>{source.id}</small>{source.remoteCode && <p>提交：{source.remoteCode.commit}</p>}</details>
+                </div>
+                <span className="requirements-badge">{source.kind === 'file' ? '文件' : '链接'}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <details className="requirements-source-additions">
+          <summary><Upload size={15} aria-hidden="true" />补充文件与链接<ChevronDown size={14} aria-hidden="true" /></summary>
+          <form onSubmit={event => {
+            event.preventDefault()
+            run('upload', async signal => {
+              const form = new FormData()
+              form.set('version', String(project.version))
+              files.forEach(file => form.append('files', file))
+              let updated: RequirementProject | undefined
+              try { updated = await request<RequirementProject>(`${endpoint}/sources`, signal, form); acceptProject(updated) } catch (caught) { await refresh(signal).catch(() => {}); throw caught }
+              setFiles([])
+              if (fileInput.current) fileInput.current.value = ''
+              await maybeAutoAnalyzeAfterContext(updated, signal)
+            })
+          }}>
+            <fieldset disabled={disabled}>
+              <label className={`requirements-upload-drop${files.length ? ' has-file' : ''}`}>
+                <span>补充文件</span>
+                <input ref={fileInput} type="file" multiple aria-label="补充文件" onChange={event => setFiles(Array.from(event.target.files || []))} />
+                <strong aria-hidden="true">{files.length ? `已选 ${files.length} 个文件` : '选择要上传的资料文件或技术契约'}</strong>
+                <small aria-hidden="true">支持 MD/TXT/PDF/DOCX、OpenAPI (JSON/YAML)、SQL、GraphQL、Proto 及截图 · 单次最多 7 个 · 累计 30 MiB</small>
+              </label>
+              {files.length > 0 && <ul className="requirements-file-pills">{files.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span></li>)}</ul>}
+              <button disabled={!files.length}><Upload size={15} />上传资料</button>
+            </fieldset>
+          </form>
+          <form onSubmit={event => {
+            event.preventDefault()
+            run('link', async signal => {
+              const updated = await request<RequirementProject>(`${endpoint}/sources`, signal, { version: project.version, url: url.trim() }, 'POST')
+              acceptProject(updated)
+              setUrl('')
+              await maybeAutoAnalyzeAfterContext(updated, signal)
+            })
+          }}>
+            <fieldset disabled={disabled}>
+              <label>补充链接<input type="url" placeholder="https://example.com/requirement" required value={url} onChange={event => setUrl(event.target.value)} /></label>
+              <button disabled={!/^https?:\/\//i.test(url.trim())}><Plus size={15} />添加链接</button>
+            </fieldset>
+          </form>
+        </details>
+        <WorkspaceContextImporter
+          disabled={disabled}
+          loadCatalog={signal => request<RequirementContextCatalog>(`${endpoint}/context-catalog`, signal)}
+          onImport={payload => action(async signal => {
+            const updated = await request<RequirementProject>(`${endpoint}/context-sources`, signal, { ...payload, version: project.version }, 'POST')
+            acceptProject(updated)
+            await maybeAutoAnalyzeAfterContext(updated, signal)
+          }, 'context-import')}
+        />
+        <label className="req-auto-continue-check req-context-auto-check">
+          <input
+            type="checkbox"
+            checked={autoAnalyzeOnContext}
+            disabled={disabled}
+            onChange={event => setAutoAnalyzeOnContext(event.target.checked)}
+          />
+          <span>补充资料 / 链接 / 站内上下文后自动开始分析需求</span>
+        </label>
+        {feedback('sources')}
+        {project.remoteCodeConfig && <p className="requirements-prewrap" style={{ overflowWrap: 'anywhere' }}>已保存的仓库配置：{project.remoteCodeConfig.repository} · {project.remoteCodeConfig.branch || '默认分支'} · {project.remoteCodeConfig.directory || '仓库根目录'}</p>}
+        {repositoryRoles.map(role => { const config = project.repositories?.[role]; return config && <p key={role} className="repo-access-note">{repositoryLabels[role]}仓库：{config.repository} · {config.branch || '默认分支'} · {config.directory || '仓库根目录'}</p> })}
+        <details className="requirements-source-additions">
+          <summary><FolderOpen size={15} aria-hidden="true" />添加已有项目代码<ChevronDown size={14} aria-hidden="true" /></summary>
+          <div className="requirements-code-stack">
+            <CodeDirectoryInput disabled={disabled} onAdd={selection => action(async signal => { const snapshot = await readCodeSnapshot(selection, signal); await mutate('/code-snapshot', { files: snapshot }, signal); await refresh(signal) })} />
+            {roleForms(false)}
+            {!project.repositories && <RemoteCodeInput saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/remote-code-snapshot', { ...selection }, signal))} />}
+            <details className="requirements-repo-settings">
+              <summary><GitBranch size={14} aria-hidden="true" />仅保存项目仓库默认配置（不拉取快照）<ChevronDown size={14} aria-hidden="true" /></summary>
+              <div className="requirements-code-stack">
+                {roleForms(true)}
+                {project.remoteCodeConfig && <RemoteCodeInput settings saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/repository', { ...selection }, signal, 'PATCH'))} />}
+              </div>
+            </details>
+          </div>
+        </details>
+      </section>
+
+      <section className="requirements-card" aria-label="现有系统取证">
+        <div className="requirements-card-heading">
+          <h3><Layers size={16} aria-hidden="true" />现有系统取证</h3>
+          <span className="requirements-badge" data-configured={!!project.preview || undefined}>{project.preview ? '已配置' : '未配置'}</span>
+        </div>
+        <p className="requirements-card-description">提供现有页面地址，作为设计参考与页面基线来源。</p>
+        <form onSubmit={event => { event.preventDefault(); run('preview', signal => mutate('/preview', { origin: previewOrigin.trim(), entryPaths }, signal, 'PATCH')) }}>
+          <fieldset disabled={disabled}>
+            <label>现有系统地址<input type="url" aria-label="现有系统地址" placeholder="http://localhost:5173" maxLength={200} value={previewOrigin} onChange={event => setPreviewOrigin(event.target.value)} /></label>
+            <label>完整业务入口（可选，每行一个）<textarea rows={3} maxLength={13000} aria-describedby="preview-entry-help" value={previewEntries} onChange={event => setPreviewEntries(event.target.value)} placeholder="https://tmp.test.sunmi.com/projects/overview/view?projectId=123" /></label>
+            <p id="preview-entry-help" className="requirements-card-description">页面依赖项目或计划参数时，粘贴浏览器中的完整入口；最多 12 条，同一取证环境，不含密码、Cookie 或令牌。</p>
+            <div className="requirements-toolbar requirements-compact-actions">
+              <button type="submit" disabled={!previewOrigin.trim()}><Save size={15} />保存取证地址</button>
+              {project.preview && (
+                <>
+                  <button type="button" onClick={() => run('preview', signal => mutate('/preview', { origin: project.preview!.origin }, signal, 'PATCH'))}><RefreshCw size={15} />下次重新取证</button>
+                  <button type="button" onClick={() => run('preview', signal => mutate('/preview', { origin: '' }, signal, 'PATCH'))}><X size={15} />停用取证</button>
+                </>
+              )}
+            </div>
+          </fieldset>
+          {project.preview && <p className="requirements-preview-status" role="status">{project.preview.origin} · 取证版本 {project.preview.generation}</p>}
+        </form>
+        {feedback('preview')}
+      </section>
+    </div>
+  )
+
+  const renderEvidenceSection = () => project && (
+    <section className="requirements-card requirements-evidence" aria-label="资料证据">
+      <div className="requirements-card-heading">
+        <h3><FileText size={16} aria-hidden="true" />系统提取证据</h3>
+        <span className="requirements-badge">只读依据</span>
+      </div>
+      <p className="requirements-card-description">系统整理的源码与资料摘录，不等同于用户原始输入或运行验证。</p>
+      {!project.evidence.length && <p className="requirements-empty">{runningJob?.stage === 'analyze' ? '资料分析完成后，证据摘要会更新在此处。' : '分析需求后，在此查看资料摘要及其局限。'}</p>}
+      {project.evidence.map(item => {
+        const source = project.sources.find(s => s.id === item.sourceId)
+        return (
+          <article className="requirements-evidence-item" key={item.sourceId}>
+            <h4>{source?.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码证据` : source?.name || item.sourceId}</h4>
+            {source?.repositoryRole && <small className="repo-access-note">{source.remoteCode?.repository} · {source.remoteCode?.commit}</small>}
+            <p className="requirements-prewrap">{item.summary}</p>
+            {item.references?.map((reference, index) => (
+              <details key={index}><summary>{reference.path}</summary><pre className="requirements-prewrap">{reference.quote}</pre></details>
+            ))}
+            <p className="requirements-limitations">局限：{item.limitations || '未记录'}</p>
+          </article>
+        )
+      })}
+      <SystemPageEvidence anchors={project.sourceAnchors ?? []} revision={revision} revisionNumber={revision ? project.revisions.indexOf(revision) + 1 : 0} historical={historical} endpoint={endpoint}>
+        {!historical && !revision?.capturePlan?.sourceFallback?.images?.length && (
+          <button type="button" disabled={disabled || !analyzed || !currentPrd || !!unresolved.length || !project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md')} onClick={() => job('reconstruct')}>
+            <Layers size={15} aria-hidden="true" />生成现状复刻图
+          </button>
+        )}
+        {(!evidenceJob || operation?.state === 'pending' || operation?.state === 'error') && !historical && feedback('reconstruction')}
+        {evidenceJob?.status === 'running' && taskFeedback}
+        {evidenceJob && ['failed', 'cancelled', 'interrupted'].includes(evidenceJob.status) && (
+          <ExecutionFeedback state={evidenceJob.status === 'failed' ? 'error' : 'waiting'} title={`现状复刻${jobStatuses[evidenceJob.status]}`} detail={evidenceJob.error || '未保存复刻图，原修订保持不变。'} />
+        )}
+      </SystemPageEvidence>
+    </section>
+  )
+
   return <div className="workbench-shell">
     <RecordSidebar
       ariaLabel="需求项目"
@@ -840,6 +1211,48 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                   <div className="requirements-model"><span>Copilot 模型</span><ModelPicker label="需求项目模型" value={selectedModel} models={catalog?.models} hasImages={initialFiles.some(file => /\.(png|jpe?g|webp)$/i.test(file.name)) || visualPreview} loading={!catalog && !modelError} disabled={busy || !catalog} onSelect={setModelId} /></div>
                   <small className="requirements-field-hint">涉及图片资料或现有系统页面截图取证时，请选择支持视觉能力的模型。</small>
                 </div>
+                <div className="req-create-preferences">
+                  <fieldset className="req-mode-fieldset">
+                    <legend>澄清与推进模式</legend>
+                    <div className="req-mode-options">
+                      <label className="req-mode-card" data-selected={initialClarificationMode === 'interactive' || undefined}>
+                        <input
+                          type="radio"
+                          name="create-clarification-mode"
+                          checked={initialClarificationMode === 'interactive'}
+                          onChange={() => setInitialClarificationMode('interactive')}
+                        />
+                        <div>
+                          <strong>逐项人工澄清（默认）</strong>
+                          <small>重要分歧先由你确认，答完所有问题后自动接着生成 PRD</small>
+                        </div>
+                      </label>
+                      <label className="req-mode-card" data-selected={initialClarificationMode === 'auto-recommended' || undefined}>
+                        <input
+                          type="radio"
+                          name="create-clarification-mode"
+                          checked={initialClarificationMode === 'auto-recommended'}
+                          onChange={() => setInitialClarificationMode('auto-recommended')}
+                        />
+                        <div>
+                          <strong>按模型推荐默认自动执行</strong>
+                          <small>自动采纳推荐决策并连续生成在线 PRD，无需反复停顿问答</small>
+                        </div>
+                      </label>
+                    </div>
+                  </fieldset>
+                  <label className="req-web-research-toggle">
+                    <input
+                      type="checkbox"
+                      checked={initialWebResearch}
+                      onChange={event => setInitialWebResearch(event.target.checked)}
+                    />
+                    <div>
+                      <strong><Globe size={13} aria-hidden="true" /> 允许联网检索公开资料（竞品 / 行业方案 / 公开文档）</strong>
+                      <small>仅允许只读公开 HTTPS 网页（严格拦截内网与凭据 URL、单次会话限 6 次检索 + 6 次抓页）</small>
+                    </div>
+                  </label>
+                </div>
                 {modelError && <p className="requirements-error" role="alert"><span>{modelError}</span><button type="button" onClick={() => run('models', async signal => { setCatalog(await request('/api/copilot/models', signal)); setModelError('') })}><RefreshCw size={15} />重试模型目录</button></p>}
               </section>
               <details className="requirements-form-section requirements-optional-context">
@@ -883,396 +1296,739 @@ function RequirementsPage({ projectId }: { projectId: string }) {
           </form>
         </div>}
         {project && <>
-          <section className="requirements-overview" aria-label="项目概况">
-            <div className="requirements-project-heading">
-              <div>
-                <div className="requirements-toolbar requirements-title-row">
+          <section className="req-compact-topbar" aria-label="项目概况">
+            <div className="req-topbar-row">
+              <div className="req-topbar-identity">
+                <div className="req-topbar-title-line">
                   <h2>{project.title}</h2>
                   <span className="requirements-status-pill" data-status={project.status} role="status">{statuses[project.status]} · v{project.version}</span>
                 </div>
-                <div className="requirements-meta-strip">
-                  <small>模型：{catalog?.models.find(item => item.id === project.modelId)?.name || project.modelId}</small>
-                  <small>资料：{project.sources.length} 份</small>
-                  {revision && <small>修订：共 {project.revisions.length} 版</small>}
-                  {project.preview && <small>现有系统地址：{project.preview.origin}</small>}
+                <div className="req-topbar-meta">
+                  <small>{catalog?.models.find(item => item.id === project.modelId)?.name || project.modelId}</small>
+                  <small>· {project.sources.length} 份资料</small>
+                  {revision && <small>· {project.revisions.length} 版修订</small>}
+                  {project.preview && <small title={project.preview.origin}>· 取证已配</small>}
+                  <button
+                    type="button"
+                    className="req-pref-pill"
+                    data-active={project.clarificationMode === 'auto-recommended' || undefined}
+                    disabled={disabled}
+                    aria-pressed={project.clarificationMode === 'auto-recommended'}
+                    title="点击切换：按模型推荐默认自动执行 / 逐项人工澄清"
+                    onClick={() => handleUpdateProjectSettings({
+                      clarificationMode: project.clarificationMode === 'auto-recommended' ? 'interactive' : 'auto-recommended',
+                    })}
+                  >
+                    <Sparkles size={11} aria-hidden="true" />
+                    <span>{project.clarificationMode === 'auto-recommended' ? '推荐自动执行' : '逐项澄清'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="req-pref-pill"
+                    data-active={project.webResearchEnabled || undefined}
+                    disabled={disabled}
+                    aria-pressed={Boolean(project.webResearchEnabled)}
+                    title="仅允许只读公开 HTTPS 网页检索（严禁私网与凭据，单会话限额）"
+                    onClick={() => handleUpdateProjectSettings({ webResearchEnabled: !project.webResearchEnabled })}
+                  >
+                    <Globe size={11} aria-hidden="true" />
+                    <span>{project.webResearchEnabled ? '联网检索：已开' : '联网检索：关'}</span>
+                  </button>
                 </div>
               </div>
-              <div className="requirements-project-actions">{primaryAction && <button className="requirements-primary-action" disabled={primaryAction.disabled} onClick={() => performStageAction(primaryAction.id)}><primaryAction.icon size={16} />{primaryAction.label}{!primaryAction.disabled && <ArrowRight size={14} aria-hidden="true" />}</button>}{runningJob && <button className="requirements-danger-outline" disabled={busy || !synced} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}><Square size={15} />取消任务</button>}</div>
-            </div>
-            <ol className="requirements-stage-strip" aria-label="任务阶段">{progressSteps.map((step, index) => <li key={step.title} data-completed={step.done} aria-current={index === currentStep ? 'step' : undefined}><span className="requirements-stage-number">{step.done ? <Check size={14} aria-hidden="true" /> : index + 1}</span><div><strong>{step.title}</strong><small>{step.note}</small></div></li>)}</ol>
-            <div className="requirements-overview-drawers">
-              <details className="requirements-description"><summary>查看需求描述<ChevronDown size={14} aria-hidden="true" /></summary><p className="requirements-prewrap">{project.description}</p></details>
-              <details className="requirements-all-actions"><summary>全部阶段操作<ChevronDown size={14} aria-hidden="true" /></summary><div className="requirements-toolbar requirements-stage-actions">{stageActions.filter(item => item.id !== primaryAction?.id).map(item => <button key={item.id} disabled={item.disabled} onClick={() => performStageAction(item.id)}><item.icon size={15} />{item.label}</button>)}</div></details>
-            </div>
-            {unresolved.length > 0 && <div className="requirements-attention" role="status"><Info size={16} aria-hidden="true" /><div><strong>需要你补充 {unresolved.length} 个问题</strong><p>填写答案后，继续按现有流程分析或生成 PRD。</p></div><button type="button" onClick={() => changeSection('decisions', true)}>去填写答案</button></div>}
-            {prdResumeReady && <p className="requirements-resume-banner" role="status"><Check size={15} aria-hidden="true" /><span>PRD 澄清答案已保存，可继续生成 PRD，无需重新分析。</span></p>}
-            {feedback('overview')}{taskFeedback}
-            {revisionId && !revision && <p role="alert">指定的设计修订不存在。<button onClick={() => setRevisionId('')}>查看当前修订</button></p>}
-            {showDownstream && revision && <div className="requirements-downstream-bar">
-              <CodingHandoff key={JSON.stringify([revision.id, project.remoteCodeConfig, project.repositories])} project={project} revision={revision} models={catalog?.models} disabled={disabled || !analyzed || !currentPrd || !!unresolved.length} load={signal => request(`${endpoint}/coding?revision=${encodeURIComponent(revision.id)}`, signal)} start={async fields => {
-                const signal = scope.current!.signal
-                try { return await request<RequirementCodingResult>(`${endpoint}/coding`, signal, { version: project.version, ...fields }) }
-                finally { if (!signal.aborted) await refresh(signal).catch(() => {}) }
-              }} />
-              {revision.confirmedAt && <div className="requirements-testing-handoff">
-                <div><strong><ClipboardList size={15} aria-hidden="true" />测试规划交接</strong><small>基于已确认 PRD 生成或查看独立测试用例规划</small></div>
-                {planningLink ? <a href={`/planning?planning=${encodeURIComponent(planningLink.planningId)}`}>继续用例设计</a> : <button type="button" disabled={disabled || historical || !analyzed || !currentPrd || !!unresolved.length} onClick={() => void action(async signal => {
-                  const draft = await request<{ id: string }>(`${endpoint}/planning`, signal, { version: project.version, revisionId: revision.id })
-                  if (!signal.aborted) navigate(`/planning?planning=${encodeURIComponent(draft.id)}`)
-                })}><FileText size={16} />设计测试用例</button>}
-              </div>}
-            </div>}
-            {loginInteraction && <div className="requirements-login-banner">
-              <p role="status">等待人工登录 · {loginInteraction.origin} · 截止 {new Date(loginInteraction.expiresAt).toLocaleTimeString()}</p>
-              <button ref={loginTrigger} type="button" onClick={() => setLoginPromptOpen(true)}><Play size={15} />处理登录请求</button>
-              <dialog ref={loginDialog} className="requirements-login-dialog" aria-labelledby="requirements-login-heading" onCancel={event => { event.preventDefault(); setLoginPromptOpen(false) }}>
-                <div className="requirements-toolbar"><h3 id="requirements-login-heading">需要你完成系统登录</h3><button type="button" aria-label="收起登录提示" title="收起登录提示" onClick={() => setLoginPromptOpen(false)}><X size={15} /></button></div>
-                <p><strong>{loginInteraction.origin}</strong></p>
-                <p>专用 Chrome 窗口将在 API 所在机器打开，请直接在该窗口完成登录。密码、验证码和会话不会交给设计模型。关闭提示不会取消任务。</p>
-                <p>仅允许目标系统同源认证；跳转其他 OA 域名暂未授权，可使用该系统提供的同源登录方式。远程服务无法在你的电脑打开窗口。</p>
-                <p>有效期至 <time dateTime={loginInteraction.expiresAt}>{new Date(loginInteraction.expiresAt).toLocaleString()}</time>，取消或超时后会话会被清理。</p>
-                <div className="requirements-toolbar">
-                  {loginInteraction.phase === 'ready' ? <button className="requirements-primary-action" autoFocus disabled={busy || !synced} onClick={() => run('login', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/login`, { action: 'open' }, signal))}><Play size={15} />打开登录窗口</button> : <button className="requirements-primary-action" autoFocus disabled={busy || !synced} onClick={() => run('login', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/login`, { action: 'continue' }, signal))}><Check size={15} />我已完成登录，继续取证</button>}
-                  <button disabled={busy || !synced} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/cancel`, {}, signal))}><Square size={15} />取消取证</button>
+
+              <div className="req-topbar-controls">
+                <div className="req-drawer-triggers" role="group" aria-label="上下文与诊断抽屉">
+                  <button
+                    type="button"
+                    className="req-drawer-trigger-btn"
+                    aria-pressed={rightDrawer === 'sources'}
+                    onClick={() => openDrawer('sources')}
+                  >
+                    <FolderOpen size={14} aria-hidden="true" />
+                    <span>资料与代码</span>
+                    <small>{project.sources.length}</small>
+                  </button>
+                  <button
+                    type="button"
+                    className="req-drawer-trigger-btn"
+                    aria-pressed={rightDrawer === 'evidence'}
+                    onClick={() => openDrawer('evidence')}
+                  >
+                    <FileSearch size={14} aria-hidden="true" />
+                    <span>提取证据</span>
+                    <small>{evidenceBadgeCount}</small>
+                  </button>
+                  {revision && (
+                    <button
+                      type="button"
+                      className="req-drawer-trigger-btn"
+                      aria-pressed={rightDrawer === 'comments'}
+                      onClick={() => {
+                        setCommentsFocusReqId(selectedId || undefined)
+                        openDrawer('comments')
+                      }}
+                    >
+                      <MessageSquare size={14} aria-hidden="true" />
+                      <span>批注</span>
+                      <small data-urgent={openCommentsCount > 0 || undefined}>{openCommentsCount || revisionComments.length}</small>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="req-drawer-trigger-btn"
+                    aria-pressed={rightDrawer === 'diagnostics'}
+                    onClick={() => openDrawer('diagnostics')}
+                  >
+                    <Terminal size={14} aria-hidden="true" />
+                    <span>执行诊断</span>
+                    <small>{project.jobs.length}</small>
+                  </button>
                 </div>
-                {feedback('login')}{feedback('overview')}
-                {error && <p className="requirements-error" role="alert">{error}</p>}
-              </dialog>
-            </div>}
+
+                <div className="req-primary-cta-group">
+                  {primaryAction && (
+                    <button
+                      type="button"
+                      className="requirements-primary-action"
+                      disabled={primaryAction.disabled}
+                      onClick={() => performStageAction(primaryAction.id)}
+                    >
+                      <primaryAction.icon size={15} aria-hidden="true" />
+                      <span>{primaryAction.label}</span>
+                      {!primaryAction.disabled && <ArrowRight size={14} aria-hidden="true" />}
+                    </button>
+                  )}
+                  {runningJob && (
+                    <button
+                      type="button"
+                      className="requirements-danger-outline"
+                      disabled={busy || !synced}
+                      onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}
+                    >
+                      <Square size={14} aria-hidden="true" />
+                      <span>取消任务</span>
+                    </button>
+                  )}
+                  <div className="req-more-menu-wrap" ref={moreMenuRef}>
+                    <button
+                      type="button"
+                      className="req-more-trigger"
+                      aria-label="更多项目操作"
+                      aria-expanded={moreMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setMoreMenuOpen(prev => !prev)}
+                    >
+                      <MoreHorizontal size={16} aria-hidden="true" />
+                    </button>
+                    {moreMenuOpen && (
+                      <div className="req-more-popover" role="menu" aria-label="更多项目操作" style={moreMenuStyle}>
+                        <div className="req-more-desc-block">
+                          <strong>原始需求描述</strong>
+                          <p className="requirements-prewrap">{project.description}</p>
+                        </div>
+                        {secondaryStageActions.length > 0 && (
+                          <div className="req-more-action-list">
+                            <span className="req-more-group-label">其他阶段操作</span>
+                            {secondaryStageActions.map(item => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                role="menuitem"
+                                disabled={item.disabled}
+                                onClick={() => {
+                                  setMoreMenuOpen(false)
+                                  performStageAction(item.id)
+                                }}
+                              >
+                                <item.icon size={14} aria-hidden="true" />
+                                <span>{item.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <nav className="req-stage-nav" aria-label="工作流阶段导航">
+              <ol className="req-stage-pills">
+                <li>
+                  <button
+                    type="button"
+                    className="req-stage-pill"
+                    data-active={activeStage === 'setup' || (activeStage === 'generating' && runningJob?.stage === 'analyze') || undefined}
+                    data-done={analyzed || undefined}
+                    aria-current={activeStage === 'setup' ? 'step' : undefined}
+                    disabled={primaryRunningGenerating}
+                    onClick={() => switchStage('setup')}
+                  >
+                    <span className="req-stage-pill-num">{analyzed ? <Check size={11} aria-hidden="true" /> : '1'}</span>
+                    <span>需求与准备</span>
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    className="req-stage-pill"
+                    data-active={activeStage === 'clarify' || undefined}
+                    data-done={(analyzed && !unresolved.length) || undefined}
+                    data-urgent={unresolved.length > 0 || undefined}
+                    aria-current={activeStage === 'clarify' ? 'step' : undefined}
+                    disabled={primaryRunningGenerating || (!unresolved.length && !project.decisions.length)}
+                    onClick={() => switchStage('clarify')}
+                  >
+                    <span className="req-stage-pill-num">{analyzed && !unresolved.length ? <Check size={11} aria-hidden="true" /> : '2'}</span>
+                    <span>澄清确认{unresolved.length > 0 ? ` (${unresolved.length})` : project.decisions.length > 0 ? ` (${project.decisions.length})` : ''}</span>
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    className="req-stage-pill"
+                    data-active={(activeStage === 'artifacts' && !latest?.confirmedAt) || (activeStage === 'generating' && runningJob?.stage === 'prd') || undefined}
+                    data-done={(currentPrd && !!latest?.confirmedAt) || undefined}
+                    aria-current={activeStage === 'artifacts' && !latest?.confirmedAt ? 'step' : undefined}
+                    disabled={primaryRunningGenerating || !revision}
+                    onClick={() => switchStage('artifacts')}
+                  >
+                    <span className="req-stage-pill-num">{currentPrd && latest?.confirmedAt ? <Check size={11} aria-hidden="true" /> : '3'}</span>
+                    <span>PRD 评审</span>
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    className="req-stage-pill"
+                    data-active={(activeStage === 'artifacts' && !!latest?.confirmedAt) || undefined}
+                    data-done={Boolean(latest?.designConfirmedAt || latest?.noDesignConfirmedAt) || undefined}
+                    aria-current={activeStage === 'artifacts' && !!latest?.confirmedAt ? 'step' : undefined}
+                    disabled={primaryRunningGenerating || !revision}
+                    onClick={() => switchStage('artifacts')}
+                  >
+                    <span className="req-stage-pill-num">{latest?.designConfirmedAt || latest?.noDesignConfirmedAt ? <Check size={11} aria-hidden="true" /> : '4'}</span>
+                    <span>设计与交接</span>
+                  </button>
+                </li>
+              </ol>
+              {currentStep >= 0 && progressSteps[currentStep] && (
+                <span className="req-stage-current-hint">
+                  当前：{progressSteps[currentStep].title} · {progressSteps[currentStep].note}
+                </span>
+              )}
+            </nav>
+
+            {unresolved.length > 0 && activeStage !== 'clarify' && activeStage !== 'generating' && (
+              <div className="requirements-attention req-compact-banner" role="status">
+                <span>需要补充 <strong>{unresolved.length}</strong> 个澄清问题，完成后即可生成 PRD。</span>
+                <button type="button" onClick={() => switchStage('clarify')}>去填写答案</button>
+              </div>
+            )}
+
+            {prdResumeReady && !running && (
+              <div className="requirements-resume-banner req-compact-banner" role="status">
+                <span><Check size={14} aria-hidden="true" /> PRD 澄清答案已保存，可继续生成 PRD，无需重新分析。</span>
+                <button type="button" className="requirements-primary-action" disabled={disabled} onClick={() => job('prd')}>继续生成 PRD</button>
+              </div>
+            )}
+
+            {!primaryRunningGenerating && feedback('overview')}
+            {running && !primaryRunningGenerating && runningJob?.stage !== 'design' && runningJob?.stage !== 'validate' && taskFeedback}
+            {revisionId && !revision && <p className="requirements-error" role="alert">指定的设计修订不存在。<button onClick={() => setRevisionId('')}>查看当前修订</button></p>}
+
+            {showDownstream && revision && activeStage === 'artifacts' && (
+              <div className="requirements-downstream-bar">
+                <CodingHandoff key={JSON.stringify([revision.id, project.remoteCodeConfig, project.repositories])} project={project} revision={revision} models={catalog?.models} disabled={disabled || !analyzed || !currentPrd || !!unresolved.length} load={signal => request(`${endpoint}/coding?revision=${encodeURIComponent(revision.id)}`, signal)} start={async fields => {
+                  const signal = scope.current!.signal
+                  try { return await request<RequirementCodingResult>(`${endpoint}/coding`, signal, { version: project.version, ...fields }) }
+                  finally { if (!signal.aborted) await refresh(signal).catch(() => {}) }
+                }} />
+                {revision.confirmedAt && (
+                  <div className="requirements-testing-handoff">
+                    <div><strong><ClipboardList size={15} aria-hidden="true" />测试规划交接</strong><small>基于已确认 PRD 生成或查看独立测试用例规划</small></div>
+                    {planningLink ? (
+                      <a href={`/planning?planning=${encodeURIComponent(planningLink.planningId)}`}>继续用例设计</a>
+                    ) : (
+                      <button type="button" disabled={disabled || historical || !analyzed || !currentPrd || !!unresolved.length} onClick={() => void action(async signal => {
+                        const draft = await request<{ id: string }>(`${endpoint}/planning`, signal, { version: project.version, revisionId: revision.id })
+                        if (!signal.aborted) navigate(`/planning?planning=${encodeURIComponent(draft.id)}`)
+                      })}><FileText size={16} />设计测试用例</button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {loginInteraction && (
+              <div className="requirements-login-banner">
+                <p role="status">等待人工登录 · {loginInteraction.origin} · 截止 {new Date(loginInteraction.expiresAt).toLocaleTimeString()}</p>
+                <button ref={loginTrigger} type="button" onClick={() => setLoginPromptOpen(true)}><Play size={15} />处理登录请求</button>
+                <dialog ref={loginDialog} className="requirements-login-dialog" aria-labelledby="requirements-login-heading" onCancel={event => { event.preventDefault(); setLoginPromptOpen(false) }}>
+                  <div className="requirements-toolbar"><h3 id="requirements-login-heading">需要你完成系统登录</h3><button type="button" aria-label="收起登录提示" title="收起登录提示" onClick={() => setLoginPromptOpen(false)}><X size={15} /></button></div>
+                  <p><strong>{loginInteraction.origin}</strong></p>
+                  <p>专用 Chrome 窗口将在 API 所在机器打开，请直接在该窗口完成登录。密码、验证码和会话不会交给设计模型。关闭提示不会取消任务。</p>
+                  <p>仅允许目标系统同源认证；跳转其他 OA 域名暂未授权，可使用该系统提供的同源登录方式。远程服务无法在你的电脑打开窗口。</p>
+                  <p>有效期至 <time dateTime={loginInteraction.expiresAt}>{new Date(loginInteraction.expiresAt).toLocaleString()}</time>，取消或超时后会话会被清理。</p>
+                  <div className="requirements-toolbar">
+                    {loginInteraction.phase === 'ready'
+                      ? <button className="requirements-primary-action" autoFocus disabled={busy || !synced} onClick={() => run('login', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/login`, { action: 'open' }, signal))}><Play size={15} />打开登录窗口</button>
+                      : <button className="requirements-primary-action" autoFocus disabled={busy || !synced} onClick={() => run('login', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/login`, { action: 'continue' }, signal))}><Check size={15} />我已完成登录，继续取证</button>}
+                    <button disabled={busy || !synced} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob!.id)}/cancel`, {}, signal))}><Square size={15} />取消取证</button>
+                  </div>
+                  {feedback('login')}{feedback('overview')}
+                  {error && <p className="requirements-error" role="alert">{error}</p>}
+                </dialog>
+              </div>
+            )}
+
             {lastJob?.error && <p className="requirements-error" role="alert">{stages[lastJob.stage]} · {lastJob.error}</p>}
-            {!!validation?.errors.length && <div className="requirements-error" role="alert"><div><strong>静态设计检查存在问题</strong><ul>{validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul></div><button onClick={() => changeSection('artifacts', true)}>查看系统产物</button></div>}
-            {captureNeedsInput && <section className="requirements-capture-recovery" aria-label="取证待补充">
-              <h3>取证待补充</h3>
-              <p>{lastJob?.error?.includes('PAGE_CAPTURE_LOGIN') ? '目标系统需要登录，当前独立取证浏览器没有登录会话。仅在你自己的浏览器登录不会同步到平台。' : '本次取证已停止，请根据失败原因补充页面访问信息。'}</p>
-              <form onSubmit={event => { event.preventDefault(); run('capture-preview', signal => mutate('/preview', { origin: previewOrigin.trim(), entryPaths }, signal, 'PATCH')) }}>
-                <fieldset disabled={disabled}><label>修正取证地址<input type="url" required aria-label="修正取证地址" maxLength={200} value={previewOrigin} onChange={event => setPreviewOrigin(event.target.value)} /></label><label>修正取证业务入口<textarea rows={2} maxLength={13000} value={previewEntries} onChange={event => setPreviewEntries(event.target.value)} placeholder="每行一个完整入口，包含 projectId 等非敏感参数" /></label><button type="submit"><Save size={15} />保存地址</button></fieldset>
-              </form>
-              <form onSubmit={event => {
-                event.preventDefault()
-                run('capture-note', async signal => {
-                  if (/\b(?:password|passwd|cookie|authorization|access[_-]?token|secret)\s*[:=]|(?:密码|令牌)\s*[:：=]/i.test(captureNote)) throw new Error('请移除密码、Cookie、令牌或其他凭据，只提交非敏感访问说明')
-                  const form = new FormData()
-                  form.set('version', String(project.version))
-                  form.append('files', new File([captureNote.trim()], 'capture-access-notes.txt', { type: 'text/plain' }))
-                  try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught }
-                  await refresh(signal); setCaptureNote('')
-                })
-              }}><fieldset disabled={disabled}><label>页面访问补充说明<textarea aria-label="页面访问补充说明" required maxLength={8000} rows={4} value={captureNote} onChange={event => setCaptureNote(event.target.value)} /></label>
-                <p className="requirements-card-description">仅填写路由、登录要求、依赖域名或读取接口说明，不要填写密码、Cookie 或令牌。提交后需重新分析需求并确认 PRD；不会自动开放跨域访问或恢复登录。</p>
-                <button type="submit" disabled={!captureNote.trim()}><Upload size={15} />提交补充资料</button></fieldset></form>
-              {feedback('capture')}
-              <button className="requirements-primary-action" type="button" disabled={disabled || !analyzed || unresolved.length > 0} onClick={() => job('prd', retryPrd)}><RefreshCw size={15} />重新取证并生成 PRD</button>
-            </section>}
-          </section>
-          <div ref={sectionTabs} className="requirements-detail-tabs" role="tablist" aria-label="任务详情功能分区">{detailSections.map((item, index) => <button key={item.id} id={`requirements-tab-${item.id}`} type="button" role="tab" data-section={item.id} aria-selected={activeSection === item.id} aria-controls={`requirements-panel-${item.id}`} tabIndex={activeSection === item.id ? 0 : -1} onClick={() => changeSection(item.id)} onKeyDown={event => {
-            const offset = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? detailSections.length - 1 : offset ? (index + offset + detailSections.length) % detailSections.length : undefined
-            if (next !== undefined) { event.preventDefault(); changeSection(detailSections[next].id, true) }
-          }}><item.icon size={16} aria-hidden="true" /><span>{item.title}</span>{item.id === 'sources' && <small>{project.sources.length}</small>}{item.id === 'decisions' && <small data-urgent={unresolved.length > 0 || undefined} aria-label={unresolved.length ? `${unresolved.length} 个待回答` : `${project.decisions.length} 项已确认`}>{unresolved.length || project.decisions.length}</small>}{item.id === 'activity' && <small>{project.jobs.length}</small>}</button>)}</div>
-          <section id="requirements-panel-sources" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-sources" hidden={activeSection !== 'sources'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>用户输入与证据</h2><p>原始资料与系统提取依据分开查看，取证与代码配置按需展开。</p></header>
-            <div className="requirements-input-grid"><div>
-          <section className="requirements-card" aria-label="需求资料"><div className="requirements-card-heading"><h3><FolderOpen size={16} aria-hidden="true" />原始资料</h3><span className="requirements-badge">用户输入 · {project.sources.length}</span></div>
-            {!project.sources.length && <p className="requirements-empty">暂无补充资料，可添加文件、链接或已有项目代码。</p>}
-            {project.sources.length > 0 && <ul className="requirements-source-list" aria-label="原始资料列表" tabIndex={0}>{project.sources.map(source => <li key={source.id}>{source.kind === 'url' ? <Globe size={17} aria-hidden="true" /> : <FileText size={17} aria-hidden="true" />}<div><strong>{source.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码快照 · ${currentSources.includes(source) ? '当前' : '历史'}` : source.name}</strong><p>{source.kind === 'file' && source.name === 'existing-project-code.md' ? '代码快照（只读） · ' : ''}{source.kind === 'file' ? `${source.sizeBytes} B` : source.url}</p>{source.remoteCode && <><p>仓库地址：{source.remoteCode.repository}</p><p>分支：{source.remoteCode.branch || '默认分支'} · 模块目录：{source.remoteCode.directory || '仓库根目录'}</p></>}<details><summary>来源标识</summary><small>{source.id}</small>{source.remoteCode && <p>提交：{source.remoteCode.commit}</p>}</details></div><span className="requirements-badge">{source.kind === 'file' ? '文件' : '链接'}</span></li>)}</ul>}
-            <details className="requirements-source-additions"><summary><Upload size={15} aria-hidden="true" />补充文件与链接<ChevronDown size={14} aria-hidden="true" /></summary>
-            <form onSubmit={event => { event.preventDefault(); run('upload', async signal => { const form = new FormData(); form.set('version', String(project.version)); files.forEach(file => form.append('files', file)); try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught } await refresh(signal); setFiles([]); if (fileInput.current) fileInput.current.value = '' }) }}><fieldset disabled={disabled}><label className={`requirements-upload-drop${files.length ? ' has-file' : ''}`}><span>补充文件</span><input ref={fileInput} type="file" multiple aria-label="补充文件" onChange={event => setFiles(Array.from(event.target.files || []))} /><strong aria-hidden="true">{files.length ? `已选 ${files.length} 个文件` : '选择要上传的资料文件或技术契约'}</strong><small aria-hidden="true">支持 MD/TXT/PDF/DOCX、OpenAPI (JSON/YAML)、SQL、GraphQL、Proto 及截图 · 单次最多 7 个 · 累计 30 MiB</small></label>{files.length > 0 && <ul className="requirements-file-pills">{files.map((file, index) => <li key={`${file.name}:${index}`}><span>{file.name}</span></li>)}</ul>}<button disabled={!files.length}><Upload size={15} />上传资料</button></fieldset></form>
-            <form onSubmit={event => { event.preventDefault(); run('link', async signal => { await mutate('/sources', { url: url.trim() }, signal); setUrl('') }) }}><fieldset disabled={disabled}><label>补充链接<input type="url" placeholder="https://example.com/requirement" required value={url} onChange={event => setUrl(event.target.value)} /></label><button disabled={!/^https?:\/\//i.test(url.trim())}><Plus size={15} />添加链接</button></fieldset></form>
-            </details>
-            <WorkspaceContextImporter
-              disabled={disabled}
-              loadCatalog={signal => request<RequirementContextCatalog>(`${endpoint}/context-catalog`, signal)}
-              onImport={payload => action(signal => mutate('/context-sources', payload, signal), 'context-import')}
-            />
-            {feedback('sources')}
-            {project.remoteCodeConfig && <p className="requirements-prewrap" style={{ overflowWrap: 'anywhere' }}>已保存的仓库配置：{project.remoteCodeConfig.repository} · {project.remoteCodeConfig.branch || '默认分支'} · {project.remoteCodeConfig.directory || '仓库根目录'}</p>}
-            {repositoryRoles.map(role => { const config = project.repositories?.[role]; return config && <p key={role} className="repo-access-note">{repositoryLabels[role]}仓库：{config.repository} · {config.branch || '默认分支'} · {config.directory || '仓库根目录'}</p> })}
-            <details className="requirements-source-additions"><summary><FolderOpen size={15} aria-hidden="true" />添加已有项目代码<ChevronDown size={14} aria-hidden="true" /></summary>
-              <div className="requirements-code-stack">
-                <CodeDirectoryInput disabled={disabled} onAdd={selection => action(async signal => { const snapshot = await readCodeSnapshot(selection, signal); await mutate('/code-snapshot', { files: snapshot }, signal); await refresh(signal) })} />
-                {roleForms(false)}
-                {!project.repositories && <RemoteCodeInput saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/remote-code-snapshot', { ...selection }, signal))} />}
-                <details className="requirements-repo-settings"><summary><GitBranch size={14} aria-hidden="true" />仅保存项目仓库默认配置（不拉取快照）<ChevronDown size={14} aria-hidden="true" /></summary><div className="requirements-code-stack">{roleForms(true)}{project.remoteCodeConfig && <RemoteCodeInput settings saved={project.remoteCodeConfig} disabled={disabled} onAdd={selection => action(signal => mutate('/repository', { ...selection }, signal, 'PATCH'))} />}</div></details>
+            {!!validation?.errors.length && (
+              <div className="requirements-error" role="alert">
+                <div><strong>静态设计检查存在问题</strong><ul>{validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul></div>
+                {activeStage !== 'artifacts' && revision && <button type="button" onClick={() => switchStage('artifacts')}>查看 PRD 与设计</button>}
               </div>
-            </details>
-          </section>
-          <section className="requirements-card" aria-label="现有系统取证"><div className="requirements-card-heading"><h3><Layers size={16} aria-hidden="true" />现有系统取证</h3><span className="requirements-badge" data-configured={!!project.preview || undefined}>{project.preview ? '已配置' : '未配置'}</span></div>
-            <p className="requirements-card-description">提供现有页面地址，作为设计参考与页面基线来源。</p>
-            <form onSubmit={event => { event.preventDefault(); run('preview', signal => mutate('/preview', { origin: previewOrigin.trim(), entryPaths }, signal, 'PATCH')) }}>
-              <fieldset disabled={disabled}><label>现有系统地址<input type="url" aria-label="现有系统地址" placeholder="http://localhost:5173" maxLength={200} value={previewOrigin} onChange={event => setPreviewOrigin(event.target.value)} /></label>
-                <label>完整业务入口（可选，每行一个）<textarea rows={3} maxLength={13000} aria-describedby="preview-entry-help" value={previewEntries} onChange={event => setPreviewEntries(event.target.value)} placeholder="https://tmp.test.sunmi.com/projects/overview/view?projectId=123" /></label>
-                <p id="preview-entry-help" className="requirements-card-description">页面依赖项目或计划参数时，粘贴浏览器中的完整入口；最多 12 条，同一取证环境，不含密码、Cookie 或令牌。这里只补充取证上下文，不改变已确认的需求分类。</p>
-                <div className="requirements-toolbar requirements-compact-actions"><button type="submit" disabled={!previewOrigin.trim()}><Save size={15} />保存取证地址</button>{project.preview && <><button type="button" onClick={() => run('preview', signal => mutate('/preview', { origin: project.preview!.origin }, signal, 'PATCH'))}><RefreshCw size={15} />下次重新取证</button><button type="button" onClick={() => run('preview', signal => mutate('/preview', { origin: '' }, signal, 'PATCH'))}><X size={15} />停用取证</button></>}</div>
-              </fieldset>
-              {project.preview && <p className="requirements-preview-status" role="status">{project.preview.origin} · 取证版本 {project.preview.generation}</p>}
-            </form>
-            {feedback('preview')}{project.preview && runningJob?.stage === 'prd' && taskFeedback}
-          </section>
-          </div><section className="requirements-card requirements-evidence" aria-label="资料证据"><div className="requirements-card-heading"><h3><FileText size={16} aria-hidden="true" />系统提取证据</h3><span className="requirements-badge">只读依据</span></div><p className="requirements-card-description">系统整理的摘要与局限，不等同于用户原始输入或运行验证。</p>
-            {runningJob?.stage === 'analyze' && taskFeedback}
-            {!project.evidence.length && <p className="requirements-empty">{runningJob?.stage === 'analyze' ? '资料分析完成后，证据摘要会更新在此处。' : '分析需求后，在此查看资料摘要及其局限。'}</p>}
-            {project.evidence.map(item => { const source = project.sources.find(source => source.id === item.sourceId); return <article className="requirements-evidence-item" key={item.sourceId}><h4>{source?.repositoryRole ? `${repositoryLabels[source.repositoryRole]}代码证据` : source?.name || item.sourceId}</h4>{source?.repositoryRole && <small className="repo-access-note">{source.remoteCode?.repository} · {source.remoteCode?.commit}</small>}<p className="requirements-prewrap">{item.summary}</p>{item.references?.map((reference, index) => <details key={index}><summary>{reference.path}</summary><pre className="requirements-prewrap">{reference.quote}</pre></details>)}<p className="requirements-limitations">局限：{item.limitations || '未记录'}</p></article> })}
-            <SystemPageEvidence anchors={project.sourceAnchors ?? []} revision={revision} revisionNumber={revision ? project.revisions.indexOf(revision) + 1 : 0} historical={historical} endpoint={endpoint}>
-              {!historical && !revision?.capturePlan?.sourceFallback?.images?.length && <button type="button" disabled={disabled || !analyzed || !currentPrd || !!unresolved.length || !project.sources.some(source => source.kind === 'file' && source.name === 'existing-project-code.md')} onClick={() => job('reconstruct')}><Layers size={15} aria-hidden="true" />生成现状复刻图</button>}
-              {(!evidenceJob || operation?.state === 'pending' || operation?.state === 'error') && !historical && feedback('reconstruction')}
-              {evidenceJob?.status === 'running' && taskFeedback}
-              {evidenceJob && ['failed', 'cancelled', 'interrupted'].includes(evidenceJob.status) && <ExecutionFeedback state={evidenceJob.status === 'failed' ? 'error' : 'waiting'} title={`现状复刻${jobStatuses[evidenceJob.status]}`} detail={evidenceJob.error || '未保存复刻图，原修订保持不变。'} />}
-            </SystemPageEvidence>
-          </section></div>
-          </section>
-          <section id="requirements-panel-decisions" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-decisions" hidden={activeSection !== 'decisions'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>澄清与决策</h2><p>优先处理待回答问题，已确认的业务决策单独保留。</p></header>
-            {!unresolved.length && <div className="requirements-empty"><Check size={18} aria-hidden="true" /><strong>当前没有待澄清问题</strong><p>已提交的答案保留在下方决策记录中。</p></div>}
-          {currentQuestion && <section className="requirements-card requirements-clarification" aria-label="待澄清问题"><div className="requirements-card-heading"><h3>待澄清问题 · {unresolved.length}</h3><span className="requirements-badge" role="status" aria-live="polite" aria-atomic="true">第 {questionIndex + 1} / {unresolved.length} 条 · 已填写 {answeredCount} / {unresolved.length}</span></div><div className="requirements-question-meter" aria-hidden="true"><span style={{ width: `${Math.round((answeredCount / unresolved.length) * 100)}%` }} /></div>{prdClarification && <p className="requirements-prd-clarification-note">这些问题来自 PRD 阶段。提交全部答案后可继续生成 PRD；修改代码或资料后仍需重新分析。</p>}<p id="requirements-question-help" className="requirements-card-description">选择选项后自动进入下一条，可返回修改；手动填写后使用“下一条”。方向键浏览选项，空格键确认。</p>{storageError && <p className="requirements-error" role="alert">{storageError}</p>}<form onSubmit={event => {
-            event.preventDefault(); const submitted = unresolved.filter(item => answers[item.id]?.trim()).map(item => ({ questionId: item.id, answer: answers[item.id].trim() }))
-            run('answers', async signal => { await mutate('/answers', { answers: submitted }, signal); setAnswers(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !submitted.some(item => item.questionId === id)))) })
-          }}><fieldset disabled={disabled}><fieldset key={currentQuestion.id} className="requirements-question" aria-describedby="requirements-question-help">
-            <legend ref={questionHeading} tabIndex={-1}><span className="requirements-priority-tag" data-priority={currentQuestion.priority}>{currentQuestion.priority}</span><span>{currentQuestion.text}</span></legend><p className="requirements-question-impact">{currentQuestion.impact}</p>
-            <div className="requirements-question-choices">{currentQuestion.choices.map((choice, index) => <label className="requirements-choice" key={index}>
-              <input type="radio" name={`question-${currentQuestion.id}`} aria-label={choice} aria-describedby={choice === currentQuestion.recommendation ? `requirements-recommendation-${index}` : undefined} checked={answers[currentQuestion.id] === choice} onChange={() => setAnswers(previous => ({ ...previous, [currentQuestion.id]: choice }))} onClick={event => chooseAnswer(choice, event.detail ? 'pointer' : 'keyboard')} onKeyDown={event => {
-                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseAnswer(choice, 'keyboard'); return }
-                const offset = ['ArrowDown', 'ArrowRight'].includes(event.key) ? 1 : ['ArrowUp', 'ArrowLeft'].includes(event.key) ? -1 : 0
-                if (offset) {
+            )}
+
+            {captureNeedsInput && (
+              <section className="requirements-capture-recovery" aria-label="取证待补充">
+                <h3>取证待补充</h3>
+                <p>{lastJob?.error?.includes('PAGE_CAPTURE_LOGIN') ? '目标系统需要登录，当前独立取证浏览器没有登录会话。仅在你自己的浏览器登录不会同步到平台。' : '本次取证已停止，请根据失败原因补充页面访问信息。'}</p>
+                <form onSubmit={event => { event.preventDefault(); run('capture-preview', signal => mutate('/preview', { origin: previewOrigin.trim(), entryPaths }, signal, 'PATCH')) }}>
+                  <fieldset disabled={disabled}>
+                    <label>修正取证地址<input type="url" required aria-label="修正取证地址" maxLength={200} value={previewOrigin} onChange={event => setPreviewOrigin(event.target.value)} /></label>
+                    <label>修正取证业务入口<textarea rows={2} maxLength={13000} value={previewEntries} onChange={event => setPreviewEntries(event.target.value)} placeholder="每行一个完整入口，包含 projectId 等非敏感参数" /></label>
+                    <button type="submit"><Save size={15} />保存地址</button>
+                  </fieldset>
+                </form>
+                <form onSubmit={event => {
                   event.preventDefault()
-                  const next = (index + offset + currentQuestion.choices.length) % currentQuestion.choices.length
-                  setAnswers(previous => ({ ...previous, [currentQuestion.id]: currentQuestion.choices[next] }))
-                  event.currentTarget.closest('fieldset')?.querySelectorAll<HTMLInputElement>('input[type=radio]')[next]?.focus()
-                }
-              }} />
-              <span>{choice}{choice === currentQuestion.recommendation && <span id={`requirements-recommendation-${index}`} className="requirements-recommendation">【推荐】</span>}</span>
-            </label>)}</div>
-            <label>回答 · {currentQuestion.id}<textarea rows={3} placeholder="选择上方推荐项，或在此输入具体业务约束与补充说明…" value={answers[currentQuestion.id] || ''} onChange={event => setAnswers(previous => ({ ...previous, [currentQuestion.id]: event.target.value }))} /></label>
-          </fieldset></fieldset>
-          <div className="requirements-question-footer"><nav className="requirements-question-navigation" aria-label="澄清问题切换"><button type="button" disabled={questionIndex === 0} onClick={event => showQuestion(questionIndex - 1, event.detail ? 'pointer' : 'keyboard')}><ChevronLeft size={15} aria-hidden="true" />上一条</button><button type="button" disabled={questionIndex === unresolved.length - 1} onClick={event => showQuestion(questionIndex + 1, event.detail ? 'pointer' : 'keyboard')}>下一条<ChevronRight size={15} aria-hidden="true" /></button></nav>
-            <button className="requirements-primary-action" type="submit" disabled={disabled || !answeredCount}><Save size={15} />提交已填写答案</button>
-          </div></form></section>}
-          {feedback('answers')}
-          {project.decisions.length > 0 && <details className="requirements-card requirements-decisions"><summary>已确认决策 · {project.decisions.length}</summary><div className="requirements-decision-list">{project.decisions.map((decision, index) => <article key={`${decision.question.id}:${index}`}><div className="requirements-decision-head"><span className="requirements-priority-tag" data-priority={decision.question.priority}>{decision.question.priority}</span><h3>{decision.question.text}</h3></div><p className="requirements-prewrap">{decision.answer}</p><time dateTime={decision.at}>{new Date(decision.at).toLocaleString()}</time></article>)}</div></details>}
+                  run('capture-note', async signal => {
+                    if (/\b(?:password|passwd|cookie|authorization|access[_-]?token|secret)\s*[:=]|(?:密码|令牌)\s*[:：=]/i.test(captureNote)) throw new Error('请移除密码、Cookie、令牌或其他凭据，只提交非敏感访问说明')
+                    const form = new FormData()
+                    form.set('version', String(project.version))
+                    form.append('files', new File([captureNote.trim()], 'capture-access-notes.txt', { type: 'text/plain' }))
+                    try { await request(`${endpoint}/sources`, signal, form) } catch (caught) { await refresh(signal).catch(() => {}); throw caught }
+                    await refresh(signal); setCaptureNote('')
+                  })
+                }}>
+                  <fieldset disabled={disabled}>
+                    <label>页面访问补充说明<textarea aria-label="页面访问补充说明" required maxLength={8000} rows={4} value={captureNote} onChange={event => setCaptureNote(event.target.value)} /></label>
+                    <p className="requirements-card-description">仅填写路由、登录要求、依赖域名或读取接口说明，不要填写密码、Cookie 或令牌。提交后需重新分析需求并确认 PRD；不会自动开放跨域访问或恢复登录。</p>
+                    <button type="submit" disabled={!captureNote.trim()}><Upload size={15} />提交补充资料</button>
+                  </fieldset>
+                </form>
+                {feedback('capture')}
+                <button className="requirements-primary-action" type="button" disabled={disabled || !analyzed || unresolved.length > 0} onClick={() => job('prd', retryPrd)}><RefreshCw size={15} />重新取证并生成 PRD</button>
+              </section>
+            )}
           </section>
-          <section id="requirements-panel-artifacts" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-artifacts" hidden={activeSection !== 'artifacts'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>系统产物</h2><p>围绕选中修订，以在线文档形态审阅与编辑 PRD，并联动作业原型与 UI 设计工作台。</p></header>
-            {!(runningJob?.stage === 'prd' && !revision) && taskFeedback}
-            {!revision && runningJob?.stage === 'prd' ? (
+
+          <section className="req-primary-stage" aria-label="工作区主舞台">
+            {activeStage === 'generating' && runningJob && (
               <PrdGeneratingDoc
                 project={project}
                 job={runningJob}
                 busy={busy}
                 onCancel={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}
+                onOpenDiagnostics={() => openDrawer('diagnostics')}
+                onOpenSources={() => openDrawer('sources')}
+                onStreamDone={() => { if (scope.current) void refresh(scope.current.signal).catch(() => {}) }}
               />
-            ) : !revision ? (
+            )}
+
+            {activeStage === 'setup' && (
+              <div className="req-setup-stage">
+                <section className="requirements-card req-setup-hero-card" aria-label="需求准备概览">
+                  <div className="req-setup-hero-head">
+                    <div>
+                      <h3>需求定义与分析准备</h3>
+                      <p className="requirements-card-description">核对需求描述，按需补充文档、代码快照或现有系统地址后，点击顶栏主按钮开始分析。</p>
+                    </div>
+                  </div>
+                  <div className="req-setup-desc-box">
+                    <p className="requirements-prewrap">{project.description}</p>
+                  </div>
+                </section>
+                {renderSourcesAndPreview(false)}
+              </div>
+            )}
+
+            {activeStage === 'clarify' && (
+              <RequirementClarificationStage
+                project={project}
+                unresolved={unresolved}
+                currentQuestion={currentQuestion}
+                questionIndex={questionIndex}
+                answers={answers}
+                answeredCount={answeredCount}
+                prdClarification={prdClarification}
+                canAutoGeneratePrd={analyzed}
+                disabled={disabled}
+                storageError={storageError}
+                feedbackNode={feedback('answers')}
+                questionHeadingRef={questionHeading}
+                onShowQuestion={showQuestion}
+                onChangeAnswer={(id, value) => setAnswers(previous => ({ ...previous, [id]: value }))}
+                onChooseAnswer={chooseAnswer}
+                onSubmitAnswers={handleSubmitAnswers}
+                onAcceptRecommendedAndGenerate={handleAcceptRecommendedAndGenerate}
+                onOpenEvidenceDrawer={() => openDrawer('evidence')}
+              />
+            )}
+
+            {activeStage === 'artifacts' && !revision && (
               <div className="prd-doc-empty-sheet">
                 <FileText size={22} aria-hidden="true" />
                 <strong>{running ? '正在处理任务，在线 PRD 文档尚未就绪' : '尚未生成在线 PRD 文档'}</strong>
                 <p>{running ? '当前阶段完成后可立即生成结构化在线 PRD 文档，无需重复启动。' : '补充资料并分析需求后，点击顶部「生成 PRD」即可直接在线阅读与编辑。'}</p>
               </div>
-            ) : null}
-          {revision && <section className="requirements-artifact-shell" aria-label="修订评审">
-            {runningJob?.stage === 'prd' && (
-              <PrdGeneratingDoc
-                project={project}
-                job={runningJob}
-                busy={busy}
-                onCancel={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal))}
-              />
             )}
-            <div className="requirements-artifact-bar">
-              <div className="requirements-revision-toolbar">
-                <FilterSelect label="修订历史" value={revision.id} options={project.revisions.map((item, index) => ({ value: item.id, label: `修订 ${index + 1} · ${new Date(item.createdAt).toLocaleString()}${item.id === latest?.id ? ' · 当前' : ''}` }))} onChange={value => { if (editing && !window.confirm('放弃未保存的 PRD 编辑并切换修订？')) return; setRevisionId(value); setSelectedId(''); setEditing(false) }} />
-                {revision.prd.templateVersion !== 2 && <div className="requirements-exports" aria-label="导出修订"><Download size={16} />{(['md', 'docx', 'html', 'zip'] as const).map(format => <a key={format} href={`${endpoint}/exports?format=${format}&revision=${encodeURIComponent(revision.id)}`} download>{format.toUpperCase()}</a>)}</div>}
-              </div>
-              <div className="requirements-artifact-meta">
-                {historical && <span className="requirements-badge" data-tone="amber" role="status">历史修订 · 只读</span>}
-                {revision.capturePlan?.sourceFallback && <span className="requirements-badge" data-tone="amber">基于源码复刻 · 真实运行态未验证</span>}
-                <span className="requirements-badge" data-confirmed={!!revision.confirmedAt || undefined}>PRD：{revision.confirmedAt ? '已确认' : '未确认'}</span>
-                <span className="requirements-badge" data-confirmed={!!(revision.designConfirmedAt || revision.noDesignConfirmedAt) || undefined}>设计：{revision.noDesignConfirmedAt ? '已确认无需界面' : revision.designConfirmedAt ? '已确认' : '未确认'}</span>
-                <details className="requirements-scope-disclosure"><summary>验证边界说明</summary><p className="requirements-limitations">验证范围：仅静态页面、映射与截图检查；未验证业务交互、接口或端到端流程。确认设计不代表交互验收通过，HTML 导出也是静态截图原型。</p></details>
-                {project.revisions.length > 1 && (
-                  <button
-                    type="button"
-                    disabled={editing}
-                    aria-pressed={docView === 'diff'}
-                    onClick={() => setDocView(prev => prev === 'diff' ? 'doc' : 'diff')}
-                  >
-                    <GitCompareArrows size={15} aria-hidden="true" />
-                    {docView === 'diff' ? '返回在线文档' : '版本对比'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  aria-pressed={commentsOpen}
-                  onClick={() => { setCommentsFocusReqId(selectedId || undefined); setCommentsOpen(prev => !prev) }}
-                >
-                  <MessageSquare size={15} aria-hidden="true" />
-                  {openCommentsCount > 0 ? `批注 (${openCommentsCount})` : `批注${revisionComments.length ? ` (${revisionComments.length})` : ''}`}
-                </button>
-                {revision.confirmedAt && !historical && (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    title="基于当前已确认修订创建一份可在线编辑的新草稿修订，保留已有原型与 UI 画板关联"
-                    onClick={() => run('fork-draft', async signal => {
-                      await mutate('/revisions/draft', {}, signal)
-                      setRevisionId('')
-                      setDocView('doc')
-                      setEdition('development')
-                    })}
-                  >
-                    <Copy size={15} aria-hidden="true" />
-                    派生可编辑草稿
-                  </button>
-                )}
-                {!historical && (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    title="将当前修订的 PRD 页面与设计状态同步创建为 UI 设计工作台可编辑画板，并反向关联到本修订"
-                    onClick={() => void handleSyncRevisionToUiStudio().catch(() => {})}
-                  >
-                    <Layers size={15} aria-hidden="true" />
-                    同步到 UI 设计工作台
-                  </button>
-                )}
-                {(syncedUiDoc || revision.uiDesignLinks?.[0]) && (
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc?.id ?? revision.uiDesignLinks![0].documentId)}`)}
-                  >
-                    <ExternalLink size={15} aria-hidden="true" />
-                    在 UI 工作台打开
-                  </button>
-                )}
-                <button ref={reviewTrigger} data-review-toggle type="button" disabled={editing} onClick={() => setWideReview(true)}><Maximize2 size={15} />宽屏评审</button>
-              </div>
-            </div>
-            {syncedUiDoc && (
-              <div className="prd-ui-sync-banner" role="status">
-                <span>
-                  已为本修订在 UI 设计工作台生成「<strong>{syncedUiDoc.title}</strong>」（共 {syncedUiDoc.artboardCount} 张可编辑画板），并自动关联到各功能点。
-                </span>
-                <div className="prd-ui-sync-banner-actions">
-                  <button type="button" className="requirements-primary-action" onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc.id)}`)}>
-                    <ExternalLink size={14} aria-hidden="true" /> 前往 UI 设计工作台查看
-                  </button>
-                  <button type="button" aria-label="关闭同步提示" onClick={() => setSyncedUiDoc(null)}>
-                    <X size={14} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            )}
-            {docView === 'diff' && project.revisions.length > 1 && (
-              <PrdDiffView
-                revisions={project.revisions}
-                currentRevisionId={revision.id}
-                onClose={() => setDocView('doc')}
-              />
-            )}
-            {validation && <details className="requirements-validation-strip" open><summary role="status"><span className="requirements-status-dot" data-status={validation.errors.length ? 'failed' : staticValidated ? 'completed' : 'needs_input'} aria-hidden="true" /><strong>静态设计检查：</strong><span>{validation.errors.length ? `发现 ${validation.errors.length} 项问题` : staticValidated ? '静态检查未报告错误 · 交互未验证' : '静态验证证据不完整，请重新检查设计 · 交互未验证'}</span><time dateTime={validation.at}>{formatTime(validation.at)}</time></summary><div className="requirements-validation-detail">{validation.errors.length > 0 && <ul>{validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}{Array.isArray(validation.limitations) && <ul aria-label="验证局限">{validation.limitations.filter((item): item is string => typeof item === 'string').map((item, index) => <li key={index}>{item}</li>)}</ul>}</div></details>}
-            <dialog ref={reviewDialog} open className="requirements-review-dialog" data-business-focus={focusedBusiness || undefined} aria-label="审阅模式" onCancel={event => { event.preventDefault(); setWideReview(false) }}>
-            {focusedBusiness ? <button className="business-close" data-review-toggle type="button" aria-label="关闭宽屏评审" title="关闭宽屏评审" onClick={() => setWideReview(false)}><X size={20} /></button> : <div className={`requirements-review-controls${wideReview ? ' requirements-review-dialog-heading' : ''}`}>
-            {wideReview && <h2>审阅模式</h2>}
-            {wideReview && revision.capturePlan?.sourceFallback && <span className="requirements-badge" data-tone="amber">基于源码复刻 · 真实运行态未验证</span>}
-            <label className="requirements-divider">设计区域宽度 <input aria-label="设计区域宽度" type="range" min={35} max={70} value={split} onChange={event => setSplit(Number(event.target.value))} /><output>{split}%</output></label>
-            <div className="requirements-review-actions"><button ref={exportTrigger} className="requirements-prd-export" type="button" disabled={busy || running || editing || !synced || exporting} aria-busy={exporting} title={revision.prd.templateVersion === 2 ? '下载 ZIP：业务评审版和开发规格版 Word，包含对应功能的原型截图' : '导出 Word 文档：仅 PRD 正文及本修订的原型截图'} onClick={exportPrd}><Download size={15} />{exporting ? '正在导出…' : '导出 PRD'}</button>
-            {wideReview && <button data-review-toggle type="button" aria-label="关闭宽屏评审" title="关闭宽屏评审" onClick={() => setWideReview(false)}><X size={16} /></button>}</div>
-            {exportStatus?.revisionId === revision.id && <p className="requirements-review-export-status" role={exportStatus.error ? 'alert' : 'status'}><span>{exportStatus.text}</span>{!exporting && <button type="button" aria-label="关闭导出提示" onClick={() => { setExportStatus(undefined); exportTrigger.current?.focus() }}><X size={15} /></button>}</p>}
-            </div>}
-            <fieldset className="requirements-mobile-switch requirements-segments"><legend className="requirements-sr-only">评审视图</legend>{[{ id: 'design', title: '设计' }, { id: 'prd', title: 'PRD' }].map(view => <label key={view.id}><input type="radio" name="requirements-mobile-view" checked={mobileView === view.id} onChange={() => setMobileView(view.id)} />{view.title}</label>)}</fieldset>
-            <div className="requirements-review" data-mobile-view={mobileView} data-editing={editing || undefined} style={{ '--requirements-split': `${split}%` } as React.CSSProperties}>
-              <div className="requirements-prd-pane" tabIndex={0} role="region" aria-label="PRD 评审">{feedback('prd')}<PrdReview
-                key={revision.id}
-                prd={revision.prd}
-                revision={revision}
-                projectId={project.id}
-                selectedId={selectedId}
-                reviewMode={wideReview}
-                edition={edition}
-                onEditionChange={setEdition}
-                activeNote={activeNote?.key}
-                onNote={key => setNoteSelection({ revisionId: revision.id, key })}
-                onRead={requirementId => setReading({ revisionId: revision.id, requirementId })}
-                onSelect={setSelectedId}
-                busy={busy || running || !synced}
-                readOnly={prdReadOnly}
-                onEditing={setEditing}
-                comments={revisionComments}
-                pendingRefinements={pendingRefinements}
-                uiPreviews={uiPreviews}
-                sourceIds={project.sources.map(item => item.id)}
-                onOpenComments={reqId => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(undefined); setCommentsOpen(true) }}
-                onOpenCommentThread={(commentId, reqId) => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(commentId); setCommentsOpen(true) }}
-                onAddInlineComment={handleAddInlineComment}
-                onOpenRefine={(req, baseCandidate) => setRefineModalState({ requirement: req, baseCandidate })}
-                onResolveRefinement={handleResolveRefinement}
-                onOpenBindUi={handleOpenBindUi}
-                onSyncUiSnapshot={handleSyncUiSnapshot}
-                onRemoveUiLink={handleRemoveUiLink}
-                onOpenUiStudio={href => navigate(href)}
-                onSaveRichDoc={handleSaveRichDoc}
-                onInlineAiRewrite={handleInlineAiRewrite}
-                onAlignPrd={handleAlignPrd}
-                onExportRichDoc={handleExportRichDoc}
-                onSave={async (prd: StructuredPrd, saveMode: 'in-place' | 'new-revision' = 'new-revision') => {
-                  await action(signal => mutate('/prd', saveMode === 'in-place' ? { prd, editMode: 'in-place' } : { prd }, signal, 'PATCH'), 'save-prd')
-                  setEditing(false)
-                }}
-              />
-                {business && !historical && <>{(!revision.businessReview || !businessNotes.length || revision.businessReview.changes.some(change => change.scope === 'ui' && !change.screenIds.length && revision.screens.length > 0)) && <div className="prd-business-guidance-actions"><button type="button" disabled={disabled || !currentPrd || !!unresolved.length} onClick={() => job('business-review')}><RefreshCw size={15} />整理业务变更</button>{!businessNotes.length && <button type="button" className="requirements-primary-action" onClick={() => setEdition('development')}><FileText size={15} />查看完整在线 PRD 文档（{revision.prd.requirements.length} 项功能）</button>}</div>}
-                  {!businessNotes.length && <p className="prd-business-guidance-note">业务评审版仅展示整理后的增量变更摘要；本修订已包含 {revision.prd.blocks.length} 个页面区块、{revision.prd.requirements.length} 项完整功能规格{revision.screens.length ? `与 ${revision.screens.length} 张设计原型` : ''}，可随时切换到完整在线文档阅读或编辑。</p>}
-                  {(!reviewJob || operation?.state !== 'success') && feedback('business-review')}
-                  {reviewJob && (!focusedBusiness || reviewJob.status !== 'succeeded') && <p role={reviewJob.status === 'failed' ? 'alert' : 'status'}>整理业务变更：{jobStatuses[reviewJob.status]}{reviewJob.error && ` · ${reviewJob.error}`}{reviewJob.status === 'running' && <button type="button" disabled={busy} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(reviewJob.id)}/cancel`, {}, signal))}>取消整理</button>}</p>}
-                </>}
-                {business && historical && !businessNotes.length && (
-                  <div className="prd-business-guidance-actions">
-                    <button type="button" className="requirements-primary-action" onClick={() => setEdition('development')}>
-                      <FileText size={15} />查看完整在线 PRD 文档（{revision.prd.requirements.length} 项功能）
-                    </button>
+
+            {revision && (
+              <section className="requirements-artifact-shell" aria-label="修订评审" hidden={activeStage !== 'artifacts'}>
+                  <div className="requirements-artifact-bar">
+                    <div className="requirements-revision-toolbar">
+                      <FilterSelect label="修订历史" value={revision.id} options={project.revisions.map((item, index) => ({ value: item.id, label: `修订 ${index + 1} · ${new Date(item.createdAt).toLocaleString()}${item.id === latest?.id ? ' · 当前' : ''}` }))} onChange={value => { if (editing && !window.confirm('放弃未保存的 PRD 编辑并切换修订？')) return; setRevisionId(value); setSelectedId(''); setEditing(false) }} />
+                      {revision.prd.templateVersion !== 2 && <div className="requirements-exports" aria-label="导出修订"><Download size={16} />{(['md', 'docx', 'html', 'zip'] as const).map(format => <a key={format} href={`${endpoint}/exports?format=${format}&revision=${encodeURIComponent(revision.id)}`} download>{format.toUpperCase()}</a>)}</div>}
+                    </div>
+                    <div className="requirements-artifact-meta">
+                      {historical && <span className="requirements-badge" data-tone="amber" role="status">历史修订 · 只读</span>}
+                      {revision.capturePlan?.sourceFallback && <span className="requirements-badge" data-tone="amber">基于源码复刻 · 真实运行态未验证</span>}
+                      <span className="requirements-badge" data-confirmed={!!revision.confirmedAt || undefined}>PRD：{revision.confirmedAt ? '已确认' : '未确认'}</span>
+                      <span className="requirements-badge" data-confirmed={!!(revision.designConfirmedAt || revision.noDesignConfirmedAt) || undefined}>设计：{revision.noDesignConfirmedAt ? '已确认无需界面' : revision.designConfirmedAt ? '已确认' : '未确认'}</span>
+                      <details className="requirements-scope-disclosure"><summary>验证边界说明</summary><p className="requirements-limitations">验证范围：仅静态页面、映射与截图检查；未验证业务交互、接口或端到端流程。确认设计不代表交互验收通过，HTML 导出也是静态截图原型。</p></details>
+                      {hasDesignContent && !editing && (
+                        <div className="req-layout-switch" role="group" aria-label="文档与设计视图模式">
+                          <button
+                            type="button"
+                            aria-pressed={!designPaneOpen}
+                            onClick={() => setDesignPaneOpen(false)}
+                          >
+                            <FileText size={13} aria-hidden="true" />
+                            <span>仅看文档</span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={designPaneOpen}
+                            onClick={() => setDesignPaneOpen(true)}
+                          >
+                            <Columns2 size={13} aria-hidden="true" />
+                            <span>文档+设计对照</span>
+                          </button>
+                        </div>
+                      )}
+                      {project.revisions.length > 1 && (
+                        <button
+                          type="button"
+                          disabled={editing}
+                          aria-pressed={docView === 'diff'}
+                          onClick={() => setDocView(prev => prev === 'diff' ? 'doc' : 'diff')}
+                        >
+                          <GitCompareArrows size={15} aria-hidden="true" />
+                          {docView === 'diff' ? '返回在线文档' : '版本对比'}
+                        </button>
+                      )}
+                      {revision.confirmedAt && !historical && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          title="基于当前已确认修订创建一份可在线编辑的新草稿修订，保留已有原型与 UI 画板关联"
+                          onClick={() => run('fork-draft', async signal => {
+                            await mutate('/revisions/draft', {}, signal)
+                            setRevisionId('')
+                            setDocView('doc')
+                            setEdition('development')
+                          })}
+                        >
+                          <Copy size={15} aria-hidden="true" />
+                          派生可编辑草稿
+                        </button>
+                      )}
+                      {!historical && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          title="将当前修订的 PRD 页面与设计状态同步创建为 UI 设计工作台可编辑画板，并反向关联到本修订"
+                          onClick={() => void handleSyncRevisionToUiStudio().catch(() => {})}
+                        >
+                          <Layers size={15} aria-hidden="true" />
+                          同步到 UI 设计工作台
+                        </button>
+                      )}
+                      {(syncedUiDoc || revision.uiDesignLinks?.[0]) && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc?.id ?? revision.uiDesignLinks![0].documentId)}`)}
+                        >
+                          <ExternalLink size={15} aria-hidden="true" />
+                          在 UI 工作台打开
+                        </button>
+                      )}
+                      {!showDesignSplit && (
+                        <button
+                          ref={exportTrigger}
+                          className="requirements-prd-export"
+                          type="button"
+                          disabled={busy || running || editing || !synced || exporting}
+                          aria-busy={exporting}
+                          title={revision.prd.templateVersion === 2 ? '下载 ZIP：业务评审版和开发规格版 Word，包含对应功能的原型截图' : '导出 Word 文档：仅 PRD 正文及本修订的原型截图'}
+                          onClick={exportPrd}
+                        >
+                          <Download size={15} aria-hidden="true" />
+                          {exporting ? '正在导出…' : '导出 PRD'}
+                        </button>
+                      )}
+                      <button ref={reviewTrigger} data-review-toggle type="button" disabled={editing} onClick={() => setWideReview(true)}><Maximize2 size={15} />宽屏评审</button>
+                    </div>
                   </div>
-                )}
-              </div>
-              <div className="requirements-design-pane" tabIndex={0} role="region" aria-label="设计评审">
-                {!business && uiPreviews.length > 0 && (
-                  <div className="prd-design-pane-switcher" role="tablist" aria-label="设计视图来源">
-                    <button type="button" role="tab" aria-selected={designPaneMode === 'prototype'} onClick={() => setDesignPaneMode('prototype')}>
-                      静态原型 ({revision.screens.length})
-                    </button>
-                    <button type="button" role="tab" aria-selected={designPaneMode === 'ui-studio'} onClick={() => setDesignPaneMode('ui-studio')}>
-                      <Layers size={13} aria-hidden="true" /> UI 工作室活体画板 ({uiPreviews.length})
-                    </button>
-                  </div>
-                )}
-                {runningJob?.stage === 'design' || runningJob?.stage === 'validate' ? taskFeedback : null}
-                {business && (activeNote || (!revision.screens.length && !uiPreviews.length)) ? (
-                  <BusinessPreview key={`${revision.id}:${activeNote?.key}`} note={activeNote} revision={revision} projectId={project.id} />
-                ) : (
-                  <>
-                    {business && !activeNote && revision.screens.length > 0 && (
-                      <div className="prd-design-fallback-strip" role="status">
-                        <span>业务变更清单尚未关联到具体页面，以下直接展示本修订已生成的 {revision.screens.length} 张设计原型。</span>
-                        <button type="button" onClick={() => setEdition('development')}>切到完整文档</button>
+                  {!showDesignSplit && exportStatus?.revisionId === revision.id && (
+                    <p className="requirements-review-export-status req-inline-export-status" role={exportStatus.error ? 'alert' : 'status'}>
+                      <span>{exportStatus.text}</span>
+                      {!exporting && <button type="button" aria-label="关闭导出提示" onClick={() => { setExportStatus(undefined); exportTrigger.current?.focus() }}><X size={15} /></button>}
+                    </p>
+                  )}
+                  {syncedUiDoc && (
+                    <div className="prd-ui-sync-banner" role="status">
+                      <span>
+                        已为本修订在 UI 设计工作台生成「<strong>{syncedUiDoc.title}</strong>」（共 {syncedUiDoc.artboardCount} 张可编辑画板），并自动关联到各功能点。
+                      </span>
+                      <div className="prd-ui-sync-banner-actions">
+                        <button type="button" className="requirements-primary-action" onClick={() => navigate(`/ui-design/${encodeURIComponent(syncedUiDoc.id)}`)}>
+                          <ExternalLink size={14} aria-hidden="true" /> 前往 UI 设计工作台查看
+                        </button>
+                        <button type="button" aria-label="关闭同步提示" onClick={() => setSyncedUiDoc(null)}>
+                          <X size={14} aria-hidden="true" />
+                        </button>
                       </div>
+                    </div>
+                  )}
+                  {docView === 'diff' && project.revisions.length > 1 && (
+                    <PrdDiffView
+                      revisions={project.revisions}
+                      currentRevisionId={revision.id}
+                      onClose={() => setDocView('doc')}
+                    />
+                  )}
+                  {validation && <details className="requirements-validation-strip" open><summary role="status"><span className="requirements-status-dot" data-status={validation.errors.length ? 'failed' : staticValidated ? 'completed' : 'needs_input'} aria-hidden="true" /><strong>静态设计检查：</strong><span>{validation.errors.length ? `发现 ${validation.errors.length} 项问题` : staticValidated ? '静态检查未报告错误 · 交互未验证' : '静态验证证据不完整，请重新检查设计 · 交互未验证'}</span><time dateTime={validation.at}>{formatTime(validation.at)}</time></summary><div className="requirements-validation-detail">{validation.errors.length > 0 && <ul>{validation.errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}{Array.isArray(validation.limitations) && <ul aria-label="验证局限">{validation.limitations.filter((item): item is string => typeof item === 'string').map((item, index) => <li key={index}>{item}</li>)}</ul>}</div></details>}
+                  <dialog ref={reviewDialog} open className="requirements-review-dialog" data-business-focus={focusedBusiness || undefined} aria-label="审阅模式" onCancel={event => { event.preventDefault(); setWideReview(false) }}>
+                    {focusedBusiness ? <button className="business-close" data-review-toggle type="button" aria-label="关闭宽屏评审" title="关闭宽屏评审" onClick={() => setWideReview(false)}><X size={20} /></button> : showDesignSplit ? <div className={`requirements-review-controls${wideReview ? ' requirements-review-dialog-heading' : ''}`}>
+                      {wideReview && <h2>审阅模式</h2>}
+                      {wideReview && revision.capturePlan?.sourceFallback && <span className="requirements-badge" data-tone="amber">基于源码复刻 · 真实运行态未验证</span>}
+                      <label className="requirements-divider">设计区域宽度 <input aria-label="设计区域宽度" type="range" min={35} max={70} value={split} onChange={event => setSplit(Number(event.target.value))} /><output>{split}%</output></label>
+                      <div className="requirements-review-actions"><button ref={exportTrigger} className="requirements-prd-export" type="button" disabled={busy || running || editing || !synced || exporting} aria-busy={exporting} title={revision.prd.templateVersion === 2 ? '下载 ZIP：业务评审版和开发规格版 Word，包含对应功能的原型截图' : '导出 Word 文档：仅 PRD 正文及本修订的原型截图'} onClick={exportPrd}><Download size={15} />{exporting ? '正在导出…' : '导出 PRD'}</button>
+                      {wideReview && <button data-review-toggle type="button" aria-label="关闭宽屏评审" title="关闭宽屏评审" onClick={() => setWideReview(false)}><X size={16} /></button>}</div>
+                      {exportStatus?.revisionId === revision.id && <p className="requirements-review-export-status" role={exportStatus.error ? 'alert' : 'status'}><span>{exportStatus.text}</span>{!exporting && <button type="button" aria-label="关闭导出提示" onClick={() => { setExportStatus(undefined); exportTrigger.current?.focus() }}><X size={15} /></button>}</p>}
+                    </div> : null}
+                    {showDesignSplit && (
+                      <fieldset className="requirements-mobile-switch requirements-segments"><legend className="requirements-sr-only">评审视图</legend>{[{ id: 'design', title: '设计' }, { id: 'prd', title: 'PRD' }].map(view => <label key={view.id}><input type="radio" name="requirements-mobile-view" checked={mobileView === view.id} onChange={() => setMobileView(view.id)} />{view.title}</label>)}</fieldset>
                     )}
-                    {designPaneMode === 'ui-studio' && uiPreviews.length > 0 ? (
-                      <div className="prd-design-studio-stack">
-                        {uiPreviews.map(preview => (
-                          <EmbeddedUiDesignCard
-                            key={preview.link.id}
-                            item={preview}
-                            highlighted={selectedId === preview.link.requirementId || (reading.revisionId === revision.id && reading.requirementId === preview.link.requirementId)}
-                            busy={busy}
-                            onSyncLatestSnapshot={!prdReadOnly ? handleSyncUiSnapshot : undefined}
-                            onRemoveLink={!prdReadOnly ? handleRemoveUiLink : undefined}
-                            onOpenStudio={href => navigate(href)}
-                          />
-                        ))}
+                    <div
+                      ref={reviewGridRef}
+                      className={`requirements-review${draggingSplit ? ' is-dragging-split' : ''}`}
+                      data-mobile-view={mobileView}
+                      data-editing={editing || undefined}
+                      data-single-column={!showDesignSplit || undefined}
+                      style={{ '--requirements-split': `${split}%` } as React.CSSProperties}
+                    >
+                      <div className="requirements-prd-pane" tabIndex={0} role="region" aria-label="PRD 评审">{feedback('prd')}<PrdReview
+                        key={revision.id}
+                        prd={revision.prd}
+                        revision={revision}
+                        projectId={project.id}
+                        selectedId={selectedId}
+                        reviewMode={wideReview}
+                        edition={edition}
+                        onEditionChange={setEdition}
+                        activeNote={activeNote?.key}
+                        onNote={key => setNoteSelection({ revisionId: revision.id, key })}
+                        onRead={requirementId => setReading({ revisionId: revision.id, requirementId })}
+                        onSelect={setSelectedId}
+                        busy={busy || running || !synced}
+                        readOnly={prdReadOnly}
+                        onEditing={setEditing}
+                        comments={revisionComments}
+                        pendingRefinements={pendingRefinements}
+                        uiPreviews={uiPreviews}
+                        sourceIds={project.sources.map(item => item.id)}
+                        onOpenComments={reqId => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(undefined); setRightDrawer('comments') }}
+                        onOpenCommentThread={(commentId, reqId) => { setCommentsFocusReqId(reqId); setCommentsFocusCommentId(commentId); setRightDrawer('comments') }}
+                        onAddInlineComment={handleAddInlineComment}
+                        onOpenRefine={(req, baseCandidate, initialInstruction) => setRefineModalState({ requirement: req, baseCandidate, initialInstruction })}
+                        onResolveRefinement={handleResolveRefinement}
+                        onOpenBindUi={handleOpenBindUi}
+                        onSyncUiSnapshot={handleSyncUiSnapshot}
+                        onRemoveUiLink={handleRemoveUiLink}
+                        onOpenUiStudio={href => navigate(href)}
+                        onSaveRichDoc={handleSaveRichDoc}
+                        onInlineAiRewrite={handleInlineAiRewrite}
+                        onAlignPrd={handleAlignPrd}
+                        onExportRichDoc={handleExportRichDoc}
+                        businessActions={business ? {
+                          canOrganize: !historical && Boolean(currentPrd) && unresolved.length === 0,
+                          busy: disabled || !currentPrd || !!unresolved.length,
+                          onOrganizeBusinessReview: () => job('business-review'),
+                          onSwitchToDevelopment: () => setEdition('development'),
+                        } : undefined}
+                        onSave={async (prd: StructuredPrd, saveMode: 'in-place' | 'new-revision' = 'new-revision') => {
+                          await action(signal => mutate('/prd', saveMode === 'in-place' ? { prd, editMode: 'in-place' } : { prd }, signal, 'PATCH'), 'save-prd')
+                          setEditing(false)
+                        }}
+                      />
+                        {business && !historical && <>
+                          {revision.businessReview?.revisionId === revision.id && (!businessNotes.length || revision.businessReview.changes.some(change => change.scope === 'ui' && !change.screenIds.length && revision.screens.length > 0)) && (
+                            <div className="prd-business-guidance-actions">
+                              <button type="button" disabled={disabled || !currentPrd || !!unresolved.length} onClick={() => job('business-review')}><RefreshCw size={15} />整理业务变更</button>
+                            </div>
+                          )}
+                          {(!reviewJob || operation?.state !== 'success') && feedback('business-review')}
+                          {reviewJob && (!focusedBusiness || reviewJob.status !== 'succeeded') && <p role={reviewJob.status === 'failed' ? 'alert' : 'status'}>整理业务变更：{jobStatuses[reviewJob.status]}{reviewJob.error && ` · ${reviewJob.error}`}{reviewJob.status === 'running' && <button type="button" disabled={busy} onClick={() => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(reviewJob.id)}/cancel`, {}, signal))}>取消整理</button>}</p>}
+                        </>}
                       </div>
-                    ) : (
-                      <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
-            </dialog>
+                      {showDesignSplit && !focusedBusiness && (
+                        <div
+                          className="req-split-resizer"
+                          role="separator"
+                          aria-orientation="vertical"
+                          aria-label="拖拽调整文档与设计宽度比例"
+                          aria-valuenow={split}
+                          aria-valuemin={30}
+                          aria-valuemax={70}
+                          tabIndex={0}
+                          title="左右拖拽调整文档与设计面板宽度"
+                          onPointerDown={handleSplitPointerDown}
+                          onKeyDown={event => {
+                            if (event.key === 'ArrowLeft') { event.preventDefault(); setSplit(prev => Math.min(70, prev + 4)) }
+                            else if (event.key === 'ArrowRight') { event.preventDefault(); setSplit(prev => Math.max(30, prev - 4)) }
+                          }}
+                        >
+                          <span className="req-split-resizer-pill" aria-hidden="true" />
+                        </div>
+                      )}
+                      {showDesignSplit && (
+                      <div className="requirements-design-pane" tabIndex={0} role="region" aria-label="设计评审">
+                        {!business && uiPreviews.length > 0 && (
+                          <div className="prd-design-pane-switcher" role="tablist" aria-label="设计视图来源">
+                            <button type="button" role="tab" aria-selected={designPaneMode === 'prototype'} onClick={() => setDesignPaneMode('prototype')}>
+                              静态原型 ({revision.screens.length})
+                            </button>
+                            <button type="button" role="tab" aria-selected={designPaneMode === 'ui-studio'} onClick={() => setDesignPaneMode('ui-studio')}>
+                              <Layers size={13} aria-hidden="true" /> UI 工作室活体画板 ({uiPreviews.length})
+                            </button>
+                          </div>
+                        )}
+                        {runningJob?.stage === 'design' || runningJob?.stage === 'validate' ? taskFeedback : null}
+                        {business && (activeNote || (!revision.screens.length && !uiPreviews.length)) ? (
+                          <BusinessPreview key={`${revision.id}:${activeNote?.key}`} note={activeNote} revision={revision} projectId={project.id} />
+                        ) : (
+                          <>
+                            {business && !activeNote && revision.screens.length > 0 && (
+                              <div className="prd-design-fallback-strip" role="status">
+                                <span>业务变更清单尚未关联到具体页面，以下直接展示本修订已生成的 {revision.screens.length} 张设计原型。</span>
+                                <button type="button" onClick={() => setEdition('development')}>切到完整文档</button>
+                              </div>
+                            )}
+                            {designPaneMode === 'ui-studio' && uiPreviews.length > 0 ? (
+                              <div className="prd-design-studio-stack">
+                                {uiPreviews.map(preview => (
+                                  <EmbeddedUiDesignCard
+                                    key={preview.link.id}
+                                    item={preview}
+                                    highlighted={selectedId === preview.link.requirementId || (reading.revisionId === revision.id && reading.requirementId === preview.link.requirementId)}
+                                    busy={busy}
+                                    onSyncLatestSnapshot={!prdReadOnly ? handleSyncUiSnapshot : undefined}
+                                    onRemoveLink={!prdReadOnly ? handleRemoveUiLink : undefined}
+                                    onOpenStudio={href => navigate(href)}
+                                  />
+                                ))}
+                              </div>
+                            ) : (
+                              <DesignReview key={project.id} projectId={project.id} revision={revision} preferredScreen={adjustedPage} running={running} job={designJob} progress={designProgress} requestError={error} onRefresh={() => run('refresh', signal => refresh(signal))} taskError={lastJob?.status === 'failed' ? lastJob.error : undefined} onCancel={runningJob ? () => run('cancel', signal => mutate(`/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {}, signal)) : undefined} selectedId={reading.revisionId === revision.id ? reading.requirementId : ''} adjustmentDisabled={disabled || !analyzed || !currentPrd || unresolved.length > 0 || !revision.confirmedAt} onAdjust={(screenId, instruction) => action(async signal => { setMobileView('design'); const target = revision.screens.find(screen => screen.id === screenId); if (target) setAdjustedPage({ title: target.title, state: target.state }); await mutate('/jobs', { stage: 'design', screenId, instruction }, signal) })} />
+                            )}
+                          </>
+                        )}
+                      </div>
+                      )}
+                    </div>
+                  </dialog>
+                  <PrdRefineModal
+                    open={!!refineModalState}
+                    busy={busy}
+                    requirement={refineModalState?.requirement}
+                    baseCandidate={refineModalState?.baseCandidate}
+                    initialSelectedCommentIds={refineModalState?.initialCommentIds}
+                    initialInstruction={refineModalState?.initialInstruction}
+                    openComments={refineModalState
+                      ? revisionComments.filter(c => c.status === 'open' && c.anchor.requirementId === refineModalState.requirement.id)
+                      : []}
+                    onClose={() => setRefineModalState(null)}
+                    onSubmit={async payload => {
+                      await action(signal => mutate('/prd/refine', payload, signal), 'refine-prd')
+                      setRefineModalState(null)
+                    }}
+                  />
+                  <BindUiDesignModal
+                    open={!!bindUiReq}
+                    busy={busy}
+                    requirement={bindUiReq ?? undefined}
+                    uiDocuments={uiDocuments}
+                    onClose={() => setBindUiReq(null)}
+                    onBind={handleBindUi}
+                    onCreateAndBind={handleCreateAndBindUi}
+                  />
+                  <details className="requirements-revision-feedback">
+                    <summary><MessageSquare size={16} aria-hidden="true" />修订意见<ChevronDown size={14} aria-hidden="true" /></summary>
+                    <p>需求内容的修改走修订流程；单页设计调整请使用“调整原型”。</p>
+                    <form onSubmit={event => { event.preventDefault(); run('revision', async signal => { await mutate('/revisions', { instruction: instruction.trim() }, signal); setRevisionId(''); setSelectedId(''); setInstruction('') }) }}>
+                      <fieldset disabled={disabled}>
+                        <label>修订意见<textarea rows={3} placeholder="说明需要新增、修改或精简的业务规则，提交后将基于该修订重新分析…" required value={instruction} onChange={event => setInstruction(event.target.value)} /></label>
+                        <button disabled={!instruction.trim()}><Plus size={15} />创建修订</button>
+                      </fieldset>
+                    </form>
+                  </details>
+                  {feedback('revision')}
+                </section>
+            )}
+          </section>
+
+          <RequirementContextDrawer
+            open={rightDrawer === 'sources'}
+            title="资料与代码"
+            subtitle="管理需求文档、站内上下文、代码仓库快照与现有系统取证地址"
+            ariaLabel="资料与代码抽屉"
+            onClose={() => setRightDrawer(null)}
+          >
+            {renderSourcesAndPreview(true)}
+          </RequirementContextDrawer>
+
+          <RequirementContextDrawer
+            open={rightDrawer === 'evidence'}
+            title="系统提取证据"
+            subtitle="查看模型从资料与源码中提取的只读依据、代码摘录与现状页面证据"
+            ariaLabel="系统提取证据抽屉"
+            onClose={() => setRightDrawer(null)}
+          >
+            {renderEvidenceSection()}
+          </RequirementContextDrawer>
+
+          <RequirementContextDrawer
+            open={rightDrawer === 'diagnostics'}
+            title="执行诊断"
+            subtitle="底层作业历史、模型对话轮次与原始工程事件日志"
+            ariaLabel="执行诊断抽屉"
+            onClose={() => setRightDrawer(null)}
+          >
+            <RequirementActivity
+              project={project}
+              active={rightDrawer === 'diagnostics'}
+              load={(jobId, after, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace${after ? `?after=${encodeURIComponent(after)}` : ''}`, signal)}
+              loadReply={(jobId, entryId, offset, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace/${encodeURIComponent(entryId)}?offset=${offset}`, signal)}
+            />
+          </RequirementContextDrawer>
+
+          {revision && (
             <PrdCommentsDrawer
               open={commentsOpen}
               busy={busy}
@@ -1281,7 +2037,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
               requirements={revision.prd.requirements}
               focusRequirementId={commentsFocusReqId}
               focusCommentId={commentsFocusCommentId}
-              onClose={() => { setCommentsOpen(false); setCommentsFocusCommentId(undefined) }}
+              onClose={() => { setRightDrawer(null); setCommentsFocusCommentId(undefined) }}
               onLocateInlineComment={handleLocateInlineComment}
               onAddComment={async (anchor: RequirementDocCommentAnchor, body: string) => {
                 await action(signal => mutate('/comments', { revisionId: revision.id, anchor, body }, signal), 'comment')
@@ -1299,40 +2055,7 @@ function RequirementsPage({ projectId }: { projectId: string }) {
                 setRefineModalState({ requirement: targetReq, baseCandidate: existingCand, initialCommentIds: commentIds })
               }}
             />
-            <PrdRefineModal
-              open={!!refineModalState}
-              busy={busy}
-              requirement={refineModalState?.requirement}
-              baseCandidate={refineModalState?.baseCandidate}
-              initialSelectedCommentIds={refineModalState?.initialCommentIds}
-              openComments={refineModalState
-                ? revisionComments.filter(c => c.status === 'open' && c.anchor.requirementId === refineModalState.requirement.id)
-                : []}
-              onClose={() => setRefineModalState(null)}
-              onSubmit={async payload => {
-                await action(signal => mutate('/prd/refine', payload, signal), 'refine-prd')
-                setRefineModalState(null)
-              }}
-            />
-            <BindUiDesignModal
-              open={!!bindUiReq}
-              busy={busy}
-              requirement={bindUiReq ?? undefined}
-              uiDocuments={uiDocuments}
-              onClose={() => setBindUiReq(null)}
-              onBind={handleBindUi}
-              onCreateAndBind={handleCreateAndBindUi}
-            />
-            <details className="requirements-revision-feedback"><summary><MessageSquare size={16} aria-hidden="true" />修订意见<ChevronDown size={14} aria-hidden="true" /></summary><p>需求内容的修改走修订流程；单页设计调整请使用“调整原型”。</p>
-            <form onSubmit={event => { event.preventDefault(); run('revision', async signal => { await mutate('/revisions', { instruction: instruction.trim() }, signal); setRevisionId(''); setSelectedId(''); setInstruction('') }) }}><fieldset disabled={disabled}><label>修订意见<textarea rows={3} placeholder="说明需要新增、修改或精简的业务规则，提交后将基于该修订重新分析…" required value={instruction} onChange={event => setInstruction(event.target.value)} /></label><button disabled={!instruction.trim()}><Plus size={15} />创建修订</button></fieldset></form>
-            </details>
-            {feedback('revision')}
-          </section>}
-          </section>
-          <section id="requirements-panel-activity" className="requirements-detail-panel" role="tabpanel" aria-labelledby="requirements-tab-activity" hidden={activeSection !== 'activity'} tabIndex={0}>
-            <header className="requirements-zone-heading"><h2>任务记录</h2></header>
-            <RequirementActivity project={project} active={activeSection === 'activity'} load={(jobId, after, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace${after ? `?after=${encodeURIComponent(after)}` : ''}`, signal)} loadReply={(jobId, entryId, offset, signal) => request(`${endpoint}/jobs/${encodeURIComponent(jobId)}/trace/${encodeURIComponent(entryId)}?offset=${offset}`, signal)} />
-          </section>
+          )}
         </>}
         </div>
       </main>

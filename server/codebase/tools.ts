@@ -73,6 +73,9 @@ export async function createCodebaseWorkspace(
   const backendRanges = new Map<string, { file: string; first: number; last: number }[]>()
   const unpackedSnapshotPaths = new Set<string>()
   const trackedSnapshots = new Set<string>()
+  const reportedReadFiles = new Set<string>()
+  const reportedOutlines = new Set<string>()
+  const reportedSearches = new Set<string>()
   const excerpts = new Map<string, string[]>()
   const manifests: (Record<string, unknown> & {
     path: string
@@ -537,7 +540,29 @@ export async function createCodebaseWorkspace(
           else fragments.push(text)
           excerpts.set(key, fragments); previousKey = key; previousLine = item.line
         }
-        await audit(`workspace:${name} calls=${calls} returned=${returnedCharacters}`)
+        if (name === 'workspace_read' && typeof (value as Record<string, unknown>)?.path === 'string') {
+          const readPath = String((value as Record<string, unknown>).path)
+          const meta = files.get(readPath)
+          const label = meta?.originalPath || meta?.name || readPath
+          if (label && !reportedReadFiles.has(label) && reportedReadFiles.size < 40) {
+            reportedReadFiles.add(label)
+            await audit(`正在核对代码文件：${label}（已查阅 ${accessed.size} 个文件）`)
+          }
+        } else if (name === 'workspace_outline' && typeof (value as Record<string, unknown>)?.path === 'string') {
+          const target = String((value as Record<string, unknown>).path).replace(/^files\/s\d+\/?/, '') || '项目根目录'
+          if (!reportedOutlines.has(target) && reportedOutlines.size < 16) {
+            reportedOutlines.add(target)
+            const count = typeof (result as { count?: unknown })?.count === 'number' ? (result as { count: number }).count : 1
+            await audit(`正在梳理代码结构：${target}（共 ${count} 个模块文件）`)
+          }
+        } else if (name === 'workspace_search' && typeof (value as Record<string, unknown>)?.query === 'string') {
+          const q = String((value as Record<string, unknown>).query).trim().slice(0, 32)
+          const hitCount = Array.isArray((result as { matches?: unknown[] })?.matches) ? (result as { matches: unknown[] }).matches.length : 0
+          if (q && hitCount > 0 && !reportedSearches.has(q) && reportedSearches.size < 16) {
+            reportedSearches.add(q)
+            await audit(`正在检索代码关键字「${q}」（命中 ${hitCount} 处）`)
+          }
+        }
         return result
       } catch (error) {
         return { error: error instanceof Error ? error.message : 'Workspace tool error' }

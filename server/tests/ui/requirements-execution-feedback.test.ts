@@ -46,6 +46,7 @@ test('long operations provide contextual feedback before completion and preserve
           if (path === '/api/tasks') return reply({ items: [], busy: false })
           if (path === root) return reply([project])
           if (path === `${root}/${project.id}`) return reply(project)
+          if (path.startsWith(`${root}/${project.id}/jobs/`) && path.endsWith('/stream')) return reply({ error: 'Polling fallback test' }, 503)
           if (path === `${root}/${project.id}/jobs/prd/trace/prd-5` && new URL(request.url()).searchParams.get('offset') === '4000') { replyReads.push(path); return reply({ text: '末尾校验' }) }
           const traceJob = project.jobs.find(job => path === `${root}/${project.id}/jobs/${job.id}/trace`)
           if (traceJob) {
@@ -89,18 +90,18 @@ test('long operations provide contextual feedback before completion and preserve
         unexpected.push(`${request.method()} ${path}`)
         return reply({ error: 'Unexpected endpoint' }, 404)
       })
-      const tab = (name: string) => page.getByRole('tab', { name: new RegExp(`^${name}`) })
+      const drawerBtn = (name: string) => page.locator('.req-drawer-triggers button').filter({ hasText: name }).first()
       const finish = async (path: string, fail = false) => {
         await expect.poll(() => pending?.path).toBe(path)
         pending!.finish(fail)
       }
-      const assertFit = async (locator: ReturnType<typeof tab>) => {
+      const assertFit = async (locator: ReturnType<typeof drawerBtn>) => {
         const box = await locator.boundingBox()
         assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${width}: feedback stays within viewport`)
         assert.equal(await locator.evaluate(element => element.scrollWidth <= element.clientWidth + 1), true)
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       }
-      const assertLive = async (locator: ReturnType<typeof tab>) => {
+      const assertLive = async (locator: ReturnType<typeof drawerBtn>) => {
         await expect(locator).toHaveAttribute('aria-live', 'polite')
         assert.equal(await locator.evaluate(element => !!element.closest('[aria-busy=true]')), false, 'Busy containers must not defer live feedback')
       }
@@ -141,8 +142,8 @@ test('long operations provide contextual feedback before completion and preserve
       await expect(remotePending).toBeVisible()
       await remote.evaluate(form => (form as HTMLFormElement).requestSubmit())
       assert.equal(writes.filter(path => path === '/remote-code-snapshot').length, 1, 'Repeated submits cannot start another snapshot request')
-      await tab('任务记录').click()
-      await tab('用户输入与证据').click()
+      await drawerBtn('执行诊断').click()
+      await page.keyboard.press('Escape')
       await expect(remotePending).toBeVisible()
       await assertFit(remotePending)
       await remote.scrollIntoViewIfNeeded()
@@ -170,38 +171,46 @@ test('long operations provide contextual feedback before completion and preserve
       await expect(overview.getByRole('status').filter({ hasText: '正在提交需求分析任务' })).toBeVisible()
       await expect(overview).not.toContainText('需求分析请求已提交')
       await finish('/jobs')
-      const evidence = page.getByRole('region', { name: '资料证据', exact: true })
-      await expect(evidence.getByRole('status')).toContainText('分析需求进行中')
-      await expect(evidence.getByRole('progressbar')).toBeVisible()
-      await tab('系统产物').click()
-      const artifacts = page.getByRole('tabpanel', { name: /^系统产物/ })
-      await expect(artifacts.getByRole('status')).toContainText('分析需求进行中')
-      await expect(artifacts).toContainText('正在处理任务，系统产物尚未就绪')
-      await assertFit(artifacts.getByRole('status'))
+      // Phase A: running analyze automatically focuses unified semantic generating stage
+      const analyzeStage = page.getByRole('region', { name: '正在分析需求与排查上下文', exact: true })
+      await expect(analyzeStage).toBeVisible()
+      await expect(analyzeStage.getByRole('status').first()).toContainText('正在分析需求与排查上下文')
+      await assertFit(analyzeStage.locator('.req-gen-now-banner'))
       await page.reload({ waitUntil: 'networkidle' })
-      await expect(evidence.getByRole('status')).toContainText('分析需求进行中')
+      await expect(analyzeStage).toBeVisible()
       project.jobs.at(-1)!.status = 'succeeded'
       project.events.push({ id: 'analysis', at, text: 'analysis:analysis' })
       project.status = 'draft'
       project.version++
-      await expect(evidence.getByRole('progressbar')).toHaveCount(0, { timeout: 10000 })
+      await expect(analyzeStage).toHaveCount(0, { timeout: 10000 })
 
       project.jobs.push({ id: 'prior-prd', stage: 'prd', status: 'failed', startedAt: at, endedAt: at, error: '上一次 PRD 失败' }, { id: 'prd', stage: 'prd', status: 'running', startedAt: at })
       project.status = 'running'
-      project.events.push({ id: 'legacy', at, text: '无法归属的旧进度' }, { id: 'old-capture', at, jobId: 'prior-prd', text: '上一次取证进度' }, { id: 'agent', at, jobId: 'prd', text: 'agent:{"kind":"started","role":"RequirementAgent","runId":"fixture-run"}' }, { id: 'capture', at, jobId: 'prd', text: '正在获取客户列表页面快照，等待页面渲染完成' })
+      project.events.push(
+        { id: 'legacy', at, text: '无法归属的旧进度' },
+        { id: 'old-capture', at, jobId: 'prior-prd', text: '上一次取证进度' },
+        { id: 'agent', at, jobId: 'prd', text: 'agent:{"kind":"started","role":"RequirementAgent","runId":"fixture-run"}' },
+        { id: 'noisy-1', at, jobId: 'prd', text: 'Requirements prd: model activity' },
+        { id: 'noisy-2', at, jobId: 'prd', text: 'Requirements prd: model activity' },
+        { id: 'capture', at, jobId: 'prd', text: '正在获取客户列表页面快照，等待页面渲染完成' },
+      )
       project.version++
       await page.reload({ waitUntil: 'networkidle' })
-      await expect(preview.getByRole('status').filter({ hasText: '正在获取客户列表页面快照' })).toBeVisible()
-      await assertFit(preview.getByRole('status').filter({ hasText: '正在获取客户列表页面快照' }))
-      assert.deepEqual(traceReads, [], 'No audit traffic before the records tab is visible')
-      await tab('任务记录').click()
-      const activity = page.getByRole('tabpanel', { name: /^任务记录/ })
+      const prdStage = page.getByRole('region', { name: '正在生成在线 PRD 文档', exact: true })
+      await expect(prdStage).toBeVisible()
+      await expect(prdStage).toContainText('正在获取客户列表页面快照')
+      await expect(prdStage).not.toContainText('model activity')
+      await assertFit(prdStage.locator('.req-gen-now-banner'))
+      assert.deepEqual(traceReads, [], 'No audit traffic before the diagnostics drawer is opened')
+      await drawerBtn('执行诊断').click()
+      const activity = page.getByRole('dialog', { name: '执行诊断抽屉' })
+      await expect(activity).toBeVisible()
       await expect(activity.getByRole('status')).toContainText('正在获取客户列表页面快照')
       const history = activity.getByRole('region', { name: '阶段任务', exact: true }), records = activity.getByRole('region', { name: '阶段执行记录', exact: true })
       const selected = history.getByRole('button', { name: /生成 PRD.*第 2 次/ }), prior = history.getByRole('button', { name: /生成 PRD.*第 1 次/ })
       await expect(selected).toHaveAttribute('aria-pressed', 'true')
       await expect(records).not.toContainText('上一次取证进度'); await expect(records).not.toContainText('无法归属的旧进度')
-      const agent = records.locator('.requirements-trace-note'); await expect(agent.locator('pre')).toBeHidden()
+      const agent = records.locator('.requirements-trace-note').first(); await expect(agent.locator('pre')).toBeHidden()
       await agent.locator('summary').click(); await expect(agent.locator('pre')).toContainText('fixture-run'); await agent.locator('summary').click()
       const group = records.locator('details.requirements-trace-request'), summary = group.locator(':scope > summary')
       await expect(summary).toContainText('1 个模型轮次 · 1 次工具调用'); await expect(group).not.toHaveAttribute('open', '')
@@ -220,44 +229,43 @@ test('long operations provide contextual feedback before completion and preserve
       await records.getByRole('button', { name: '全部', exact: true }).click(); await expect(records.locator('pre')).toHaveText('仅属于上一轮的模型回复')
       await activity.locator('.requirements-unassigned-events > summary').click(); await expect(activity.getByText('无法归属的旧进度', { exact: true })).toBeVisible()
       await selected.click(); await expect(records.getByRole('button', { name: '重点', exact: true })).toHaveAttribute('aria-pressed', 'true')
-      await tab('系统产物').click()
-      await expect(artifacts.getByRole('status')).toContainText('正在获取客户列表页面快照')
+      await page.keyboard.press('Escape')
+      await expect(activity).toHaveCount(0)
+      await expect(prdStage).toContainText('正在获取客户列表页面快照')
       await page.screenshot({ path: join(temporary, `capture-pending-${width}.png`), fullPage: true })
       project.jobs.at(-1)!.interaction = { kind: 'browser_login', phase: 'ready', origin: 'https://example.com', expiresAt: '2026-11-12T09:00:00.000Z' }
       project.version++
       await expect(page.getByRole('dialog', { name: '需要你完成系统登录', exact: true })).toBeVisible({ timeout: 10000 })
       await page.getByRole('button', { name: '收起登录提示', exact: true }).click()
-      await expect(artifacts.getByRole('status')).toContainText('页面取证等待人工登录')
-      await expect(artifacts.getByRole('progressbar')).toHaveCount(0)
+      await expect(prdStage).toContainText('页面取证等待人工登录')
       await page.emulateMedia({ reducedMotion: 'reduce' })
-      await expect(local.locator('.requirements-spinner')).toHaveCount(0)
       project.jobs.at(-1)!.interaction = undefined
       project.version++
-      await expect(artifacts.getByRole('progressbar')).toBeVisible({ timeout: 10000 })
-      assert.equal(await artifacts.locator('.requirements-spinner').evaluate(element => getComputedStyle(element).animationName), 'none')
+      await expect(prdStage).toContainText('正在获取客户列表页面快照', { timeout: 10000 })
+      assert.equal(await prdStage.locator('.requirements-spinner').evaluate(element => getComputedStyle(element).animationName), 'none')
       project.jobs.at(-1)!.status = 'failed'
       project.jobs.at(-1)!.error = '[PAGE_CAPTURE_TIMEOUT] 隔离测试页面快照获取超时'
       project.status = 'failed'
       project.version++
-      await expect(artifacts.getByRole('progressbar')).toHaveCount(0, { timeout: 10000 })
+      await expect(prdStage).toHaveCount(0, { timeout: 10000 })
       await expect(overview.getByRole('alert')).toContainText('页面快照获取超时')
       assert.equal(prdRetries.length, 0)
       await overview.getByRole('button', { name: '继续生成 PRD', exact: true }).click()
       await expect.poll(() => prdRetries.length).toBe(1)
-      await overview.getByText('全部阶段操作', { exact: true }).click()
-      const restart = overview.getByRole('button', { name: '重新取证并生成 PRD', exact: true })
-      await assertFit(restart)
-      await restart.focus()
+      const captureRestart = overview.getByRole('button', { name: '重新取证并生成 PRD', exact: true })
+      await assertFit(captureRestart)
+      await captureRestart.focus()
       await page.keyboard.press('Enter')
       await expect.poll(() => prdRetries.length).toBe(2)
       assert.deepEqual(prdRetries, [{ stage: 'prd', version: project.version }, { stage: 'prd', version: project.version, restartPrd: true }])
       project.jobs.at(-1)!.error = '[OUTPUT_VALIDATION] 字段缺少 options'
       project.version++
       await page.reload({ waitUntil: 'networkidle' })
-      await expect(restart).toBeHidden()
-      await overview.getByText('全部阶段操作', { exact: true }).click()
-      await assertFit(restart)
-      await restart.click()
+      await expect(captureRestart).toHaveCount(0)
+      await overview.getByRole('button', { name: '更多项目操作', exact: true }).click()
+      const menuRestart = page.getByRole('menuitem', { name: '重新取证并生成 PRD', exact: true })
+      await assertFit(menuRestart)
+      await menuRestart.click()
       await expect.poll(() => prdRetries.at(-1)).toEqual({ stage: 'prd', version: project.version, restartPrd: true })
       assert.deepEqual(errors, [])
       assert.deepEqual(unexpected, [])
@@ -268,5 +276,99 @@ test('long operations provide contextual feedback before completion and preserve
     await server.close()
     if (process.env.KEEP_UI_SCREENSHOTS !== '1') rmSync(temporary, { recursive: true, force: true })
     else console.log(`execution feedback screenshots: ${temporary}`)
+  }
+})
+
+test('SSE stream renders real-time PRD outline milestones and streamed sections directly on the generating paper', { timeout: 120000 }, async () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'requirements-sse-stream-ui-'))
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(temporary, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  const at = '2026-12-17T10:00:00.000Z'
+  const root = '/api/requirements/projects'
+  const project: RequirementProject = {
+    schemaVersion: 1,
+    id: 'sse-live-ui',
+    ownerId: 7,
+    version: 3,
+    title: '订单审批中心改版',
+    description: '新增多级审批流与批量导出能力',
+    modelId: 'auto',
+    createdAt: at,
+    updatedAt: at,
+    status: 'running',
+    sources: [],
+    evidence: [],
+    questions: [],
+    decisions: [],
+    revisions: [],
+    jobs: [{ id: 'prd-sse-1', stage: 'prd', status: 'running', startedAt: at }],
+    events: [],
+  }
+  try {
+    await server.listen()
+    const address = server.httpServer?.address()
+    assert.ok(address && typeof address !== 'string')
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } })
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+
+    await page.route('**/api/**', async route => {
+      const url = new URL(route.request().url())
+      const path = url.pathname
+      if (path === '/api/auth/status') return route.fulfill({ json: { configured: true, authenticated: true, login: 'fixture', userId: 7 } })
+      if (path === '/api/copilot/models') return route.fulfill({ json: { defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] } })
+      if (path === root) return route.fulfill({ json: [project] })
+      if (path === `${root}/${project.id}`) return route.fulfill({ json: project })
+      if (path === `${root}/${project.id}/jobs/prd-sse-1/stream`) {
+        const ssePayload = [
+          `id: 1\nevent: progress\ndata: ${JSON.stringify({ seq: 1, at, kind: 'progress', text: '正在核对代码文件：server/orders/ApprovalService.ts（已查阅 1 个文件）' })}\n\n`,
+          `id: 2\nevent: prd_partial\ndata: ${JSON.stringify({
+            seq: 2,
+            at,
+            kind: 'prd_partial',
+            prd: {
+              title: '订单审批中心改版 PRD',
+              summary: '围绕多级审批流转与批量导出提供完整前后端规格。',
+              blocks: [
+                { id: 'B1', module: '审批中心', title: '审批主列表', content: '支持按审批状态与提交人组合筛选。', status: 'done' },
+                { id: 'B2', module: '数据导出', title: '批量导出任务', content: '异步生成 Excel 导出记录…', status: 'writing' },
+              ],
+              requirements: [
+                { id: 'REQ-1', title: '多级审批流转', capability: '按金额阈值匹配审批链', description: '超过 1 万元触发二级主管审批', status: 'done' },
+              ],
+              receivedChars: 840,
+            },
+          })}\n\n`,
+        ].join('')
+        return route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' },
+          body: ssePayload,
+        })
+      }
+      return route.fulfill({ status: 404, json: { error: 'Unexpected' } })
+    })
+
+    await page.goto(`http://127.0.0.1:${address.port}/requirements/${project.id}`, { waitUntil: 'domcontentloaded' })
+    const genStage = page.getByRole('region', { name: '正在生成在线 PRD 文档', exact: true })
+    await expect(genStage).toBeVisible()
+    // Live outline shows completed + writing chapters
+    const outline = genStage.getByRole('complementary', { name: '生成中的文档大纲' })
+    await expect(outline).toContainText('✓ 审批中心 · 审批主列表')
+    await expect(outline).toContainText('◌ 数据导出 · 批量导出任务')
+    await expect(outline).toContainText('ApprovalService.ts')
+    // Right paper renders real streamed PRD content instead of static shimmer placeholders
+    const streamedBody = genStage.getByLabel('实时流式 PRD 正文预览')
+    await expect(streamedBody).toBeVisible()
+    await expect(genStage).toContainText('订单审批中心改版 PRD')
+    await expect(streamedBody).toContainText('多级审批流转')
+    await expect(streamedBody).toContainText('超过 1 万元触发二级主管审批')
+    assert.deepEqual(errors, [])
+    await page.close()
+  } finally {
+    await browser?.close()
+    await server.close()
+    rmSync(temporary, { recursive: true, force: true })
   }
 })

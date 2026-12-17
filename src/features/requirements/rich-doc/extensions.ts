@@ -4,7 +4,7 @@ import Heading from '@tiptap/extension-heading'
 import Paragraph from '@tiptap/extension-paragraph'
 import BulletList from '@tiptap/extension-bullet-list'
 import { Table } from '@tiptap/extension-table'
-import { NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
+import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react'
 import { Layers, Trash2 } from 'lucide-react'
 import type { RequirementUiDesignPreviewItem } from '../../../../shared/requirements'
 import { EmbeddedUiDesignCard } from '../EmbeddedUiDesignCard'
@@ -24,7 +24,55 @@ export const UiEmbedContext = React.createContext<UiEmbedContextValue>({
   busy: false,
 })
 
-/* 1. Transparent Semantic PRD Feature Section Container */
+export interface PrdSectionContextValue {
+  selectedId: string
+  renderVersion?: string
+  renderSectionActions?: (requirementId: string) => React.ReactNode
+  renderSectionFooter?: (requirementId: string) => React.ReactNode
+}
+
+export const PrdSectionContext = React.createContext<PrdSectionContextValue>({
+  selectedId: '',
+})
+
+/* 1. Transparent Semantic PRD Feature Section Container with Scoped Contextual Actions */
+function PrdSectionNodeView({ node }: NodeViewProps) {
+  const ctx = React.useContext(PrdSectionContext)
+  const reqId = typeof node.attrs.requirementId === 'string' ? node.attrs.requirementId : ''
+  const blockId = typeof node.attrs.blockId === 'string' ? node.attrs.blockId : ''
+  const isSelected = Boolean(reqId && ctx.selectedId === reqId)
+  const actions = reqId ? ctx.renderSectionActions?.(reqId) : null
+  const footer = reqId ? ctx.renderSectionFooter?.(reqId) : null
+
+  return React.createElement(
+    NodeViewWrapper,
+    {
+      as: 'section',
+      className: `prd-rt-section${isSelected ? ' is-selected' : ''}`,
+      id: reqId || undefined,
+      'data-prd-requirement': reqId || undefined,
+      'data-prd-page': blockId || undefined,
+      'data-selected': isSelected ? 'true' : 'false',
+      tabIndex: -1,
+    },
+    actions
+      ? React.createElement(
+        'div',
+        { className: 'prd-rt-section-actions', contentEditable: false },
+        actions,
+      )
+      : null,
+    React.createElement(NodeViewContent, { className: 'prd-rt-section-content' }),
+    footer
+      ? React.createElement(
+        'div',
+        { className: 'prd-rt-section-footer', contentEditable: false },
+        footer,
+      )
+      : null,
+  )
+}
+
 export const PrdSectionNode = Node.create({
   name: 'prdSection',
   group: 'block',
@@ -54,6 +102,10 @@ export const PrdSectionNode = Node.create({
 
   renderHTML({ HTMLAttributes }) {
     return ['section', mergeAttributes({ class: 'prd-rt-section', tabindex: '-1' }, HTMLAttributes), 0]
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(PrdSectionNodeView)
   },
 })
 
@@ -160,7 +212,9 @@ export const PrdHeading = Heading.extend({
     return {
       ...this.parent?.(),
       prdRole: { default: null, parseHTML: el => el.getAttribute('data-prd-role'), renderHTML: attrs => attrs.prdRole ? { 'data-prd-role': String(attrs.prdRole) } : {} },
-      moduleName: { default: null, parseHTML: el => el.getAttribute('data-prd-module'), renderHTML: attrs => attrs.moduleName ? { 'data-prd-module': String(attrs.moduleName) } : {} },
+      moduleName: { default: null, parseHTML: el => el.getAttribute('data-prd-module'), renderHTML: attrs => attrs.moduleName ? { 'data-prd-module': String(attrs.moduleName), tabindex: '-1' } : {} },
+      moduleCode: { default: null, parseHTML: el => el.getAttribute('data-module-code'), renderHTML: attrs => attrs.moduleCode ? { 'data-module-code': String(attrs.moduleCode) } : {} },
+      featureCode: { default: null, parseHTML: el => el.getAttribute('data-feature-code'), renderHTML: attrs => attrs.featureCode ? { 'data-feature-code': String(attrs.featureCode) } : {} },
       requirementId: { default: null, parseHTML: el => el.getAttribute('data-heading-req'), renderHTML: attrs => attrs.requirementId ? { 'data-heading-req': String(attrs.requirementId) } : {} },
       blockId: { default: null, parseHTML: el => el.getAttribute('data-heading-block'), renderHTML: attrs => attrs.blockId ? { 'data-heading-block': String(attrs.blockId) } : {} },
     }

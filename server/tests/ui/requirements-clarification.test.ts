@@ -46,6 +46,7 @@ test('clarification shows one question, advances on selection and retains all dr
           if (path === '/api/tasks') return reply({ items: [], busy: false })
           if (path === root) return reply([project])
           if (path === `${root}/${project.id}`) return reply(project)
+          if (path.startsWith(`${root}/${project.id}/jobs/`) && path.endsWith('/stream')) return reply({ error: 'Polling fallback' }, 503)
         }
         if (request.method() === 'POST' && path === `${root}/${project.id}/answers`) {
           const body = request.postDataJSON() as { version: number; answers: { questionId: string; answer: string }[] }
@@ -66,8 +67,7 @@ test('clarification shows one question, advances on selection and retains all dr
       const clarification = page.getByRole('region', { name: '待澄清问题', exact: true })
       const previous = clarification.getByRole('button', { name: '上一条', exact: true })
       const next = clarification.getByRole('button', { name: '下一条', exact: true })
-      const submit = clarification.getByRole('button', { name: '提交已填写答案', exact: true })
-      const goToQuestions = () => page.getByRole('button', { name: '去填写答案', exact: true }).click()
+      const submit = clarification.locator('button[type="submit"]')
       const question = (id: string) => clarification.getByRole('textbox', { name: `回答 · ${id}`, exact: true })
       const assertCurrent = async (id: string, index: number, total = 4) => {
         await expect(question(id)).toBeVisible()
@@ -86,7 +86,8 @@ test('clarification shows one question, advances on selection and retains all dr
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       }
       await page.goto(`http://127.0.0.1:${address.port}/requirements/${project.id}`, { waitUntil: 'networkidle' })
-      await goToQuestions()
+      // Phase A: Single primary stage auto-focuses clarification without requiring manual tab click
+      await expect(page.getByRole('complementary', { name: '联动证据与代码参考', exact: true })).toBeVisible()
       await assertCurrent('Q1', 1)
       await expect(previous).toBeDisabled()
       await expect(submit).toBeDisabled()
@@ -130,8 +131,8 @@ test('clarification shows one question, advances on selection and retains all dr
       await expect(clarification.getByRole('radio')).toHaveCount(0)
       await expect(clarification).not.toContainText('旧建议不应单独重复展示')
       await question('Q4').fill('最后一条的补充说明')
-      await page.getByRole('tab', { name: '系统产物', exact: true }).click()
-      await goToQuestions()
+      await page.getByRole('button', { name: /需求与准备/ }).click()
+      await page.getByRole('button', { name: '去填写答案', exact: true }).click()
       await assertCurrent('Q4', 4)
       await expect(question('Q4')).toHaveValue('最后一条的补充说明')
       await previous.click(); await previous.click()
@@ -139,7 +140,6 @@ test('clarification shows one question, advances on selection and retains all dr
       await expect(question('Q2')).toHaveValue('手动补充，不要在输入中自动翻题')
       await question('Q2').fill('')
       await page.reload({ waitUntil: 'networkidle' })
-      await goToQuestions()
       await assertCurrent('Q1', 1)
       await expect(recommended).toBeChecked()
       await next.click(); await assertCurrent('Q2', 2)
@@ -147,7 +147,7 @@ test('clarification shows one question, advances on selection and retains all dr
       await next.click(); await next.click()
       await expect(question('Q4')).toHaveValue('最后一条的补充说明')
       await submit.click()
-      await expect(page.getByRole('tabpanel', { name: /^澄清与决策/ }).getByRole('alert')).toContainText('隔离测试：提交失败')
+      await expect(page.getByRole('region', { name: '工作区主舞台' }).getByRole('alert')).toContainText('隔离测试：提交失败')
       await assertCurrent('Q4', 4)
       await expect(question('Q4')).toHaveValue('最后一条的补充说明')
       assert.deepEqual(writes[0], { version: 1, answers: [{ questionId: 'Q1', answer: '保留现有权限' }, { questionId: 'Q4', answer: '最后一条的补充说明' }] })
@@ -170,18 +170,15 @@ test('clarification shows one question, advances on selection and retains all dr
       await assertFit()
       await submit.click()
       await expect(clarification).toHaveCount(0)
+      await page.getByRole('button', { name: /澄清确认 \(4\)/ }).click()
       await expect(page.getByText('当前没有待澄清问题', { exact: true })).toBeVisible()
       await expect(page.getByText('已确认决策 · 4', { exact: true })).toBeVisible()
-      assert.deepEqual(writes[2], { version: 2, answers: [{ questionId: 'Q2', answer: longChoice }, { questionId: 'Q3', answer: '保留查询条件' }] })
+      assert.deepEqual(writes[2], { version: 2, answers: [{ questionId: 'Q2', answer: longChoice }, { questionId: 'Q3', answer: '保留查询条件' }], autoContinue: true })
       project = { ...structuredClone(fixture), version: 4, questions: [fixture.questions[0]], status: 'running', jobs: [{ id: 'held-job', stage: 'analyze', status: 'running', startedAt: at }] }
       await page.reload({ waitUntil: 'networkidle' })
-      await goToQuestions()
-      await assertCurrent('Q1', 1, 1)
-      await expect(previous).toBeDisabled()
-      await expect(next).toBeDisabled()
-      await expect(recommended).toBeDisabled()
-      await expect(question('Q1')).toBeDisabled()
-      await expect(submit).toBeDisabled()
+      // Running analyze job auto-focuses the unified semantic generating stage
+      await expect(page.getByRole('region', { name: '正在分析需求与排查上下文', exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: '取消任务', exact: true }).first()).toBeEnabled()
       assert.deepEqual(unexpected, [])
       assert.deepEqual(errors, [])
       await page.close()
@@ -191,5 +188,135 @@ test('clarification shows one question, advances on selection and retains all dr
     await server.close()
     if (process.env.KEEP_UI_SCREENSHOTS === '1') console.log(`Clarification screenshots: ${temporary}`)
     else rmSync(temporary, { recursive: true, force: true })
+  }
+})
+
+test('clarification stage displays linked relevant evidence and supports one-click accept recommendations & generate PRD', { timeout: 120000 }, async () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'requirements-clarify-oneclick-'))
+  const server = await createServer({ configFile: false, envDir: false, cacheDir: join(temporary, '.vite'), plugins: [react()], server: { host: '127.0.0.1', port: 0, watch: null } })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  const at = '2026-12-17T08:00:00.000Z'
+  const root = '/api/requirements/projects'
+  const project: RequirementProject = {
+    schemaVersion: 1,
+    id: 'clarify-oneclick',
+    ownerId: 7,
+    version: 2,
+    title: '一键采纳推荐生成 PRD 验证',
+    description: '订单提测流程改造',
+    modelId: 'auto',
+    createdAt: at,
+    updatedAt: at,
+    status: 'needs_input',
+    sources: [{ id: 'src-backend', name: 'existing-project-code.md', kind: 'file', sha256: '1'.repeat(64), sizeBytes: 512, repositoryRole: 'backend' }],
+    evidence: [{
+      sourceId: 'src-backend',
+      summary: '订单审批状态流转由 OrderApprovalService 控制，当前支持草稿、审核中、已通过。',
+      limitations: '仅静态代码分析。',
+      references: [{ path: 'server/orders/OrderApprovalService.java:42', quote: 'enum OrderStatus { DRAFT, REVIEWING, APPROVED }' }],
+    }],
+    sourceAnchors: [{
+      domain: '订单审批中心',
+      sourceId: 'src-backend',
+      route: '/orders/approval',
+      pageFile: 'src/pages/OrderApproval.tsx',
+      summary: '展示审批状态与审批人配置',
+    }],
+    questions: [
+      { id: 'Q1', priority: 'P0', text: '订单审批驳回后是否允许重新编辑提交？', impact: '影响 OrderApprovalService 状态机流转。', choices: ['允许退回草稿重新编辑', '驳回即终态需新建'], recommendation: '允许退回草稿重新编辑' },
+      { id: 'Q2', priority: 'P1', text: '审批通知渠道默认开启哪些？', impact: '影响消息提醒范围。', choices: ['站内信 + 邮件', '仅站内信'], recommendation: '站内信 + 邮件' },
+    ],
+    decisions: [],
+    revisions: [],
+    jobs: [{ id: 'analysis-1', stage: 'analyze', status: 'succeeded', startedAt: at, endedAt: at }],
+    events: [{ id: 'ev-a', at, text: 'analysis:analysis-1' }],
+  }
+  const calls: { path: string; body: Record<string, unknown> }[] = []
+  try {
+    await server.listen()
+    const address = server.httpServer?.address()
+    assert.ok(address && typeof address !== 'string')
+    browser = await chromium.launch({ channel: 'chrome', headless: true, env: executionEnvironment() })
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } })
+    await page.route('**/api/**', async route => {
+      const req = route.request()
+      const path = new URL(req.url()).pathname
+      const reply = (json: unknown, status = 200) => route.fulfill({ json, status })
+      if (req.method() === 'GET') {
+        if (path === '/api/auth/status') return reply({ configured: true, authenticated: true, login: 'fixture', userId: 7 })
+        if (path === '/api/copilot/models') return reply({ defaultModelId: 'auto', models: [{ id: 'auto', name: 'Auto', vision: true }] })
+        if (path === root) return reply([project])
+        if (path === `${root}/${project.id}`) return reply(project)
+        if (path.startsWith(`${root}/${project.id}/jobs/`) && path.endsWith('/stream')) return reply({ error: 'Polling fallback' }, 503)
+      }
+      if (req.method() === 'POST' && path === `${root}/${project.id}/answers`) {
+        const body = req.postDataJSON() as { version: number; answers: { questionId: string; answer: string }[]; autoContinue?: boolean }
+        assert.equal(body.version, project.version)
+        calls.push({ path: '/answers', body })
+        for (const item of body.answers) {
+          const q = project.questions.find(entry => entry.id === item.questionId)!
+          project.decisions.push({ question: q, answer: item.answer, at })
+        }
+        if (body.autoContinue) {
+          project.status = 'running'
+          project.jobs.push({ id: 'prd-job-1', stage: 'prd', status: 'running', startedAt: at })
+          project.events.push({ id: 'ev-p1', at, jobId: 'prd-job-1', text: '正在核对代码文件：server/orders/OrderApprovalService.java（已查阅 1 个文件）' })
+        } else {
+          project.status = 'draft'
+        }
+        project.version++
+        return reply(project)
+      }
+      if (req.method() === 'PATCH' && path === `${root}/${project.id}/settings`) {
+        const body = req.postDataJSON() as { version: number; clarificationMode?: RequirementProject['clarificationMode']; webResearchEnabled?: boolean }
+        assert.equal(body.version, project.version)
+        if (body.clarificationMode !== undefined) project.clarificationMode = body.clarificationMode
+        if (body.webResearchEnabled !== undefined) project.webResearchEnabled = body.webResearchEnabled
+        project.version++
+        return reply(project)
+      }
+      if (req.method() === 'POST' && path === `${root}/${project.id}/jobs`) {
+        const body = req.postDataJSON() as { version: number; stage: string }
+        assert.equal(body.version, project.version)
+        assert.equal(body.stage, 'prd')
+        calls.push({ path: '/jobs', body })
+        project.status = 'running'
+        project.jobs.push({ id: 'prd-job-1', stage: 'prd', status: 'running', startedAt: at })
+        project.events.push({ id: 'ev-p1', at, jobId: 'prd-job-1', text: '正在核对代码文件：server/orders/OrderApprovalService.java（已查阅 1 个文件）' })
+        project.version++
+        return reply(project, 202)
+      }
+      return reply({ error: 'Unexpected route' }, 404)
+    })
+
+    await page.goto(`http://127.0.0.1:${address.port}/requirements/${project.id}`, { waitUntil: 'networkidle' })
+    const evidencePane = page.getByRole('complementary', { name: '联动证据与代码参考', exact: true })
+    await expect(evidencePane).toContainText('订单审批中心')
+    await expect(evidencePane).toContainText('当前问题相关')
+    await expect(evidencePane).toContainText('OrderApprovalService.java')
+
+    // Verify live topbar preference toggles for web research and auto-recommended mode
+    await page.getByRole('button', { name: '联网检索：关', exact: true }).click()
+    await expect(page.getByRole('button', { name: '联网检索：已开', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: '逐项澄清', exact: true }).click()
+    await expect(page.getByRole('button', { name: '推荐自动执行', exact: true })).toBeVisible()
+
+    // Click one-click "采纳推荐并生成 PRD" -> sends atomic autoContinue=true on /answers and immediately enters semantic generating stage
+    await page.getByRole('button', { name: '采纳推荐并生成 PRD', exact: true }).click()
+    const prdGen = page.getByRole('region', { name: '正在生成在线 PRD 文档', exact: true })
+    await expect(prdGen).toBeVisible()
+    await expect(prdGen).toContainText('OrderApprovalService.java')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].path, '/answers')
+    assert.equal(calls[0].body.autoContinue, true)
+    assert.deepEqual(calls[0].body.answers, [
+      { questionId: 'Q1', answer: '允许退回草稿重新编辑' },
+      { questionId: 'Q2', answer: '站内信 + 邮件' },
+    ])
+    await page.close()
+  } finally {
+    await browser?.close()
+    await server.close()
+    rmSync(temporary, { recursive: true, force: true })
   }
 })

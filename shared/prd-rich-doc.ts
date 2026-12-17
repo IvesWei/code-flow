@@ -116,9 +116,12 @@ export function buildRequirementSectionNodes(
   const featureCode = prdFunctionCode(Math.max(0, reqIndex))
   const children: PrdRichDocNode[] = []
 
-  // H3 Feature Heading
-  const headingText = isV2 ? `${featureCode} 功能名称：${req.title}` : `功能名称：${req.title}`
-  children.push(headingNode(3, headingText, { prdRole: 'requirement', requirementId: req.id }))
+  // H3 Feature Heading (clean Chinese title; dev code kept as semantic metadata badge)
+  children.push(headingNode(3, req.title, {
+    prdRole: 'requirement',
+    requirementId: req.id,
+    ...(isV2 ? { featureCode } : {}),
+  }))
 
   // Scenario & Capability
   children.push(labeledParagraph('对应场景：', req.scenario || '待确认', { prdRole: 'scenario', requirementId: req.id }))
@@ -137,23 +140,25 @@ export function buildRequirementSectionNodes(
 
   const spec = req.specification
   if (isV2 && spec) {
-    // 1. Fields Table
-    children.push(paragraphNode('字段规格：', { prdRole: 'spec-heading', specKind: 'fields', requirementId: req.id }, [{ type: 'bold' }]))
-    const fieldRows = spec.fields.map((meta, idx) => [
-      meta.id,
-      meta.name,
-      req.fields?.[idx]?.description ?? '',
-      meta.type,
-      meta.required,
-      meta.change ?? '',
-      meta.source,
-      meta.options.join(' / '),
-    ])
-    children.push(tableNode(
-      ['编号', '字段名称', '业务说明', '类型', '必填', '变更', '来源', '枚举选项'],
-      fieldRows.length ? fieldRows : [],
-      { specKind: 'fields', requirementId: req.id },
-    ))
+    // 1. Fields Table (only emit when fields actually exist to avoid empty 8-column header clutter)
+    if (spec.fields.length > 0) {
+      children.push(paragraphNode('字段规格：', { prdRole: 'spec-heading', specKind: 'fields', requirementId: req.id }, [{ type: 'bold' }]))
+      const fieldRows = spec.fields.map((meta, idx) => [
+        meta.id,
+        meta.name,
+        req.fields?.[idx]?.description ?? '',
+        meta.type,
+        meta.required,
+        meta.change ?? '',
+        meta.source,
+        meta.options.join(' / '),
+      ])
+      children.push(tableNode(
+        ['编号', '字段名称', '业务说明', '类型', '必填', '变更', '来源', '枚举选项'],
+        fieldRows,
+        { specKind: 'fields', requirementId: req.id },
+      ))
+    }
 
     // 2. Transitions Table (when present)
     if (spec.transitions.length > 0) {
@@ -243,8 +248,8 @@ export function buildRequirementSectionNodes(
     }
     children.push(paragraphNode('验收标准：', { prdRole: 'spec-heading', specKind: 'acceptance', requirementId: req.id }, [{ type: 'bold' }]))
     children.push(tableNode(
-      ['编号', '验收结果'],
-      req.acceptance.map(a => [a.id, a.text]),
+      ['序号', '验收结果'],
+      req.acceptance.map((a, idx) => [String(idx + 1), a.text]),
       { specKind: 'acceptance', requirementId: req.id },
     ))
   }
@@ -279,12 +284,12 @@ export function prdToRichDoc(
   let moduleIndex = 0
   for (const [moduleName, pages] of modules) {
     moduleIndex += 1
-    const modCode = `MOD-${String(moduleIndex).padStart(2, '0')} `
+    const moduleCode = `MOD-${String(moduleIndex).padStart(2, '0')}`
     const firstBlock = pages[0]?.block
     content.push(headingNode(
       2,
-      `${isV2 ? modCode : ''}模块：${moduleName}`,
-      { prdRole: 'module', moduleName, ...(firstBlock ? { blockId: firstBlock.id } : {}) },
+      moduleName,
+      { prdRole: 'module', moduleName, ...(isV2 ? { moduleCode } : {}), ...(firstBlock ? { blockId: firstBlock.id } : {}) },
     ))
     for (const { block, requirements } of pages) {
       if (pages.length > 1 && block.title && block.title !== moduleName) {
@@ -303,7 +308,7 @@ export function prdToRichDoc(
   }
 
   if (unassigned.length > 0) {
-    content.push(headingNode(2, '模块：其他功能', { prdRole: 'module', moduleName: '其他功能' }))
+    content.push(headingNode(2, '其他功能', { prdRole: 'module', moduleName: '其他功能' }))
     for (const req of unassigned) {
       const reqIndex = prd.requirements.findIndex(item => item.id === req.id)
       content.push(buildRequirementSectionNodes(req, reqIndex, {

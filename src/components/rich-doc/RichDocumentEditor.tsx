@@ -31,6 +31,7 @@ import {
   MessageSquareQuote,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Palette,
   Plus,
   Redo2,
@@ -89,6 +90,14 @@ const HEADING_OPTIONS = [
   { value: 'h2', label: '标题 2' },
   { value: 'h3', label: '标题 3' },
 ]
+
+function formatOutlineLabel(raw: string): string {
+  const cleaned = raw
+    .replace(/^\s*(?:MOD|FR)-\d+\s+/i, '')
+    .replace(/^\s*(?:模块|功能名称)[：:]\s*/u, '')
+    .trim()
+  return cleaned || raw
+}
 
 export interface RichDocumentEditorProps {
   initialDoc: RichDocument
@@ -180,7 +189,7 @@ export function RichDocumentEditor({
   const [saveError, setSaveError] = React.useState('')
   const [lastSavedAt, setLastSavedAt] = React.useState('')
 
-  const [colorMenu, setColorMenu] = React.useState<'text' | 'highlight' | 'export' | null>(null)
+  const [colorMenu, setColorMenu] = React.useState<'format' | 'doc-more' | null>(null)
   const [linkPromptOpen, setLinkPromptOpen] = React.useState(false)
   const [linkUrl, setLinkUrl] = React.useState('')
 
@@ -188,6 +197,7 @@ export function RichDocumentEditor({
   const [findQuery, setFindQuery] = React.useState('')
   const [replaceQuery, setReplaceQuery] = React.useState('')
   const [findCount, setFindCount] = React.useState(0)
+  const [tableBarPos, setTableBarPos] = React.useState<{ top: number; left: number } | null>(null)
 
   const [slashState, setSlashState] = React.useState<{
     open: boolean
@@ -210,6 +220,8 @@ export function RichDocumentEditor({
 
   const imageInputRef = React.useRef<HTMLInputElement>(null)
   const containerRef = React.useRef<HTMLDivElement>(null)
+  const paperRef = React.useRef<HTMLDivElement>(null)
+  const toolbarRef = React.useRef<HTMLElement>(null)
   const autosaveTimerRef = React.useRef<number | null>(null)
   const lastExternalSigRef = React.useRef('')
   const slashStateRef = React.useRef(slashState)
@@ -344,6 +356,60 @@ export function RichDocumentEditor({
       }
     },
   })
+
+  React.useEffect(() => {
+    if (!colorMenu) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(event.target as Node)) setColorMenu(null)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [colorMenu])
+
+  const syncTableBarPosition = React.useCallback(() => {
+    if (!editor || readOnly || hideChrome || !editor.isActive('table') || !paperRef.current) {
+      setTableBarPos(prev => (prev === null ? prev : null))
+      return
+    }
+    try {
+      const domAt = editor.view.domAtPos(editor.state.selection.from)
+      const nodeEl = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement
+      const tableEl = nodeEl?.closest<HTMLElement>('.tableWrapper, table.prd-rt-table')
+      if (!tableEl) {
+        setTableBarPos(prev => (prev === null ? prev : null))
+        return
+      }
+      const paperRect = paperRef.current.getBoundingClientRect()
+      const tableRect = tableEl.getBoundingClientRect()
+      const top = Math.round(Math.max(8, tableRect.top - paperRect.top - 38))
+      const left = Math.round(Math.max(12, Math.min(tableRect.left - paperRect.left, Math.max(12, paperRect.width - 360))))
+      setTableBarPos(prev => (prev && prev.top === top && prev.left === left ? prev : { top, left }))
+    } catch {
+      setTableBarPos(prev => (prev === null ? prev : null))
+    }
+  }, [editor, readOnly, hideChrome])
+
+  React.useEffect(() => {
+    if (!editor) return
+    let raf = 0
+    const handler = () => {
+      syncTableBarPosition()
+      if (raf) window.cancelAnimationFrame(raf)
+      raf = window.requestAnimationFrame(() => {
+        raf = 0
+        syncTableBarPosition()
+      })
+    }
+    editor.on('selectionUpdate', handler)
+    editor.on('update', handler)
+    window.addEventListener('resize', handler)
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf)
+      editor.off('selectionUpdate', handler)
+      editor.off('update', handler)
+      window.removeEventListener('resize', handler)
+    }
+  }, [editor, syncTableBarPosition])
 
   const onReadyRef = React.useRef(onReady)
   onReadyRef.current = onReady
@@ -619,6 +685,8 @@ export function RichDocumentEditor({
       <input
         ref={imageInputRef}
         type="file"
+        hidden
+        style={{ display: 'none' }}
         accept="image/png,image/jpeg,image/webp,image/gif"
         className="requirements-sr-only"
         aria-label="选择要插入在线文档的图片"
@@ -626,7 +694,7 @@ export function RichDocumentEditor({
       />
 
       {!hideChrome && (
-        <header className="prd-rt-toolbar" role="toolbar" aria-label="在线文档格式工具栏">
+        <header ref={toolbarRef} className="prd-rt-toolbar" role="toolbar" aria-label="在线文档格式工具栏">
           <div className="prd-rt-toolbar-group">
             <button
               type="button"
@@ -672,77 +740,6 @@ export function RichDocumentEditor({
                 <button type="button" className={`prd-rt-tool-btn${editor.isActive('underline') ? ' is-active' : ''}`} aria-label="下划线" title="下划线 (Ctrl+U)" onClick={() => editor.chain().focus().toggleUnderline().run()}>
                   <UnderlineIcon size={14} aria-hidden="true" />
                 </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive('strike') ? ' is-active' : ''}`} aria-label="删除线" title="删除线" onClick={() => editor.chain().focus().toggleStrike().run()}>
-                  <Strikethrough size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive('code') ? ' is-active' : ''}`} aria-label="行内代码" title="行内代码" onClick={() => editor.chain().focus().toggleCode().run()}>
-                  <Code size={14} aria-hidden="true" />
-                </button>
-
-                <div className="prd-rt-pop-anchor">
-                  <button type="button" className="prd-rt-tool-btn" aria-label="文字颜色" aria-expanded={colorMenu === 'text'} title="文字颜色" onClick={() => setColorMenu(prev => prev === 'text' ? null : 'text')}>
-                    <Palette size={14} aria-hidden="true" />
-                  </button>
-                  {colorMenu === 'text' && (
-                    <div className="prd-rt-color-popover" role="menu" aria-label="选择文字颜色">
-                      {TEXT_COLORS.map(swatch => (
-                        <button
-                          key={swatch.label}
-                          type="button"
-                          role="menuitem"
-                          className="prd-rt-swatch-btn"
-                          title={swatch.label}
-                          onClick={() => {
-                            if (swatch.value) editor.chain().focus().setColor(swatch.value).run()
-                            else editor.chain().focus().unsetColor().run()
-                            setColorMenu(null)
-                          }}
-                        >
-                          <span className="prd-rt-swatch-dot" style={{ background: swatch.value || '#182321' }} />
-                          <span>{swatch.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="prd-rt-pop-anchor">
-                  <button type="button" className={`prd-rt-tool-btn${editor.isActive('highlight') ? ' is-active' : ''}`} aria-label="高亮背景" aria-expanded={colorMenu === 'highlight'} title="文本高亮" onClick={() => setColorMenu(prev => prev === 'highlight' ? null : 'highlight')}>
-                    <Highlighter size={14} aria-hidden="true" />
-                  </button>
-                  {colorMenu === 'highlight' && (
-                    <div className="prd-rt-color-popover" role="menu" aria-label="选择高亮颜色">
-                      {HIGHLIGHT_COLORS.map(swatch => (
-                        <button
-                          key={swatch.label}
-                          type="button"
-                          role="menuitem"
-                          className="prd-rt-swatch-btn"
-                          title={swatch.label}
-                          onClick={() => {
-                            if (swatch.value) editor.chain().focus().toggleHighlight({ color: swatch.value }).run()
-                            else editor.chain().focus().unsetHighlight().run()
-                            setColorMenu(null)
-                          }}
-                        >
-                          <span className="prd-rt-swatch-dot" style={{ background: swatch.value || '#ffffff' }} />
-                          <span>{swatch.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <span className="prd-rt-sep" aria-hidden="true" />
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive({ textAlign: 'left' }) ? ' is-active' : ''}`} aria-label="左对齐" title="左对齐" onClick={() => editor.chain().focus().setTextAlign('left').run()}>
-                  <AlignLeft size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive({ textAlign: 'center' }) ? ' is-active' : ''}`} aria-label="居中对齐" title="居中对齐" onClick={() => editor.chain().focus().setTextAlign('center').run()}>
-                  <AlignCenter size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive({ textAlign: 'right' }) ? ' is-active' : ''}`} aria-label="右对齐" title="右对齐" onClick={() => editor.chain().focus().setTextAlign('right').run()}>
-                  <AlignRight size={14} aria-hidden="true" />
-                </button>
 
                 <span className="prd-rt-sep" aria-hidden="true" />
                 <button type="button" className={`prd-rt-tool-btn${editor.isActive('bulletList') ? ' is-active' : ''}`} aria-label="无序列表" title="无序列表" onClick={() => editor.chain().focus().toggleBulletList().run()}>
@@ -754,24 +751,8 @@ export function RichDocumentEditor({
                 <button type="button" className={`prd-rt-tool-btn${editor.isActive('taskList') ? ' is-active' : ''}`} aria-label="待办清单" title="待办勾选列表" onClick={() => editor.chain().focus().toggleTaskList().run()}>
                   <CheckSquare size={14} aria-hidden="true" />
                 </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive('blockquote') ? ' is-active' : ''}`} aria-label="引用块" title="引用块" onClick={() => editor.chain().focus().toggleBlockquote().run()}>
-                  <MessageSquareQuote size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className="prd-rt-tool-btn" aria-label="高亮提示块" title="插入高亮提示块 (Callout)" onClick={() => editor.chain().focus().insertContent({ type: 'callout', attrs: { tone: 'info' }, content: [{ type: 'paragraph', content: [{ type: 'text', text: '在此输入重点提示…' }] }] }).run()}>
-                  <Sparkles size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className={`prd-rt-tool-btn${editor.isActive('codeBlock') ? ' is-active' : ''}`} aria-label="代码块" title="代码块" onClick={() => editor.chain().focus().toggleCodeBlock().run()}>
-                  <Code2 size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className="prd-rt-tool-btn" aria-label="分割线" title="分割线" onClick={() => editor.chain().focus().setHorizontalRule().run()}>
-                  <Minus size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className="prd-rt-tool-btn" aria-label="插入表格" title="插入 3×3 表格" onClick={() => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()}>
-                  <Table2 size={14} aria-hidden="true" />
-                </button>
-                <button type="button" className="prd-rt-tool-btn" aria-label="插入图片" title="插入本地图片" onClick={() => imageInputRef.current?.click()}>
-                  <ImageIcon size={14} aria-hidden="true" />
-                </button>
+
+                <span className="prd-rt-sep" aria-hidden="true" />
                 <button
                   type="button"
                   className="prd-rt-tool-btn prd-rt-insert-slash-btn"
@@ -791,6 +772,88 @@ export function RichDocumentEditor({
                   <Plus size={14} aria-hidden="true" />
                   <span>插入</span>
                 </button>
+
+                <div className="prd-rt-pop-anchor">
+                  <button
+                    type="button"
+                    className={`prd-rt-tool-btn${colorMenu === 'format' ? ' is-active' : ''}`}
+                    aria-label="更多格式与对齐"
+                    aria-expanded={colorMenu === 'format'}
+                    title="更多格式、颜色、对齐与媒体"
+                    onClick={() => setColorMenu(prev => prev === 'format' ? null : 'format')}
+                  >
+                    <Palette size={14} aria-hidden="true" />
+                  </button>
+                  {colorMenu === 'format' && (
+                    <div className="prd-rt-color-popover prd-rt-format-popover" role="menu" aria-label="更多格式与样式">
+                      <div className="prd-rt-popover-section">
+                        <span className="prd-rt-popover-label">行内与对齐</span>
+                        <div className="prd-rt-popover-icon-row">
+                          <button type="button" className={editor.isActive('strike') ? 'is-active' : undefined} aria-label="删除线" title="删除线" onClick={() => { editor.chain().focus().toggleStrike().run(); setColorMenu(null) }}><Strikethrough size={13} /></button>
+                          <button type="button" className={editor.isActive('code') ? 'is-active' : undefined} aria-label="行内代码" title="行内代码" onClick={() => { editor.chain().focus().toggleCode().run(); setColorMenu(null) }}><Code size={13} /></button>
+                          <button type="button" className={editor.isActive({ textAlign: 'left' }) ? 'is-active' : undefined} aria-label="左对齐" title="左对齐" onClick={() => { editor.chain().focus().setTextAlign('left').run(); setColorMenu(null) }}><AlignLeft size={13} /></button>
+                          <button type="button" className={editor.isActive({ textAlign: 'center' }) ? 'is-active' : undefined} aria-label="居中对齐" title="居中对齐" onClick={() => { editor.chain().focus().setTextAlign('center').run(); setColorMenu(null) }}><AlignCenter size={13} /></button>
+                          <button type="button" className={editor.isActive({ textAlign: 'right' }) ? 'is-active' : undefined} aria-label="右对齐" title="右对齐" onClick={() => { editor.chain().focus().setTextAlign('right').run(); setColorMenu(null) }}><AlignRight size={13} /></button>
+                        </div>
+                      </div>
+                      <div className="prd-rt-popover-section">
+                        <span className="prd-rt-popover-label">快速块</span>
+                        <div className="prd-rt-popover-icon-row">
+                          <button type="button" aria-label="引用块" title="引用块" onClick={() => { editor.chain().focus().toggleBlockquote().run(); setColorMenu(null) }}><MessageSquareQuote size={13} /></button>
+                          <button type="button" aria-label="高亮提示块" title="高亮提示块" onClick={() => { editor.chain().focus().insertContent({ type: 'callout', attrs: { tone: 'info' }, content: [{ type: 'paragraph', content: [{ type: 'text', text: '在此输入重点提示…' }] }] }).run(); setColorMenu(null) }}><Sparkles size={13} /></button>
+                          <button type="button" aria-label="代码块" title="代码块" onClick={() => { editor.chain().focus().toggleCodeBlock().run(); setColorMenu(null) }}><Code2 size={13} /></button>
+                          <button type="button" aria-label="分割线" title="分割线" onClick={() => { editor.chain().focus().setHorizontalRule().run(); setColorMenu(null) }}><Minus size={13} /></button>
+                          <button type="button" aria-label="插入表格" title="插入 3×3 表格" onClick={() => { editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(); setColorMenu(null) }}><Table2 size={13} /></button>
+                          <button type="button" aria-label="插入图片" title="插入本地图片" onClick={() => { setColorMenu(null); imageInputRef.current?.click() }}><ImageIcon size={13} /></button>
+                        </div>
+                      </div>
+                      <div className="prd-rt-popover-section">
+                        <span className="prd-rt-popover-label">文字颜色</span>
+                        <div className="prd-rt-swatch-row">
+                          {TEXT_COLORS.map(swatch => (
+                            <button
+                              key={swatch.label}
+                              type="button"
+                              role="menuitem"
+                              className="prd-rt-swatch-chip"
+                              aria-label={swatch.label}
+                              title={swatch.label}
+                              onClick={() => {
+                                if (swatch.value) editor.chain().focus().setColor(swatch.value).run()
+                                else editor.chain().focus().unsetColor().run()
+                                setColorMenu(null)
+                              }}
+                            >
+                              <span className="prd-rt-swatch-dot" style={{ background: swatch.value || '#182321' }} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="prd-rt-popover-section">
+                        <span className="prd-rt-popover-label">背景高亮</span>
+                        <div className="prd-rt-swatch-row">
+                          {HIGHLIGHT_COLORS.map(swatch => (
+                            <button
+                              key={swatch.label}
+                              type="button"
+                              role="menuitem"
+                              className="prd-rt-swatch-chip"
+                              aria-label={swatch.label}
+                              title={swatch.label}
+                              onClick={() => {
+                                if (swatch.value) editor.chain().focus().toggleHighlight({ color: swatch.value }).run()
+                                else editor.chain().focus().unsetHighlight().run()
+                                setColorMenu(null)
+                              }}
+                            >
+                              <span className="prd-rt-swatch-dot" style={{ background: swatch.value || '#ffffff' }} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </>
             )}
 
@@ -814,62 +877,68 @@ export function RichDocumentEditor({
                 ) : saveState === 'error' ? (
                   <><AlertTriangle size={12} aria-hidden="true" /> 保存失败</>
                 ) : dirty ? (
-                  '未保存更改'
+                  '未保存'
                 ) : lastSavedAt ? (
                   <><CheckCircle2 size={12} aria-hidden="true" /> 已保存 {lastSavedAt}</>
                 ) : (
-                  <><CheckCircle2 size={12} aria-hidden="true" /> 已就绪 · 点击正文即写</>
+                  <><CheckCircle2 size={12} aria-hidden="true" /> 点击即写</>
                 )}
               </span>
             )}
 
-            {onExport && (
+            {!readOnly && onSave && (
+              <button
+                type="button"
+                className="requirements-primary-action prd-rt-primary-btn"
+                disabled={busy || saveState === 'saving'}
+                onClick={() => void triggerSave('in-place', false)}
+              >
+                <Save size={13} aria-hidden="true" />
+                <span>{saveLabel}</span>
+              </button>
+            )}
+
+            {(onExport || (!readOnly && onSave)) && (
               <div className="prd-rt-pop-anchor">
                 <button
                   type="button"
-                  className="prd-rt-action-btn"
-                  aria-expanded={colorMenu === 'export'}
-                  title="导出当前在线文档"
-                  onClick={() => setColorMenu(prev => prev === 'export' ? null : 'export')}
+                  className="prd-rt-tool-btn"
+                  aria-label="更多文档操作"
+                  aria-expanded={colorMenu === 'doc-more'}
+                  title="另存新修订与导出文档"
+                  onClick={() => setColorMenu(prev => prev === 'doc-more' ? null : 'doc-more')}
                 >
-                  <Download size={14} aria-hidden="true" />
-                  <span>导出文档</span>
+                  <MoreHorizontal size={15} aria-hidden="true" />
                 </button>
-                {colorMenu === 'export' && (
-                  <div className="prd-rt-color-popover prd-rt-export-menu" role="menu" aria-label="导出在线文档格式">
-                    <button type="button" role="menuitem" className="prd-rt-swatch-btn" onClick={() => { setColorMenu(null); onExport('docx') }}>
-                      <span>导出在线文档 Word (.docx)</span>
-                    </button>
-                    <button type="button" role="menuitem" className="prd-rt-swatch-btn" onClick={() => { setColorMenu(null); onExport('md') }}>
-                      <span>导出在线文档 Markdown (.md)</span>
-                    </button>
+                {colorMenu === 'doc-more' && (
+                  <div className="prd-rt-color-popover prd-rt-export-menu" role="menu" aria-label="文档版本与导出操作">
+                    {!readOnly && onSave && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="prd-rt-swatch-btn"
+                        disabled={busy || saveState === 'saving'}
+                        onClick={() => { setColorMenu(null); void triggerSave('new-revision', false) }}
+                      >
+                        <FilePlus2 size={13} aria-hidden="true" />
+                        <span>{saveAsNewLabel}</span>
+                      </button>
+                    )}
+                    {onExport && (
+                      <>
+                        <button type="button" role="menuitem" className="prd-rt-swatch-btn" onClick={() => { setColorMenu(null); onExport('docx') }}>
+                          <Download size={13} aria-hidden="true" />
+                          <span>导出在线文档 Word (.docx)</span>
+                        </button>
+                        <button type="button" role="menuitem" className="prd-rt-swatch-btn" onClick={() => { setColorMenu(null); onExport('md') }}>
+                          <Download size={13} aria-hidden="true" />
+                          <span>导出在线文档 Markdown (.md)</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
-            )}
-
-            {!readOnly && onSave && (
-              <>
-                <button
-                  type="button"
-                  className="requirements-primary-action prd-rt-primary-btn"
-                  disabled={busy || saveState === 'saving'}
-                  onClick={() => void triggerSave('in-place', false)}
-                >
-                  <Save size={14} aria-hidden="true" />
-                  <span>{saveLabel}</span>
-                </button>
-                <button
-                  type="button"
-                  className="prd-rt-action-btn"
-                  disabled={busy || saveState === 'saving'}
-                  title="将当前在线文档另存为新版本"
-                  onClick={() => void triggerSave('new-revision', false)}
-                >
-                  <FilePlus2 size={14} aria-hidden="true" />
-                  <span>{saveAsNewLabel}</span>
-                </button>
-              </>
             )}
 
             {onToggleWide && (
@@ -877,7 +946,7 @@ export function RichDocumentEditor({
                 type="button"
                 className="prd-rt-tool-btn"
                 aria-label={focusedWide ? '退出全宽文档' : '全宽专注文档'}
-                title={focusedWide ? '恢复左右对照视图' : '全宽在线文档视图'}
+                title={focusedWide ? '退出专注宽屏' : '专注宽屏文档'}
                 onClick={() => onToggleWide(!focusedWide)}
               >
                 {focusedWide ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
@@ -885,24 +954,6 @@ export function RichDocumentEditor({
             )}
           </div>
         </header>
-      )}
-
-      {!readOnly && !hideChrome && editor && editor.isActive('table') && (
-        <div className="prd-rt-table-bar" role="toolbar" aria-label="文档表格操作栏">
-          <span className="prd-rt-table-bar-label"><Table2 size={13} aria-hidden="true" /> 表格操作</span>
-          <button type="button" onClick={() => editor.chain().focus().addRowBefore().run()}><Rows2 size={12} aria-hidden="true" /> 上方插行</button>
-          <button type="button" onClick={() => editor.chain().focus().addRowAfter().run()}><Rows2 size={12} aria-hidden="true" /> 下方插行</button>
-          <button type="button" onClick={() => editor.chain().focus().deleteRow().run()}>删当前行</button>
-          <span className="prd-rt-sep" aria-hidden="true" />
-          <button type="button" onClick={() => editor.chain().focus().addColumnBefore().run()}><Columns2 size={12} aria-hidden="true" /> 左侧插列</button>
-          <button type="button" onClick={() => editor.chain().focus().addColumnAfter().run()}><Columns2 size={12} aria-hidden="true" /> 右侧插列</button>
-          <button type="button" onClick={() => editor.chain().focus().deleteColumn().run()}>删当前列</button>
-          <span className="prd-rt-sep" aria-hidden="true" />
-          <button type="button" disabled={!editor.can().mergeCells()} onClick={() => editor.chain().focus().mergeCells().run()}><TableCellsMerge size={12} aria-hidden="true" /> 合并单元格</button>
-          <button type="button" disabled={!editor.can().splitCell()} onClick={() => editor.chain().focus().splitCell().run()}><TableCellsSplit size={12} aria-hidden="true" /> 拆分单元格</button>
-          <button type="button" onClick={() => editor.chain().focus().toggleHeaderRow().run()}>切换表头</button>
-          <button type="button" className="is-danger" onClick={() => editor.chain().focus().deleteTable().run()}><Trash2 size={12} aria-hidden="true" /> 删除表格</button>
-        </div>
       )}
 
       {findOpen && (
@@ -953,8 +1004,8 @@ export function RichDocumentEditor({
               <ul className="prd-rt-outline-list">
                 {outlineItems.map(item => (
                   <li key={item.id} data-level={item.level} className={item.sectionId && item.sectionId === selectedSectionId ? 'is-active' : undefined}>
-                    <button type="button" className="prd-rt-outline-link" onClick={() => scrollToHeadingIndex(item)}>
-                      {item.text}
+                    <button type="button" className="prd-rt-outline-link" title={formatOutlineLabel(item.text)} onClick={() => scrollToHeadingIndex(item)}>
+                      {formatOutlineLabel(item.text)}
                     </button>
                     {renderOutlineItemActions?.(item)}
                   </li>
@@ -965,7 +1016,29 @@ export function RichDocumentEditor({
         )}
 
         <div className="prd-rt-paper-stage">
-          <div className="prd-rt-paper">
+          <div ref={paperRef} className="prd-rt-paper">
+            {!readOnly && !hideChrome && editor && editor.isActive('table') && (
+              <div
+                className="prd-rt-table-bar is-floating"
+                role="toolbar"
+                aria-label="文档表格操作栏"
+                style={{ top: `${tableBarPos?.top ?? 10}px`, left: `${tableBarPos?.left ?? 16}px` }}
+                onMouseDown={e => e.preventDefault()}
+              >
+                <span className="prd-rt-table-bar-label"><Table2 size={12} aria-hidden="true" /></span>
+                <button type="button" title="上方插入行" onClick={() => editor.chain().focus().addRowBefore().run()}><Rows2 size={12} aria-hidden="true" /> +上行</button>
+                <button type="button" title="下方插入行" onClick={() => editor.chain().focus().addRowAfter().run()}><Rows2 size={12} aria-hidden="true" /> +下行</button>
+                <button type="button" title="删除当前行" onClick={() => editor.chain().focus().deleteRow().run()}>删行</button>
+                <span className="prd-rt-sep" aria-hidden="true" />
+                <button type="button" title="左侧插入列" onClick={() => editor.chain().focus().addColumnBefore().run()}><Columns2 size={12} aria-hidden="true" /> +左列</button>
+                <button type="button" title="右侧插入列" onClick={() => editor.chain().focus().addColumnAfter().run()}><Columns2 size={12} aria-hidden="true" /> +右列</button>
+                <button type="button" title="删除当前列" onClick={() => editor.chain().focus().deleteColumn().run()}>删列</button>
+                <span className="prd-rt-sep" aria-hidden="true" />
+                <button type="button" title="合并选中单元格" disabled={!editor.can().mergeCells()} onClick={() => editor.chain().focus().mergeCells().run()}><TableCellsMerge size={12} aria-hidden="true" /></button>
+                <button type="button" title="拆分单元格" disabled={!editor.can().splitCell()} onClick={() => editor.chain().focus().splitCell().run()}><TableCellsSplit size={12} aria-hidden="true" /></button>
+                <button type="button" className="is-danger" aria-label="删除表格" title="删除整个表格" onClick={() => editor.chain().focus().deleteTable().run()}><Trash2 size={12} aria-hidden="true" /></button>
+              </div>
+            )}
             {editor && !readOnly && !hideChrome && (
               <DragHandle
                 editor={editor}

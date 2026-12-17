@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { AlertTriangle, Check, FileEdit, Layers, Link2, ListTree, MessageSquare, Pencil, Save, Sparkles, X } from 'lucide-react'
+import { AlertTriangle, Check, FileEdit, Layers, Link2, ListTree, MessageSquare, MoreHorizontal, Pencil, Save, Sparkles, X } from 'lucide-react'
 import type {
   PrdRequirement,
   PrdRichDocument,
@@ -15,6 +15,7 @@ import { diffSingleRequirement } from '../../../shared/prd-diff'
 import { prdSections, prdTextItems as textItems } from '../../../shared/prd-sections'
 import { prdEditionNames, validatePrdTemplate, type PrdEdition } from '../../../shared/prd-template'
 import { EmbeddedUiDesignCard } from './EmbeddedUiDesignCard'
+import { PrdScorecardBar } from './PrdScorecardBar'
 import { PrdTemplateReview } from './PrdTemplateReview'
 
 const LazyPrdRichDocumentEditor = React.lazy(() => import('./rich-doc/PrdRichDocumentEditor'))
@@ -74,6 +75,7 @@ export function PrdReview({
   onInlineAiRewrite,
   onAlignPrd,
   onExportRichDoc,
+  businessActions,
 }: {
   prd: StructuredPrd
   readOnly: boolean
@@ -103,7 +105,7 @@ export function PrdReview({
     requirementId?: string
     label: string
   }) => Promise<string | undefined>
-  onOpenRefine?: (requirement: PrdRequirement, baseCandidate?: RequirementPrdRefinementCandidate) => void
+  onOpenRefine?: (requirement: PrdRequirement, baseCandidate?: RequirementPrdRefinementCandidate, initialInstruction?: string) => void
   onResolveRefinement?: (
     candidateId: string,
     action: 'adopt' | 'discard',
@@ -123,8 +125,17 @@ export function PrdReview({
   }) => Promise<RequirementInlineAiOutput>
   onAlignPrd?: () => Promise<void>
   onExportRichDoc?: (format: 'docx' | 'md') => void
+  businessActions?: {
+    canOrganize?: boolean
+    busy?: boolean
+    onOrganizeBusinessReview?: () => void
+    onSwitchToDevelopment?: () => void
+  }
 }) {
   const [editMode, setEditMode] = React.useState<'none' | 'online' | 'json'>('none')
+  const [density, setDensity] = React.useState<'full' | 'compact'>('full')
+  const [docMoreOpen, setDocMoreOpen] = React.useState(false)
+  const docMoreRef = React.useRef<HTMLDivElement>(null)
   const editing = editMode !== 'none'
   const [text, setText] = React.useState('')
   const [error, setError] = React.useState('')
@@ -208,6 +219,25 @@ export function PrdReview({
     setDirectoryTarget(`${attribute}:${value}`)
   }
   React.useEffect(() => { setDirectoryOpen(false); setDirectoryTarget('') }, [reviewMode, prd, editing])
+  React.useEffect(() => {
+    if (!docMoreOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (docMoreRef.current && !docMoreRef.current.contains(event.target as Node)) setDocMoreOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setDocMoreOpen(false)
+        docMoreRef.current?.querySelector('button')?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [docMoreOpen])
   const directoryNode = (label: string, attribute: string, value: string) => <button type="button" aria-current={directoryTarget === `${attribute}:${value}` ? 'location' : undefined} onClick={event => locate(attribute, value, event.detail > 0)}>{label}</button>
 
   const copyAnchorLink = (requirementId: string) => {
@@ -219,14 +249,69 @@ export function PrdReview({
     window.setTimeout(() => setCopiedAnchorId(prev => prev === requirementId ? '' : prev), 1800)
   }
 
-  const renderRequirementExtras = (item: PrdRequirement) => {
+  const embeddedUiLinkIds = React.useMemo(() => {
+    const ids = new Set<string>()
+    if (!revision?.richDoc) {
+      for (const link of revision?.uiDesignLinks ?? []) ids.add(link.id)
+      return ids
+    }
+    const walk = (nodes?: PrdRichDocument['content']) => {
+      if (!nodes) return
+      for (const node of nodes) {
+        if (node.type === 'uiDesignEmbed' && typeof node.attrs?.linkId === 'string' && node.attrs.linkId) {
+          ids.add(node.attrs.linkId)
+        }
+        if (node.content) walk(node.content)
+      }
+    }
+    walk(revision.richDoc.content)
+    return ids
+  }, [revision])
+
+  const reqById = React.useMemo(() => new Map(prd.requirements.map(item => [item.id, item])), [prd.requirements])
+
+  const renderRequirementActionStrip = (item: PrdRequirement) => {
     const openCount = comments.filter(c => c.status === 'open' && c.anchor.requirementId === item.id).length
     const totalCount = comments.filter(c => c.anchor.requirementId === item.id).length
     const candidate = pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === item.id)
     const linkedUis = uiPreviews.filter(preview => preview.link.requirementId === item.id)
     const hasActions = !reviewMode && !!(onOpenComments || (!readOnly && (onOpenRefine || onOpenBindUi)))
+    if (!hasActions) return null
+    return (
+      <div className="prd-req-action-strip" role="toolbar" aria-label={`${item.title} 协作与设计操作`}>
+        <button type="button" className="prd-mini-action" title="复制本功能锚点链接" onClick={() => copyAnchorLink(item.id)}>
+          {copiedAnchorId === item.id ? <Check size={12} aria-hidden="true" /> : <Link2 size={12} aria-hidden="true" />}
+          <span>{copiedAnchorId === item.id ? '已复制' : '复制链接'}</span>
+        </button>
+        {onOpenComments && (
+          <button type="button" className={`prd-mini-action${openCount > 0 ? ' is-attention' : ''}`} onClick={() => onOpenComments(item.id)}>
+            <MessageSquare size={12} aria-hidden="true" />
+            <span>{openCount > 0 ? `批注 (${openCount})` : totalCount > 0 ? `批注 (${totalCount})` : '批注'}</span>
+          </button>
+        )}
+        {!readOnly && onOpenRefine && (
+          <button type="button" className="prd-mini-action is-ai" disabled={busy} onClick={() => onOpenRefine(item, candidate)}>
+            <Sparkles size={12} aria-hidden="true" />
+            <span>{candidate ? '继续 AI 微调' : 'AI 局部优化'}</span>
+          </button>
+        )}
+        {!readOnly && onOpenBindUi && (
+          <button type="button" className="prd-mini-action" disabled={busy} onClick={() => onOpenBindUi(item)}>
+            <Layers size={12} aria-hidden="true" />
+            <span>{linkedUis.length > 0 ? `关联 UI (${linkedUis.length})` : '关联 UI 画板'}</span>
+          </button>
+        )}
+      </div>
+    )
+  }
 
-    if (!hasActions && !candidate && !linkedUis.length) return null
+  const renderRequirementFooterExtras = (item: PrdRequirement, options?: { skipEmbeddedUi?: boolean }) => {
+    const candidate = pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === item.id)
+    const linkedUis = uiPreviews
+      .filter(preview => preview.link.requirementId === item.id)
+      .filter(preview => !options?.skipEmbeddedUi || !embeddedUiLinkIds.has(preview.link.id))
+
+    if (!candidate && !linkedUis.length) return null
 
     const candView = candidate ? (refineViewByCand[candidate.id] ?? 'diff') : 'diff'
     const candDiff = candidate ? diffSingleRequirement(item, candidate.refinedRequirement, { moduleName: '', blockTitle: '' }) : undefined
@@ -252,33 +337,6 @@ export function PrdReview({
     }
 
     return <div className="prd-req-extras">
-      {hasActions && (
-        <div className="prd-req-action-strip" role="toolbar" aria-label={`${item.title} 协作与设计操作`}>
-          <button type="button" className="prd-mini-action" title="复制本功能锚点链接" onClick={() => copyAnchorLink(item.id)}>
-            {copiedAnchorId === item.id ? <Check size={12} aria-hidden="true" /> : <Link2 size={12} aria-hidden="true" />}
-            <span>{copiedAnchorId === item.id ? '已复制链接' : '复制链接'}</span>
-          </button>
-          {onOpenComments && (
-            <button type="button" className={`prd-mini-action${openCount > 0 ? ' is-attention' : ''}`} onClick={() => onOpenComments(item.id)}>
-              <MessageSquare size={12} aria-hidden="true" />
-              <span>{openCount > 0 ? `批注 (${openCount} 未解决)` : totalCount > 0 ? `批注 (${totalCount})` : '批注'}</span>
-            </button>
-          )}
-          {!readOnly && onOpenRefine && (
-            <button type="button" className="prd-mini-action is-ai" disabled={busy} onClick={() => onOpenRefine(item, candidate)}>
-              <Sparkles size={12} aria-hidden="true" />
-              <span>{candidate ? '继续 AI 微调' : 'AI 局部优化'}</span>
-            </button>
-          )}
-          {!readOnly && onOpenBindUi && (
-            <button type="button" className="prd-mini-action" disabled={busy} onClick={() => onOpenBindUi(item)}>
-              <Layers size={12} aria-hidden="true" />
-              <span>{linkedUis.length > 0 ? `关联 UI (${linkedUis.length})` : '关联 UI 画板'}</span>
-            </button>
-          )}
-        </div>
-      )}
-
       {candidate && (
         <section className="prd-refine-candidate-card" aria-label={`${item.title} AI 局部改写建议`}>
           <header className="prd-refine-candidate-head">
@@ -402,6 +460,13 @@ export function PrdReview({
     </div>
   }
 
+  const renderRequirementExtras = (item: PrdRequirement) => {
+    const actions = renderRequirementActionStrip(item)
+    const footer = renderRequirementFooterExtras(item)
+    if (!actions && !footer) return null
+    return <div className="prd-req-extras">{actions}{footer}</div>
+  }
+
   const isSsr = typeof window === 'undefined'
   const renderStaticLegacyRequirement = (item: StructuredPrd['requirements'][number]) => <li key={item.id} className="requirements-prd-function"><article id={item.id} tabIndex={-1} data-prd-requirement={item.id} data-selected={selectedId === item.id}>
     <ul className="requirements-function-outline">
@@ -416,8 +481,6 @@ export function PrdReview({
     {item.sourceIds.length > 0 && <details><summary>需求来源</summary><small>{item.sourceIds.join('、')}</small></details>}
     {renderRequirementExtras(item)}
   </article></li>
-
-  const focusedRequirement = prd.requirements.find(item => item.id === selectedId) ?? prd.requirements[0]
 
   React.useEffect(() => {
     if (!selectedId) return
@@ -477,6 +540,24 @@ export function PrdReview({
             ))}
           </fieldset>
         )}
+        {!business && prd.templateVersion === 2 && editMode !== 'json' && (
+          <div className="prd-density-switch" role="group" aria-label="信息密度切换">
+            <button
+              type="button"
+              aria-pressed={density === 'compact'}
+              onClick={() => setDensity('compact')}
+            >
+              简洁视图
+            </button>
+            <button
+              type="button"
+              aria-pressed={density === 'full'}
+              onClick={() => setDensity('full')}
+            >
+              完整规格
+            </button>
+          </div>
+        )}
         {!readOnly && editMode !== 'json' && (
           <div className="prd-edit-triggers">
             <button
@@ -488,16 +569,57 @@ export function PrdReview({
               <FileEdit size={15} />
               {editMode === 'online' ? '退出全宽编辑' : '在线编辑'}
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => { setText(JSON.stringify(prd, null, 2)); setEditMode('json'); onEditing(true) }}
-            >
-              <Pencil size={15} />编辑 JSON
-            </button>
+            <div className="prd-doc-more-wrap" ref={docMoreRef}>
+              <button
+                type="button"
+                className="prd-doc-more-trigger"
+                disabled={busy}
+                aria-label="更多文档视图"
+                aria-expanded={docMoreOpen}
+                aria-haspopup="menu"
+                onClick={() => setDocMoreOpen(prev => !prev)}
+              >
+                <MoreHorizontal size={15} aria-hidden="true" />
+              </button>
+              {docMoreOpen && (
+                <div className="prd-doc-more-popover" role="menu" aria-label="更多文档视图">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setDocMoreOpen(false)
+                      setText(JSON.stringify(prd, null, 2))
+                      setEditMode('json')
+                      onEditing(true)
+                    }}
+                  >
+                    <Pencil size={14} aria-hidden="true" />
+                    <span>编辑 JSON</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
+    )}
+
+    {!reviewMode && editMode !== 'json' && (
+      <PrdScorecardBar
+        prd={prd}
+        revision={revision}
+        readOnly={readOnly}
+        busy={busy}
+        onLocateRequirement={id => selectFromButton(id, true)}
+        onQuickRefine={onOpenRefine
+          ? (req, suggestedInstruction) => onOpenRefine(
+            req,
+            pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === req.id),
+            suggestedInstruction,
+          )
+          : undefined}
+      />
     )}
 
     {editMode === 'json' ? (
@@ -525,6 +647,7 @@ export function PrdReview({
         activeNote={activeNote}
         onNote={(key, requirementId) => { if (requirementId) explicitBusinessAnchor.current = requirementId; onNote?.(key) }}
         renderRequirementExtras={renderRequirementExtras}
+        businessActions={businessActions}
       />
     ) : isSsr ? (
       prd.templateVersion === 2 ? (
@@ -557,45 +680,46 @@ export function PrdReview({
         </>
       )
     ) : (
-      <>
-        {!reviewMode && focusedRequirement && renderRequirementExtras(focusedRequirement)}
-        {!reviewMode && pendingRefinements
-          .filter(cand => cand.status === 'pending' && cand.targetRequirementId !== focusedRequirement?.id)
-          .map(cand => {
-            const req = prd.requirements.find(item => item.id === cand.targetRequirementId)
-            return req ? <div key={cand.id}>{renderRequirementExtras(req)}</div> : null
-          })}
-        <React.Suspense fallback={<div className="prd-rt-loading" role="status">正在加载在线文档编辑器…</div>}>
-          <LazyPrdRichDocumentEditor
-            key={revision?.id ?? 'prd-rich'}
-            prd={prd}
-            revision={revision}
-            projectId={projectId}
-            readOnly={readOnly}
-            busy={busy}
-            focusedWide={editMode === 'online'}
-            reviewMode={reviewMode}
-            selectedId={selectedId}
-            comments={comments}
-            uiPreviews={uiPreviews}
-            onToggleWide={toggleWideOnlineDoc}
-            onSelectRequirement={id => selectFromButton(id, true)}
-            onReadRequirement={id => onRead?.(id)}
-            onReady={alignEditionAnchor}
-            onSaveRichDoc={onSaveRichDoc}
-            onInlineAiRewrite={onInlineAiRewrite}
-            onAlignPrd={onAlignPrd}
-            onAddInlineComment={onAddInlineComment}
-            onOpenCommentThread={onOpenCommentThread}
-            onOpenRefine={req => onOpenRefine?.(req, pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === req.id))}
-            onOpenBindUi={onOpenBindUi}
-            onSyncUiSnapshot={onSyncUiSnapshot}
-            onRemoveUiLink={onRemoveUiLink}
-            onOpenUiStudio={onOpenUiStudio}
-            onExportRichDoc={onExportRichDoc}
-          />
-        </React.Suspense>
-      </>
+      <React.Suspense fallback={<div className="prd-rt-loading" role="status">正在加载在线文档编辑器…</div>}>
+        <LazyPrdRichDocumentEditor
+          key={revision?.id ?? 'prd-rich'}
+          prd={prd}
+          revision={revision}
+          projectId={projectId}
+          readOnly={readOnly}
+          busy={busy}
+          focusedWide={editMode === 'online'}
+          density={density}
+          reviewMode={reviewMode}
+          selectedId={selectedId}
+          comments={comments}
+          uiPreviews={uiPreviews}
+          onToggleWide={toggleWideOnlineDoc}
+          onSelectRequirement={id => selectFromButton(id, true)}
+          onReadRequirement={id => onRead?.(id)}
+          onReady={alignEditionAnchor}
+          onSaveRichDoc={onSaveRichDoc}
+          onInlineAiRewrite={onInlineAiRewrite}
+          onAlignPrd={onAlignPrd}
+          onAddInlineComment={onAddInlineComment}
+          onOpenCommentThread={onOpenCommentThread}
+          onOpenRefine={req => onOpenRefine?.(req, pendingRefinements.find(c => c.status === 'pending' && c.targetRequirementId === req.id))}
+          onOpenBindUi={onOpenBindUi}
+          onSyncUiSnapshot={onSyncUiSnapshot}
+          onRemoveUiLink={onRemoveUiLink}
+          onOpenUiStudio={onOpenUiStudio}
+          onExportRichDoc={onExportRichDoc}
+          sectionRenderKey={JSON.stringify([copiedAnchorId, refineViewByCand, resolveCommentsByCand, conflictByCand, pendingRefinements.map(c => `${c.id}:${c.status}:${c.history.length}`)])}
+          renderSectionActions={reqId => {
+            const req = reqById.get(reqId)
+            return req ? renderRequirementActionStrip(req) : null
+          }}
+          renderSectionFooter={reqId => {
+            const req = reqById.get(reqId)
+            return req ? renderRequirementFooterExtras(req, { skipEmbeddedUi: true }) : null
+          }}
+        />
+      </React.Suspense>
     )}
   </div>
 }

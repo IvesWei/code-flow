@@ -22,10 +22,12 @@ export interface RequirementQuestion {
   recommendation: string
   capture?: { fingerprint: string; blockIds: string[] }
 }
+export type RequirementClarificationMode = 'interactive' | 'auto-recommended'
 export interface RequirementDecision {
   question: RequirementQuestion
   answer: string
   at: string
+  autoAccepted?: boolean
 }
 export interface PrdBlock {
   id: string
@@ -303,6 +305,8 @@ export interface RequirementProject {
   title: string
   description: string
   modelId: string
+  clarificationMode?: RequirementClarificationMode
+  webResearchEnabled?: boolean
   remoteCodeConfig?: RequirementRemoteCodeConfig
   repositories?: RepositoryConfigs
   codingHandoffs?: { revisionId: string; taskId: string }[]
@@ -442,6 +446,40 @@ export interface RequirementPrdLocalRefineOutput {
   requirement: PrdRequirement
   summary?: string
 }
+export interface RequirementPartialPrdBlock {
+  id: string
+  title: string
+  module?: string
+  content?: string
+  status: 'writing' | 'done'
+}
+export interface RequirementPartialPrdRequirement {
+  id: string
+  title: string
+  capability?: string
+  scenario?: string
+  description?: string
+  status: 'writing' | 'done'
+}
+export interface RequirementPartialPrd {
+  title?: string
+  summary?: string
+  blocks: RequirementPartialPrdBlock[]
+  requirements: RequirementPartialPrdRequirement[]
+  receivedChars: number
+}
+export interface RequirementPartialAnalysis {
+  evidenceSummaries: { sourceId: string; summary: string }[]
+  anchors: { domain: string; route?: string; pageFile?: string; summary: string }[]
+  questions: { id: string; priority?: string; text: string }[]
+  receivedChars: number
+}
+export type RequirementStreamEvent =
+  | { seq: number; at: string; kind: 'progress'; text: string }
+  | { seq: number; at: string; kind: 'prd_partial'; prd: RequirementPartialPrd }
+  | { seq: number; at: string; kind: 'analysis_partial'; analysis: RequirementPartialAnalysis }
+  | { seq: number; at: string; kind: 'done'; status: RequirementJob['status']; error?: string }
+
 export interface RequirementModel {
   prepareBusinessReview?(project: RequirementProject, context: Parameters<RequirementModel['generate']>[2]): Promise<BusinessReview>
   refinePrdRequirement?(input: RequirementPrdLocalRefineInput, context: {
@@ -464,6 +502,8 @@ export interface RequirementModel {
     token: string
     signal: AbortSignal
     onProgress(text: string): Promise<void>
+    onDelta?(delta: string): void
+    onTurnReset?(): void
     recordConversation(entry: RequirementConversationEntry): Promise<void>
     loadPrdAudit?(): Promise<RequirementPrdAudit | undefined>
     restartPrd?: boolean

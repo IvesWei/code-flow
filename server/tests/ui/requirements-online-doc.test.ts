@@ -70,6 +70,7 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
 
   const prdRev1 = makePrdV2(' · 初版')
   const prdRev2 = makePrdV2(' · 在线修订草稿')
+  prdRev2.requirements[0].specification!.permissions[0].availability = '待确认'
   const firstReqId = prdRev2.requirements[0].id
 
   const project: RequirementProject = {
@@ -294,13 +295,62 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     })
 
     await page.goto(`${origin}/requirements/${projectId}`, { waitUntil: 'networkidle' })
-    // Even before business review is prepared, guidance offers one-click jump to full online PRD document
-    await expect(page.getByRole('button', { name: /查看完整在线 PRD 文档/ })).toBeVisible()
-    await page.getByRole('button', { name: /查看完整在线 PRD 文档/ }).click()
-
-    // Phase 1+2 check: Tiptap DingTalk-style rich online document canvas (outline, find, slash menu, native table, direct typing & in-place save)
+    // Phase B: Unconfirmed draft PRD opens directly into live editable Tiptap online document with zero extra clicks!
     const richCanvas = page.getByRole('textbox', { name: 'PRD 在线文档正文' })
     await expect(richCanvas).toBeVisible()
+
+    // Regression check: hidden image file input MUST stay hidden and ProseMirror MUST NOT get a harsh focus outline
+    await expect(page.locator('input[aria-label="选择要插入在线文档的图片"]')).toBeHidden()
+    await richCanvas.click()
+    const editorOutline = await richCanvas.evaluate(el => {
+      const style = window.getComputedStyle(el)
+      return { style: style.outlineStyle, width: style.outlineWidth }
+    })
+    assert.ok(editorOutline.style === 'none' || editorOutline.width === '0px', `Unexpected editor outline: ${JSON.stringify(editorOutline)}`)
+
+    // Step 3 check: When design previews exist, [仅看文档 | 文档+设计对照] toggle & center separator work cleanly
+    const layoutSwitch = page.getByRole('group', { name: '文档与设计视图模式' })
+    await expect(layoutSwitch).toBeVisible()
+    await expect(page.getByRole('separator', { name: '拖拽调整文档与设计宽度比例' })).toBeVisible()
+    await layoutSwitch.getByRole('button', { name: '仅看文档', exact: true }).click()
+    await expect(page.locator('.requirements-review')).toHaveAttribute('data-single-column', 'true')
+    await expect(page.getByRole('region', { name: '设计评审' })).toHaveCount(0)
+    await layoutSwitch.getByRole('button', { name: '文档+设计对照', exact: true }).click()
+    await expect(page.getByRole('region', { name: '设计评审' })).toBeVisible()
+
+    // Step 1 check: Business Review renders deterministic readable view even when businessReview checklist is absent
+    await page.getByRole('radio', { name: '业务评审版', exact: true }).click()
+    const businessDoc = page.getByRole('article', { name: '业务评审版正文' })
+    await expect(businessDoc).toBeVisible()
+    const businessPadding = await businessDoc.evaluate(el => {
+      const style = window.getComputedStyle(el)
+      return { left: parseFloat(style.paddingLeft), right: parseFloat(style.paddingRight), top: parseFloat(style.paddingTop) }
+    })
+    assert.ok(businessPadding.left >= 36 && businessPadding.right >= 36 && businessPadding.top >= 28, `Business doc paper padding collapsed: ${JSON.stringify(businessPadding)}`)
+    await expect(businessDoc).toContainText('新建订单')
+    await expect(businessDoc).not.toContainText('FR-01')
+    await expect(businessDoc).not.toContainText('验收标准：')
+    await page.getByRole('radio', { name: '开发规格版', exact: true }).click()
+    await expect(richCanvas).toBeVisible()
+
+    // Phase B: In-place information density switch (简洁视图 <-> 完整规格) preserves same editor without remounting
+    const densitySwitch = page.getByRole('group', { name: '信息密度切换' })
+    await expect(densitySwitch).toBeVisible()
+    await densitySwitch.getByRole('button', { name: '简洁视图', exact: true }).click()
+    await expect(page.locator('.prd-rt-density-host')).toHaveAttribute('data-prd-density', 'compact')
+    await expect(richCanvas).toBeVisible()
+    await densitySwitch.getByRole('button', { name: '完整规格', exact: true }).click()
+    await expect(page.locator('.prd-rt-density-host')).toHaveAttribute('data-prd-density', 'full')
+
+    // Phase B: Zero-model-cost PRD Scorecard bar detects pending items and opens AI Refine pre-filled
+    const scorecard = page.getByRole('region', { name: 'PRD 完整性体检' })
+    await expect(scorecard).toBeVisible()
+    await expect(scorecard).toContainText('2 项功能')
+    await scorecard.getByRole('button', { name: /\d+ 处待确认/ }).click()
+    await expect(scorecard.getByRole('region', { name: 'PRD 体检待处理项列表' })).toBeVisible()
+    await scorecard.getByRole('button', { name: '用 AI 补齐' }).first().click()
+    await expect(page.getByRole('textbox', { name: '改写要求' })).toHaveValue(/待确认/)
+    await page.keyboard.press('Escape')
 
     // Outline drawer & in-doc find bar
     await page.getByRole('button', { name: '切换文档大纲' }).click()
@@ -326,7 +376,9 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
     const slashBox = await slashMenu.boundingBox()
     assert.ok(slashBox && slashBox.x >= 0 && slashBox.x + slashBox.width <= 1441, 'Slash menu must fit viewport')
     await slashMenu.getByRole('option', { name: /自由表格/ }).click()
-    await expect(page.getByRole('toolbar', { name: '文档表格操作栏' })).toBeVisible()
+    const tableToolbar = page.getByRole('toolbar', { name: '文档表格操作栏' })
+    await expect(tableToolbar).toBeVisible()
+    assert.equal(await tableToolbar.evaluate(el => window.getComputedStyle(el).position), 'absolute', 'Table toolbar must float without shifting page flow')
 
     // Type directly into rich text canvas & save via PATCH /rich-doc
     await richCanvas.locator('h1').click()
@@ -402,13 +454,15 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
       assert.equal(noHorizontalOverflow, true, `Horizontal overflow at ${width}px`)
     }
 
-    // Step 2 check: Workbench Context Importer (FilterSelect bounds at 4 widths + import action)
-    await page.getByRole('tab', { name: /用户输入与证据/ }).click()
-    await page.locator('.requirements-context-importer > summary').click()
-    await expect(page.getByRole('combobox', { name: '站内上下文类型' })).toBeVisible()
+    // Step 2 check: Workbench Context Importer inside Right "资料与代码" Drawer (FilterSelect bounds at 4 widths + import action)
+    await page.getByRole('button', { name: /^资料与代码/ }).click()
+    const sourcesDrawer = page.getByRole('dialog', { name: '资料与代码抽屉' })
+    await expect(sourcesDrawer).toBeVisible()
+    await sourcesDrawer.locator('.requirements-context-importer > summary').click()
+    await expect(sourcesDrawer.getByRole('combobox', { name: '站内上下文类型' })).toBeVisible()
     for (const width of [1440, 1367, 390, 320]) {
       await page.setViewportSize({ width, height: 960 })
-      const typeCombo = page.getByRole('combobox', { name: '站内上下文类型' })
+      const typeCombo = sourcesDrawer.getByRole('combobox', { name: '站内上下文类型' })
       await typeCombo.click()
       const listbox = page.getByRole('listbox', { name: '站内上下文类型' })
       const bounds = await listbox.boundingBox()
@@ -420,8 +474,10 @@ test('online PRD editor, revision diff, block comments, local AI refine & live U
       assert.equal(noHorizontalOverflow, true, `Context importer overflow at ${width}px`)
     }
     await page.setViewportSize({ width: 1440, height: 960 })
-    await page.getByRole('button', { name: '导入为需求资料' }).click()
-    await expect(page.getByText('context-requirement-prd-req-ref-1.md')).toBeVisible()
+    await sourcesDrawer.getByRole('button', { name: '导入为需求资料' }).click()
+    await expect(sourcesDrawer.getByText('context-requirement-prd-req-ref-1.md')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(sourcesDrawer).toHaveCount(0)
 
     assert.deepEqual(violations, [])
   } finally {

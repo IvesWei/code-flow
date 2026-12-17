@@ -100,8 +100,9 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       unexpected.push(`${request.method()} ${path}`)
       return route.fulfill({ status: 404, json: { error: 'Unexpected endpoint' } })
     })
-    const tab = (name: string) => page.getByRole('tab', { name: new RegExp(`^${name}`) })
-    const assertBounds = async (label: string, locator: ReturnType<typeof tab>) => {
+    const stageBtn = (name: string) => page.locator('.req-stage-pills button').filter({ hasText: name }).first()
+    const drawerBtn = (name: string) => page.locator('.req-drawer-triggers button').filter({ hasText: name }).first()
+    const assertBounds = async (label: string, locator: ReturnType<typeof stageBtn>) => {
       const box = await locator.boundingBox()
       assert.ok(box && box.x >= 0 && box.x + box.width <= page.viewportSize()!.width + 1, `${label} horizontal bounds`)
       return box
@@ -109,39 +110,53 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
     for (const width of [1440, 1367, 1024, 768, 390, 320]) {
       await page.setViewportSize({ width, height: 1000 })
       await page.goto(`${origin}/requirements/detail-layout`, { waitUntil: 'networkidle' })
-      await expect(tab('系统产物')).toHaveAttribute('aria-selected', 'true')
-      await tab('系统产物').focus(); await page.keyboard.press('ArrowRight')
-      await expect(tab('澄清与决策')).toBeFocused()
+      // Phase A: unresolved questions auto-focus clarification stage with linked evidence panel
       await expect(page.getByRole('textbox', { name: '回答 · Q1', exact: true })).toBeVisible()
+      await expect(page.getByRole('complementary', { name: '联动证据与代码参考', exact: true })).toBeVisible()
       await page.getByRole('textbox', { name: '回答 · Q1', exact: true }).fill(`保留，宽度 ${width}`)
-      await page.getByRole('button', { name: '去填写答案', exact: true }).click()
-      await expect(tab('澄清与决策')).toBeFocused()
-      await tab('用户输入与证据').click()
-      const evidence = page.getByRole('region', { name: '现有系统图像证据' })
+
+      // Open right evidence drawer and verify image evidence state
+      await drawerBtn('提取证据').click()
+      const evidenceDrawer = page.getByRole('dialog', { name: '系统提取证据抽屉' })
+      await expect(evidenceDrawer).toBeVisible()
+      const evidence = evidenceDrawer.getByRole('region', { name: '现有系统图像证据' })
       await expect(evidence).toContainText('真实截图 0 张 · 源码复刻 0 张')
       await expect(evidence).toContainText('PAGE_CAPTURE_TARGET')
       await expect(evidence.getByRole('img')).toHaveCount(0)
       await expect(evidence.getByRole('button', { name: '生成现状复刻图' })).toBeDisabled()
-      await page.getByText('补充文件与链接', { exact: true }).click()
-      await page.getByRole('textbox', { name: '补充链接', exact: true }).fill('https://example.com/layout')
-      await page.getByLabel('补充文件', { exact: true }).setInputFiles({ name: 'layout-only.md', mimeType: 'text/markdown', buffer: Buffer.from('Isolated input retention') })
-      for (const name of ['系统产物', '任务记录', '澄清与决策', '用户输入与证据']) {
-        await tab(name).click()
-        await assertBounds(`${width} ${name} panel`, page.getByRole('tabpanel', { name: new RegExp(`^${name}`) }))
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width} ${name}: document overflow`)
-        const boxes = await page.getByRole('tab').evaluateAll(elements => elements.map(element => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } }))
-        for (const [index, box] of boxes.entries()) {
-          assert.ok(box.left >= 0 && box.right <= width + 1)
-          for (const other of boxes.slice(index + 1)) assert.ok(box.right <= other.left + 1 || other.right <= box.left + 1 || box.bottom <= other.top + 1 || other.bottom <= box.top + 1, 'tabs do not overlap')
-        }
-      }
-      await expect(page.getByRole('textbox', { name: '补充链接', exact: true })).toHaveValue('https://example.com/layout')
-      assert.equal(await page.getByLabel('补充文件', { exact: true }).evaluate(element => (element as HTMLInputElement).files?.[0]?.name), 'layout-only.md')
-      await page.getByRole('heading', { name: '用户输入与证据', exact: true }).click()
+      await assertBounds(`${width} evidence drawer`, evidenceDrawer)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width} evidence drawer overflow`)
+
+      // Switching directly to Sources drawer is mutually exclusive & retains draft inputs
+      await page.keyboard.press('Escape')
+      await expect(evidenceDrawer).toHaveCount(0)
+      await drawerBtn('资料与代码').click()
+      const sourcesDrawer = page.getByRole('dialog', { name: '资料与代码抽屉' })
+      await expect(sourcesDrawer).toBeVisible()
+      await sourcesDrawer.getByText('补充文件与链接', { exact: true }).click()
+      await sourcesDrawer.getByRole('textbox', { name: '补充链接', exact: true }).fill('https://example.com/layout')
+      await sourcesDrawer.getByLabel('补充文件', { exact: true }).setInputFiles({ name: 'layout-only.md', mimeType: 'text/markdown', buffer: Buffer.from('Isolated input retention') })
       await page.screenshot({ path: join(temporary, `detail-inputs-${width}.png`), fullPage: true })
-      await tab('澄清与决策').click()
-      await expect(page.getByRole('textbox', { name: '回答 · Q1', exact: true })).toHaveValue(`保留，宽度 ${width}`)
-      await tab('系统产物').click()
+      await page.keyboard.press('Escape')
+      await expect(sourcesDrawer).toHaveCount(0)
+
+      // Re-opening Sources drawer preserves draft URL & file count
+      await drawerBtn('资料与代码').click()
+      await sourcesDrawer.getByText('补充文件与链接', { exact: true }).click()
+      await expect(sourcesDrawer.getByRole('textbox', { name: '补充链接', exact: true })).toHaveValue('https://example.com/layout')
+      await expect(sourcesDrawer.getByText('layout-only.md', { exact: true })).toBeVisible()
+      await page.keyboard.press('Escape')
+
+      // Check stage pill non-overlap & horizontal fit
+      const pillBoxes = await page.locator('.req-stage-pills button').evaluateAll(elements => elements.map(element => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } }))
+      for (const [index, box] of pillBoxes.entries()) {
+        assert.ok(box.left >= 0 && box.right <= width + 1)
+        for (const other of pillBoxes.slice(index + 1)) assert.ok(box.right <= other.left + 1 || other.right <= box.left + 1 || box.bottom <= other.top + 1 || other.bottom <= box.top + 1, 'stage pills do not overlap')
+      }
+
+      // Switch to PRD artifacts stage and verify revision history FilterSelect & wide review
+      await stageBtn('PRD 评审').click()
+      await expect(page.getByRole('button', { name: '去填写答案', exact: true })).toBeVisible()
       const selector = page.getByRole('combobox', { name: '修订历史', exact: true })
       await selector.click()
       const listbox = page.getByRole('listbox')
@@ -152,7 +167,7 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       await page.screenshot({ path: join(temporary, `detail-revision-expanded-${width}.png`), fullPage: true })
       await listbox.press('Home'); await listbox.press('Enter')
       await expect(page.getByText('历史修订 · 只读', { exact: true })).toBeVisible()
-      await tab('用户输入与证据').click()
+      await drawerBtn('提取证据').click()
       await expect(evidence).toContainText('历史修订 · 真实截图 1 张 · 源码复刻 0 张')
       const original = evidence.getByRole('link', { name: /查看原图：真实截图/ })
       await original.focus()
@@ -161,23 +176,26 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       await expect(original.locator('img')).toHaveJSProperty('naturalWidth', 16)
       await assertBounds(`${width} evidence image`, original)
       await expect(evidence.getByRole('button')).toHaveCount(0)
-      await tab('系统产物').click()
+      await page.keyboard.press('Escape')
       await selector.press('ArrowDown'); await listbox.press('End'); await listbox.press('Enter')
       await selector.press('ArrowDown'); await listbox.press('Escape')
       await expect(selector).toBeFocused()
-      await selector.click(); await page.getByRole('heading', { name: '系统产物', exact: true }).click()
+      await selector.click(); await page.getByRole('heading', { name: project.title, exact: true }).click()
       await expect(listbox).toHaveCount(0)
       await page.getByRole('button', { name: '宽屏评审', exact: true }).click()
       await expect(page.locator('dialog:modal')).toBeVisible()
       await page.keyboard.press('Escape')
       await expect(page.getByRole('button', { name: '宽屏评审', exact: true })).toBeFocused()
+      // Jump back to clarification retains typed Q1 draft
+      await page.getByRole('button', { name: '去填写答案', exact: true }).click()
+      await expect(page.getByRole('textbox', { name: '回答 · Q1', exact: true })).toHaveValue(`保留，宽度 ${width}`)
     }
     project.questions = []
     project.status = 'prd_review'
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.reload({ waitUntil: 'networkidle' })
-    await tab('用户输入与证据').click()
-    const evidence = page.getByRole('region', { name: '现有系统图像证据' })
+    await drawerBtn('提取证据').click()
+    const evidence = page.getByRole('dialog', { name: '系统提取证据抽屉' }).getByRole('region', { name: '现有系统图像证据' })
     const generate = evidence.getByRole('button', { name: '生成现状复刻图' })
     assert.equal(reconstructionRequests, 0)
     for (const success of [false, true]) {
@@ -198,27 +216,28 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
     await expect(replica.locator('img')).toHaveJSProperty('naturalWidth', 16)
     assert.equal(reconstructionRequests, 2)
     await page.route('**/source-reconstructions/replica?*', route => route.fulfill({ status: 503, body: 'Unavailable' }))
-    await page.reload({ waitUntil: 'networkidle' }); await tab('用户输入与证据').click()
+    await page.reload({ waitUntil: 'networkidle' })
+    await drawerBtn('提取证据').click()
     await replica.scrollIntoViewIfNeeded()
     await expect(evidence.getByRole('alert')).toContainText('图片加载失败')
     await expect(evidence.getByRole('img')).toHaveCount(0)
-    await tab('系统产物').click()
-    await page.getByRole('button', { name: '编辑 JSON', exact: true }).click()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '更多文档视图', exact: true }).click()
+    await page.getByRole('menuitem', { name: '编辑 JSON', exact: true }).click()
     await page.getByRole('textbox', { name: 'PRD JSON', exact: true }).fill('{ unsaved draft')
     page.once('dialog', dialog => dialog.dismiss())
-    await tab('用户输入与证据').click()
-    await expect(tab('系统产物')).toHaveAttribute('aria-selected', 'true')
+    await stageBtn('需求与准备').click()
+    await expect(page.getByRole('textbox', { name: 'PRD JSON', exact: true })).toHaveValue('{ unsaved draft')
     page.once('dialog', dialog => dialog.accept())
-    await tab('用户输入与证据').click()
-    await tab('系统产物').click()
+    await stageBtn('需求与准备').click()
+    await stageBtn('PRD 评审').click()
     await expect(page.getByRole('textbox', { name: 'PRD JSON', exact: true })).toHaveValue('{ unsaved draft')
     await page.getByRole('button', { name: '放弃编辑', exact: true }).click()
     project.revisions = []
     project.status = 'draft'
     await page.reload({ waitUntil: 'networkidle' })
-    await expect(tab('用户输入与证据')).toHaveAttribute('aria-selected', 'true')
-    await tab('系统产物').click()
-    await expect(page.getByText('尚未生成系统产物', { exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: '需求准备概览', exact: true })).toBeVisible()
+    await expect(stageBtn('PRD 评审')).toBeDisabled()
     await page.setViewportSize({ width: 320, height: 1000 })
     for (const scenario of ['config-only', 'snapshots', 'partial']) {
       const fail = scenario === 'partial'; rejectSnapshot = fail; attempts.length = 0
@@ -242,7 +261,6 @@ test('requirement detail zones preserve drafts, edit guards and responsive overl
       if (fail) await expect(page.getByRole('alert')).toContainText('后端代码快照：隔离测试：仓库读取失败')
       assert.deepEqual(attempts, scenario === 'config-only' ? [] : ['frontend', 'backend'])
       await page.reload({ waitUntil: 'networkidle' })
-      await expect(page.getByText(`现有系统地址：${previewOrigin}`, { exact: true })).toBeVisible()
       await expect(page.getByLabel('现有系统地址', { exact: true })).toHaveValue(previewOrigin)
       await expect(page.getByText(`后端仓库：${remoteCode.repository} · ${remoteCode.branch} · ${remoteCode.directory}`, { exact: true })).toBeVisible()
       await page.getByText('添加已有项目代码', { exact: true }).click()

@@ -89,7 +89,8 @@ test('dual PRD ZIP contains exactly two homologous Word outlines matching both p
     assert.doesNotMatch(unprepared, /<a:blip\b|检索订单/)
     const unpreparedPage = renderToStaticMarkup(React.createElement(PrdTemplateReview, { prd, edition: 'business', selectedId: '', onSelect() {}, revision, projectId: project.id }))
     assert.match(unpreparedPage, /本修订尚未整理业务变更清单/)
-    assert.doesNotMatch(unpreparedPage, /<img\b|检索订单/)
+    assert.match(unpreparedPage, /检索订单/)
+    assert.doesNotMatch(unpreparedPage, /FR-01|MOD-01|验收标准：|Given /)
     const text = (node: DefaultTreeAdapterTypes.Node): string => 'value' in node ? node.value : 'childNodes' in node ? node.childNodes.map(text).join('') : ''
     {
       const edition = 'development', filename = '开发规格版.docx'

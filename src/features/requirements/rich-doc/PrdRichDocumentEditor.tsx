@@ -30,6 +30,7 @@ import {
   PrdBulletList,
   PrdHeading,
   PrdParagraph,
+  PrdSectionContext,
   PrdSectionNode,
   PrdTable,
   UiDesignEmbedNode,
@@ -43,6 +44,7 @@ interface PrdRichDocumentEditorProps {
   readOnly: boolean
   busy: boolean
   focusedWide: boolean
+  density?: 'full' | 'compact'
   reviewMode?: boolean
   selectedId: string
   comments: RequirementDocComment[]
@@ -73,6 +75,9 @@ interface PrdRichDocumentEditorProps {
   onRemoveUiLink?: (linkId: string) => void
   onOpenUiStudio?: (href: string) => void
   onExportRichDoc?: (format: 'docx' | 'md') => void
+  renderSectionActions?: (requirementId: string) => React.ReactNode
+  renderSectionFooter?: (requirementId: string) => React.ReactNode
+  sectionRenderKey?: string
 }
 
 function makeSpecTableJson(kind: 'fields' | 'transitions' | 'rules' | 'exceptions' | 'permissions' | 'criteria', reqId?: string) {
@@ -138,6 +143,7 @@ export function PrdRichDocumentEditor({
   readOnly,
   busy,
   focusedWide,
+  density = 'full',
   reviewMode = false,
   selectedId,
   comments,
@@ -157,6 +163,9 @@ export function PrdRichDocumentEditor({
   onRemoveUiLink,
   onOpenUiStudio,
   onExportRichDoc,
+  renderSectionActions,
+  renderSectionFooter,
+  sectionRenderKey = '',
 }: PrdRichDocumentEditorProps) {
   const [aligning, setAligning] = React.useState(false)
 
@@ -295,9 +304,25 @@ export function PrdRichDocumentEditor({
     onOpenStudio: onOpenUiStudio,
   }), [uiPreviews, readOnly, busy, onSyncUiSnapshot, onRemoveUiLink, onOpenUiStudio])
 
+  const renderSectionActionsRef = React.useRef(renderSectionActions)
+  renderSectionActionsRef.current = renderSectionActions
+  const renderSectionFooterRef = React.useRef(renderSectionFooter)
+  renderSectionFooterRef.current = renderSectionFooter
+  const stableRenderActions = React.useCallback((reqId: string) => renderSectionActionsRef.current?.(reqId), [])
+  const stableRenderFooter = React.useCallback((reqId: string) => renderSectionFooterRef.current?.(reqId), [])
+
+  const sectionCtx = React.useMemo(() => ({
+    selectedId,
+    renderVersion: `${sectionRenderKey}:${comments.length}:${uiPreviews.length}:${prd.requirements.length}:${readOnly ? 1 : 0}:${busy ? 1 : 0}`,
+    renderSectionActions: reviewMode ? undefined : stableRenderActions,
+    renderSectionFooter: reviewMode ? undefined : stableRenderFooter,
+  }), [selectedId, sectionRenderKey, comments.length, uiPreviews.length, prd.requirements.length, readOnly, busy, reviewMode, stableRenderActions, stableRenderFooter])
+
   return (
     <UiEmbedContext.Provider value={uiEmbedCtx}>
-      <RichDocumentEditor
+      <PrdSectionContext.Provider value={sectionCtx}>
+        <div className="prd-rt-density-host" data-prd-density={density}>
+          <RichDocumentEditor
         initialDoc={initialDoc}
         syncKey={syncKey}
         readOnly={readOnly}
@@ -385,6 +410,8 @@ export function PrdRichDocumentEditor({
           )
         }}
       />
+        </div>
+      </PrdSectionContext.Provider>
     </UiEmbedContext.Provider>
   )
 }

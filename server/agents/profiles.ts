@@ -10,11 +10,12 @@ interface AgentProfile {
 }
 
 const workspaceTools = ['workspace_list', 'workspace_outline', 'workspace_search', 'workspace_read', 'workspace_write_notes']
+const webResearchTools = ['research_web_search', 'research_web_fetch']
 const readTools = ['view', 'glob', 'grep', 'ask_user']
 export const agentProfiles: Readonly<Record<AgentRole, AgentProfile>> = {
   requirements: {
-    purpose: 'Analyze supplied evidence, clarify material uncertainty and produce the requested PRD. Do not design prototypes, code, execute tests or approve work.',
-    tools: workspaceTools, permissions: [], children: [], maxRequests: 12, maxTools: 128,
+    purpose: 'Analyze supplied evidence, clarify material uncertainty and produce the requested PRD. Optional read-only public web research tools are allowed only when explicitly enabled on the project. Do not design prototypes, code, execute tests or approve work.',
+    tools: [...workspaceTools, ...webResearchTools], permissions: [], children: [], maxRequests: 12, maxTools: 128,
   },
   design: {
     purpose: 'Design or adjust only the supplied confirmed requirement scope. Preserve requirement IDs and decisions. Do not redefine requirements, edit application code or approve work.',
